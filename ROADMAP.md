@@ -2,126 +2,133 @@
 
 Status legend: **Done**, **Partial**, **Planned**.
 
-The roadmap is delivered incrementally; `main` stays buildable after every
-phase. A feature listed in a later phase is not an implemented feature.
+A feature listed as planned or partial is not claimed as complete. The core
+multiplexer runtime and the CLI command surface are operational; remaining gaps
+are listed explicitly.
 
 ## Phase 0 — Project foundation — Done
 
 - Cargo workspace with `lugterm` and `lugterm-sdk`.
 - Stable identifiers, structured errors, logging, XDG path resolution.
-- CLI framework with canonical command tree, aliases, quick commands, global
-  options, root/nested help, `help --all`, `commands` catalog, man pages,
-  deterministic suggestions, and completions for Bash/Zsh/Fish/Nushell.
-- Operational `doctor`, `completion`, `commands`, `help`, and `man` commands;
-  planned runtime commands registered with explicit `not_implemented` errors.
-- SDK foundation: API version, identifiers, capabilities, metadata, errors.
-- Tests, CI (fmt, Clippy, check, test, docs), and documentation.
-- Git repository and GitHub delivery.
+- Clap CLI with nested help, aliases, global options, shell completions, and
+  `doctor` diagnostics.
+- Tests, CI (fmt, Clippy, check, test, docs), documentation.
 
-Deliverable: a clean, compiling, tested Rust foundation.
+## Phase 1 — Runtime foundation — Done
 
-## Phase 1 — Runtime foundation — Planned
+- Async Unix-socket server with versioned JSON framing, request correlation,
+  handshake, and single-instance socket handling.
+- PTY allocation and process supervision (`portable-pty`), reader/wait threads,
+  resize propagation, process-group termination, server shutdown cleanup.
+- VT terminal model (`vte`): ANSI escapes, SGR/256/true colors, alternate
+  screen, scrollback, cursor movement, status responses, titles, mode tracking.
+- Input/output forwarding, terminal queries, client detach/reconnect,
+  auto-started background server.
 
-- Server lifecycle and authoritative state actor.
-- Versioned IPC protocol over Unix domain sockets with framing, correlation,
-  handshake, and peer-credential checks.
-- PTY allocation, process supervision, resize, signals, cleanup.
-- VT emulation (ANSI/OSC, true color, 256 color, Unicode, alternate screen,
-  scrollback, mouse, bracketed paste, focus reporting).
-- Input/output forwarding and client lifecycle foundations.
-- Structured integration tests using real pseudo-terminals and an isolated server.
+## Phase 2 — Core domain — Partial
 
-Deliverable: a working client-server terminal runtime.
+Done:
 
-## Phase 2 — Core domain — Planned
+- Persistent sessions (while the server runs), windows, panes, stable IDs,
+  active focus, target resolution by name/index/id.
+- Split/close/focus/swap/move/zoom/resize/hide/show/mark, layout tree,
+  proportional and cell/percent sizing, focus navigation.
+- Buffer management (list/show/set/paste/delete), pane capture (with scrollback
+  and line limits), pane input (text, stdin, key notation).
+- Session groups, session export/import JSON, process-exit cascade, hooks for
+  session/window/pane events.
 
-- Sessions, windows, panes with stable IDs, focus management, split/resize,
-  swap/move/zoom, groups.
-- Target resolution and the shared application command layer.
-- Command queue, validation, and structured results.
-- Basic persistence and atomic snapshots.
-- Session lifecycle, multiple clients, read-only clients.
-- Copy mode foundation, buffers, capture/export.
+Planned:
 
-Deliverable: a functional terminal multiplexer core.
+- Copy mode (vim navigation, selection, clipboard, incremental/regex search).
+- Session resurrection across server restarts and disconnect recovery policies
+  beyond reattach; automatic state snapshots.
+- Multiple session/window group semantics beyond named session groups.
 
-## Phase 3 — TUI — Planned
+## Phase 3 — TUI — Partial
 
-- Ratatui renderer and crossterm input.
-- Pane rendering, frames, focus indicators, status bar, tab bar, mode indicator.
-- Themes, borders, icons, temporary messages.
-- Keyboard system: configurable bindings, modal modes, leader key, key
-  sequences, named tables, context-sensitive bindings, conflict detection.
-- Command palette and which-key.
+Done:
 
-Deliverable: a usable, keyboard-driven interface driven entirely by the
-server's authoritative state.
+- Interactive attach client renders pane snapshots, status bar, window list,
+  cursor state, raw-mode terminal with restore on exit.
+- Prefix keybindings: detach, new window, next/prev window, split right/down,
+  focus directions/next/last, close pane, zoom toggle; configurable leader key.
+- Resize handling, multi-client smallest-size policy, reconnection.
 
-## Phase 4 — Layouts and configuration — Planned
+Planned:
 
-- KDL configuration: imports, variables, scoped options, validation with file
-  and line diagnostics, runtime reload, CLI overrides, generation, inspection.
-- Layout engine: declarative KDL layouts, predefined and user layouts, nested
-  layouts, proportional and fixed sizing, tabs, floating and stacked panes,
-  responsive breakpoints, parameters, templates, serialization.
-- Config-driven keybindings, themes, hooks, and plugin declarations.
+- Full Ratatui widget system, themes, pane frames/borders, mouse support.
+- Configurable modal keybinding tables, named tables, inheritance/overrides,
+  context conditions, conflict detection, command chaining, which-key,
+  command palette, copy-mode UI.
 
-Deliverable: a configurable terminal multiplexer with declarative layouts.
+## Phase 4 — Layouts and configuration — Partial
+
+Done:
+
+- KDL configuration with strict validation and line/column diagnostics for
+  `leader`, `shell`, `scrollback`, and event hooks.
+- `config path/show/get/validate`, runtime `server reload` applying leader,
+  shell, hooks (scrollback for new panes).
+
+Planned:
+
+- Declarative KDL layout files (tabs, nested splits, floating/stacked panes,
+  initial commands, templates, parameters, project layouts, layout CLI load/
+  replace/export).
+- Scoped options (project/session/window/pane), imports, variables, keybinding
+  and theme configuration, plugin declarations.
 
 ## Phase 5 — CLI and automation — Partial
 
-Implemented (CLI contract and discoverability):
+Done:
 
-- Full hierarchical command framework, canonical names and aliases, quick
-  commands, global options, and argument validation for every planned group.
-- Root/nested help, `help --all` generated reference, `commands [--all]`
-  human/JSON/JSONL catalog, deterministic suggestions, contextual help hints.
-- Bash, Zsh, Fish, and Nushell completions including aliases and options;
-  generated roff man pages (`lugterm man`).
-- JSON/JSONL output framework (used by `doctor` and `commands`), structured
-  errors on stderr, stable exit codes, color/TTY/NO_COLOR handling, broken-pipe
-  handling.
+- Hierarchical Clap CLI with aliases/shortcuts, global options before/after
+  commands, nested help, usage errors, `--` handling.
+- All listed session/window/pane/buffer/config/server/hook/status commands
+  operational with real application behavior.
+- JSON output and structured JSON errors, stable exit codes, shell completions
+  for Bash/Zsh/Fish/Nushell, stdin input for send/buffer/import, confirmation
+  prompts with `--yes`, non-interactive execution without blocking.
+- Hooks, pane capture, buffers, pane output redirection to files/buffers.
 
-Still planned:
+Planned:
 
-- Executing session/window/pane/buffer/config/server/hook/status operations.
-- Target resolution runtime, batch execution, stdin commands, command chaining.
-- Format engine, hooks, pane capture/buffers operations, output redirection.
-- Dynamic completion of live targets and event subscriptions; automation and
-  wait primitives.
+- Batch command files/chaining, format engine with variables/conditionals,
+  dynamic completions from live server state, event subscriptions over a
+  long-lived CLI control connection.
 
-Deliverable: comprehensive CLI control and automation.
+## Phase 6 — Advanced functionality — Partial
 
-## Phase 6 — Advanced functionality — Planned
+Done:
 
-- Session resurrection, session and window groups, export/import.
-- Disconnect recovery and reconnect resync.
-- Copy mode search (incremental and regex), search history, line selection,
-  internal copy buffers, clipboard integration.
-- Activity, silence, and content monitoring.
-- Advanced status formats and environment management.
-- Synchronize input, marks, hidden/restored panes, adaptive layouts.
+- Session export/import round trip, session groups, multi-client attach and
+  resize policy, hide/show, zoom, swap/move across windows, marked panes,
+  reconnection after detach, process/group cleanup.
 
-Deliverable: advanced multiplexer capabilities.
+Planned:
 
-## Phase 7 — Rust plugin ecosystem — Planned
+- Sync input across pane groups, activity/silence/content monitoring,
+  advanced status formats, search history and regex copy mode, automatic
+  session resurrection, advanced window grouping.
 
-- `lugterm-sdk`: typed plugin API, versioned events and host services.
-- Out-of-process plugin host over stdio JSON-RPC.
-- Discovery, configuration, lifecycle, permissions, crash isolation, reload.
-- Status bar extensions, navigation, session information, automation, custom UI
-  where supported.
-- Example plugins, SDK documentation, contract tests.
+## Phase 7 — Rust plugin ecosystem — Partial
 
-Deliverable: a usable Rust-native plugin development interface.
+Done:
+
+- `lugterm-sdk` crate boundary: API version compatibility, stable IDs,
+  capability declarations, plugin metadata validation, structured errors.
+
+Planned:
+
+- Plugin runtime host, sidecar stdio JSON-RPC transport, permissions, lifecycle,
+  event/status-bar/navigation/automation extensions, examples and host tests.
 
 ## Phase 8 — Production readiness — Planned
 
-- Performance optimization, resource budgets, benchmarks.
-- Concurrency, recovery, and reconnection testing; fuzzing.
-- Windows named-pipe IPC and ConPTY support; protocol parity tests.
-- Optional opt-in TCP transport extension.
-- Security review, packaging, install scripts, man pages, release automation.
-- `doctor` expansion, state/config/option inspection, metrics/profiling.
-
-Deliverable: a production-ready foundation for Lugterm.
+- Benchmark and performance tuning under load.
+- Fuzz targets for KDL, IPC framing, and terminal escape parsing; concurrency
+  stress and recovery tests.
+- Windows named-pipe IPC and ConPTY support; cross-platform packaging.
+- Optional authenticated TCP transport, security review, release automation.
+- Expanded diagnostics/metrics/profiling and installation scripts.

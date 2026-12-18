@@ -1,82 +1,49 @@
 # Lugterm
 
 Lugterm is a modern, keyboard-first terminal multiplexer written in Rust. It
-combines the operational capabilities of traditional terminal multiplexers —
-persistent sessions, windows, panes, scripting, and external control — with a
-polished keyboard-driven interface, declarative KDL layouts, and a Rust-native
-plugin SDK.
+combines persistent sessions, windows and panes, real PTY process execution,
+scriptable CLI control, KDL configuration, and a Rust-native plugin SDK boundary.
 
-> **Status: Phase 0 (foundation) with a modernized CLI.** The workspace,
-> command-line framework, help/discovery system, completions, man pages,
-> diagnostics, path resolution, SDK boundary, tests, and CI are implemented.
-> Session, PTY, IPC, TUI, layout, and plugin runtime features are planned and
-> tracked in [ROADMAP.md](ROADMAP.md). See
-> [Implemented vs planned](#implemented-vs-planned) before relying on any
-> capability; registered planned commands fail explicitly with exit code 9
-> instead of pretending to work.
+## Status
 
-## Why Lugterm
+The core multiplexer runtime and CLI are implemented and operational:
 
-Terminal multiplexers are powerful but often split into two extremes: mature
-tools with scripting and persistence but dated interfaces, or modern tools with
-pleasant UX but less emphasis on CLI automation. Lugterm is built around three
-principles of equal weight:
+- Background server with Unix-socket IPC, versioned JSON framing, and
+  auto-start from client commands.
+- Real PTY panes running shells or commands, terminal emulation (VT escapes,
+  SGR colors, alternate screen, scrollback, cursor and status responses),
+  input forwarding, resize propagation, and cleanup of child process groups.
+- Sessions (create/list/attach/detach/switch/rename/close/export/import/groups),
+  windows (create/list/select/rename/close/reorder/move), and panes (split,
+  close, focus, swap, move, zoom, resize, list, capture, send keys/text/stdin,
+  hide, show, mark).
+- Attach TUI client with configurable leader key, panes/status bar rendering,
+  prefix keybindings, terminal raw-mode restoration, and reconnection.
+- Buffers, server lifecycle commands, hooks (config and runtime), and KDL
+  configuration with validation and reload.
+- CLI with standard Clap help, nested `--help`, short aliases/shortcuts,
+  `--json` structured output, shell completions for Bash/Zsh/Fish/Nushell, and a
+  `doctor` diagnostic command.
+- `lugterm-sdk` crate boundary with versioned API foundation types.
 
-1. **A polished, keyboard-first terminal experience.**
-2. **A powerful, intuitive, automation-friendly CLI.**
-3. **A clean, extensible architecture.**
+Not yet implemented (documented in [ROADMAP.md](ROADMAP.md)): declarative KDL
+layout files, full modal keybinding configuration and keybinding conflict
+detection, which-key/command palette, copy mode/search, floating/stacked pane
+mode, plugins runtime/host, Windows named-pipe IPC/ConPTY, and automatic
+session resurrection across server restarts.
+
+## Relationship to tmux and Zellij
 
 Lugterm is engineered independently. Product capabilities are informed by the
-publicly known workflows of tmux (sessions, CLI control, scripting, persistence)
-and Zellij (modern TUI, KDL layouts, modal keybindings, floating and stacked
-panes, plugins). No source code from either project is used or studied as an
-implementation reference.
-
-## Design goals
-
-- **One authoritative model.** The background server owns live state; the TUI
-  and CLI are clients that share one application command layer.
-- **CLI-first automation.** Hierarchical canonical commands with consistent
-  short aliases, predictable targets, JSON output, stable exit codes, batch
-  execution, and shell completions.
-- **Terminal correctness.** PTY lifecycle, VT emulation, Unicode, true color,
-  mouse reporting, and interactive TUI application compatibility are treated
-  as core responsibilities.
-- **Declarative configuration and layouts.** KDL configuration with modular
-  imports, scoped options, strict validation, and expressive nested layouts.
-- **Rust-native extensibility.** A dedicated `lugterm-sdk` crate defines a
-  versioned, capability-scoped plugin boundary that does not depend on unstable
-  Rust ABIs.
-- **Minimal, justified dependencies.** Prefer standard library and internal
-  modules; keep the dependency surface small and audited.
-
-## Implemented vs planned
-
-| Area | Status |
-|---|---|
-| Workspace (`lugterm` + `lugterm-sdk`), CI, docs | Implemented |
-| Stable identifiers (`SessionId`, `WindowId`, `PaneId`) | Implemented |
-| XDG path resolution with `LUGTERM_*` overrides | Implemented |
-| `lugterm doctor` (human, JSON, JSONL; `--config`/`--socket` overrides) | Implemented |
-| `lugterm completion bash\|zsh\|fish\|nushell` (canonical commands, aliases, options) | Implemented |
-| `lugterm commands [--all] [--json\|--output jsonl]` command discovery | Implemented |
-| `lugterm help [COMMAND...]` and `lugterm help --all` reference | Implemented |
-| `lugterm man [COMMAND...]` roff man pages | Implemented |
-| Root/nested help, alias system, global options, suggestions, color/TTY/broken-pipe handling | Implemented |
-| Structured errors, exit codes, tracing setup | Implemented |
-| Plugin API foundation (version, capabilities, metadata, errors) | Implemented (types only) |
-| Session/window/pane/buffer/config/server/hook/status commands | Registered and parsed; planned — invoke returns exit 9 `not_implemented` |
-| Server, IPC, PTY runtime, terminal emulation | Planned (Phase 1) |
-| Core session/window/pane domain and persistence | Planned (Phase 2) |
-| Ratatui TUI, keybinding system, which-key | Planned (Phase 3) |
-| KDL config and layout engine | Planned (Phase 4) |
-| Hooks, automation, monitoring, copy mode | Planned (Phases 5–6) |
-| Plugin runtime and host integration | Planned (Phase 7) |
-| Windows IPC/ConPTY, packaging, hardening | Planned (Phase 8) |
+public workflows of tmux (sessions, CLI control, scripting) and Zellij (modern
+TUI, declarative layouts roadmap, configurable keybindings roadmap, plugins
+roadmap). No source code from either project is used or studied as an
+implementation reference. tmux is used only as a black-box testing reference in
+an isolated test environment; Lugterm never invokes tmux at runtime.
 
 ## Installation
 
-Build from source with a stable Rust toolchain (1.88 or newer):
+Build from source with stable Rust (1.88 or newer):
 
 ```sh
 git clone https://github.com/Ramon-Ariel-ET12/lugterm.git
@@ -85,7 +52,7 @@ cargo build --release
 ./target/release/lugterm --help
 ```
 
-Install into Cargo's binary directory:
+Or install with Cargo:
 
 ```sh
 cargo install --path .
@@ -94,142 +61,92 @@ cargo install --path .
 ## Quick start
 
 ```sh
-lugterm                   # root help, organized by implemented/planned commands
-lugterm help --all        # complete generated command reference
-lugterm --version
-lugterm doctor            # human-readable environment check
-lugterm doctor --json     # machine-readable report (or -o jsonl)
-lugterm commands --all --json   # command catalog for scripts
-lugterm man pane split > lugterm-pane-split.1
-lugterm completion bash > ~/.local/share/bash-completion/completions/lugterm
-lugterm completion zsh  > ~/.zfunc/_lugterm
-lugterm completion fish > ~/.config/fish/completions/lugterm.fish
-lugterm completion nushell > lugterm.nu
+# Diagnose environment
+lugterm doctor
+
+# Create and attach a session (interactive attach happens on a TTY unless -d)
+lugterm session new dev
+lugterm new dev -d
+
+# Manage sessions/windows/panes from another terminal
+lugterm session list
+lugterm ls
+lugterm pane split -t dev --direction down --size 30%
+lugterm split --direction right
+lugterm pane send -t dev:1.1 "cargo test" --enter
+lugterm pane capture -t dev:1.1 --scrollback --lines 200
+
+# Manage the server
+lugterm server start
+lugterm status
+lugterm server reload
+lugterm server stop --yes
+
+# Attach later
+lugterm attach dev
 ```
 
-`doctor` inspects the resolved configuration, data, cache, state, and socket
-paths, reports whether a server socket is present, and checks terminal
-environment variables. `--config` and `--socket` override the corresponding
-paths for its checks. It never creates directories or modifies files. It exits
-`0` for `ok` or `warn` and `1` for a failed check.
+Inside an attached session, `Ctrl-b` is the default leader (configurable with
+`leader "C-a"` in `config.kdl`): `d` detach, `c` new window, `n`/`p` next/prev
+window, `%`/`"` split right/down, `h/j/k/l` or arrows focus, `o` next pane, `x`
+close pane, `z` toggle zoom.
 
 ## CLI overview
 
-Operational commands:
+Canonical commands and aliases:
 
-```sh
-lugterm doctor [--json|-o jsonl] [--config PATH] [--socket PATH]
-lugterm completion <bash|zsh|fish|nushell>
-lugterm commands [--all] [--json|-o jsonl]
-lugterm help [COMMAND...]          # lugterm help --all for full reference
-lugterm man [COMMAND...]           # roff man page on stdout
-```
+| Domain | Canonical | Alias | Operations |
+|---|---|---|---|
+| Sessions | `session` | `s` | `new`, `list`, `attach`, `detach`, `switch`, `rename`, `close`, `export`, `import`, `group` |
+| Windows | `window` | `w` | `new`, `list`, `select`, `rename`, `close`, `reorder`, `move` |
+| Panes | `pane` | `p` | `split`, `close`, `focus`, `swap`, `move`, `zoom`, `resize`, `list`, `capture`, `send`, `hide`, `show`, `mark` |
+| Buffers | `buffer` | `b` | `list`, `show`, `set`, `paste`, `delete` |
+| Config | `config` | `cfg` | `path`, `show`, `get`, `validate` |
+| Server | `server` | `srv` | `start`, `run`, `stop`, `restart`, `reload`, `status` |
+| Hooks | `hook` | `hk` | `list`, `add`, `remove`, `test` |
+| Status | `status` | `st` | Inspect server state |
+| Doctor | `doctor` | `doc` | Diagnose environment |
+| Completion | `completion` | `comp` | Shell completions |
 
-Global options accepted before or after commands:
+Quick shortcuts: `new`, `ls`, `attach`/`a`, `detach`, `kill`, `split`.
 
-```text
--t, --target <TARGET>    -o, --output <FORMAT>    --json
--q, --quiet              -v, --verbose (repeat)   -y, --yes
--f, --force              --dry-run                --color <auto|always|never>
---config <PATH>          --socket <PATH>          --timeout <TIME>
-```
+Global options: `--config <PATH>`, `--socket <PATH>`, `--json`, `-v/--verbose`,
+`-t/--target`, `-y/--yes`, `-h/--help`, `-V/--version`.
 
-The command contract follows `lugterm <domain> <verb> [arguments] [options]`
-with consistent short aliases:
+Running `lugterm` or `lugterm --help` shows root help; `lugterm <COMMAND> --help`
+shows nested help. See [docs/cli.md](docs/cli.md) for the full command reference,
+target syntax, JSON output, exit codes, completions, and examples.
 
-```sh
-lugterm session new dev     # canonical
-lugterm new dev             # quick command
-lugterm s n dev             # domain + verb aliases
-lugterm session list
-lugterm ls
-lugterm pane split --direction down --size 30%
-lugterm split --direction down
-lugterm pane resize --grow right --by 10%
-lugterm config validate
-lugterm server status
-```
+## Configuration
 
-Short forms dispatch the same canonical operation. Commands for sessions,
-windows, panes, buffers, config, server, hooks, and status are registered and
-validate their arguments, but the runtime that performs them is not implemented
-yet: invoking them exits with code `9` and a clear `not_implemented` error
-(JSON error on stderr with `--json`). Help, completion contracts, and man pages
-are fully generated for these commands and mark them as planned.
-
-Unknown commands and options produce deterministic suggestions, and `lugterm`
-without arguments prints help and exits `0`. See [docs/cli.md](docs/cli.md) for
-the full command tree, aliases, options, output schemas, exit codes, target
-syntax, completion installation, and automation behavior.
-
-## Configuration and layout examples (planned)
-
-Lugterm will use KDL as its primary configuration format. The following
-examples describe the planned syntax; **they are not parsed yet**:
+`config.kdl` supports the implemented schema:
 
 ```kdl
-// ~/.config/lugterm/config.kdl (planned)
 leader "C-a"
-
-keybindings {
-    mode "normal" {
-        bind "h" { pane focus left }
-        bind "l" { pane focus right }
-        bind "s" { pane split --direction down }
-        bind "z" { pane zoom }
-    }
-}
-
-status {
-    left "{session} : {window}"
-    right "{time}"
-}
-
-theme name="catppuccin-mocha"
-```
-
-```kdl
-// dev.kdl (planned)
-layout name="dev" {
-    tab name="editor" {
-        pane size="60%" command="hx ."
-        pane size="30%" {
-            split direction="down" {
-                pane command="cargo test"
-                pane command="cargo watch -x check"
-            }
-        }
-        pane size="10%" { stack }
-    }
-    tab name="logs" {
-        pane command="journalctl -f"
-    }
+shell "/bin/bash"
+scrollback 10000
+hooks {
+    event "session-created" { run "notify-send lugterm \"$LUGTERM_SESSION\"" }
 }
 ```
 
-See [docs/configuration.md](docs/configuration.md) for the current design
-sketch and [ROADMAP.md](ROADMAP.md) for delivery phases.
+Validate with `lugterm config validate`; inspect with `lugterm config show` or
+`lugterm config get <key>`. See [docs/configuration.md](docs/configuration.md).
+Declarative KDL layouts remain planned.
 
 ## Plugin SDK overview
 
-`lugterm-sdk` is a separate crate that defines the public Rust API for plugins.
-Phase 0 establishes its foundation:
-
-- `ApiVersion` and `API_VERSION` with major/minor compatibility rules.
-- Stable identifiers (`SessionId`, `WindowId`, `PaneId`).
-- Capability declarations (`state_read`, `status_bar`, `events`, ...).
-- `PluginMetadata` validation against a host API version.
-- Structured `SdkError` values.
-
-The planned runtime uses an out-of-process plugin host (sidecar process over
-stdio JSON-RPC) so plugins are crash-isolated, versioned independently, and not
-tied to Rust's unstable ABI. The protocol is deferred to Phase 7; see
+`lugterm-sdk` defines the public Rust API boundary: `API_VERSION` /
+`ApiVersion` compatibility, stable identifiers (`SessionId`, `WindowId`,
+`PaneId`), capability declarations, plugin metadata validation, and structured
+errors. The out-of-process plugin runtime is planned for a later phase; see
 [docs/plugin-sdk.md](docs/plugin-sdk.md).
 
 ## Development
 
-Requirements: stable Rust (1.88+), Git. The workspace contains the application
-package `lugterm` and the `lugterm-sdk` crate.
+Requirements: stable Rust (1.88+), Git. The workspace contains `lugterm` and
+`lugterm-sdk`. On Unix, `tmux` is optional and used only by black-box comparison
+tests.
 
 ```sh
 cargo fmt --all -- --check
@@ -239,25 +156,26 @@ cargo test --workspace --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [ARCHITECTURE.md](ARCHITECTURE.md),
-and [docs/testing.md](docs/testing.md).
+Tests include:
 
-## Testing
+- Unit tests for terminal emulation, layout, config, engine, protocol, and IPC.
+- CLI help/alias/config/completion tests.
+- Native end-to-end tests with real PTYs, processes, server IPC, attach client,
+  resizing, detach/reconnect, multiple clients, buffers/groups/hooks,
+  export/import, config reload, and cleanup.
+- tmux comparison tests running in isolated sockets when `tmux` is installed.
 
-Unit tests live beside modules; end-to-end CLI tests live in `tests/cli.rs` and
-run the compiled binary with a cleared environment for determinism. Run
-`cargo test --workspace --all-targets`. CI runs formatting, Clippy, checks,
-tests, and documentation on Linux, macOS, and Windows.
+See [docs/testing.md](docs/testing.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — module boundaries, concurrency, IPC, and plugin runtime decisions.
-- [ROADMAP.md](ROADMAP.md) — phased delivery plan and status.
-- [docs/cli.md](docs/cli.md) — CLI reference: status, grammar, aliases, global options, output, exit codes, target syntax, completions, and man pages.
-- [docs/configuration.md](docs/configuration.md) — planned KDL configuration and layouts.
-- [docs/testing.md](docs/testing.md) — test strategy, harness, and CI gates.
-- [docs/plugin-sdk.md](docs/plugin-sdk.md) — SDK status, versioning, capabilities, and runtime plan.
-- [docs/acceptance-checklist.md](docs/acceptance-checklist.md) — phase-by-phase acceptance criteria.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — module layout, runtime model, IPC, and decisions.
+- [ROADMAP.md](ROADMAP.md) — delivery phases and status.
+- [docs/cli.md](docs/cli.md) — CLI reference.
+- [docs/configuration.md](docs/configuration.md) — KDL configuration schema.
+- [docs/testing.md](docs/testing.md) — test strategy and coverage.
+- [docs/plugin-sdk.md](docs/plugin-sdk.md) — SDK boundary status.
+- [docs/acceptance-checklist.md](docs/acceptance-checklist.md) — phase acceptance criteria.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow and quality gates.
 - [CHANGELOG.md](CHANGELOG.md) — notable changes.
 

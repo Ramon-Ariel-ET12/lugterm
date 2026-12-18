@@ -1,122 +1,845 @@
-//! Command-line interface.
-//!
-//! The CLI is a thin presentation layer: argument definitions live in
-//! [`args`], help/discovery/suggestions in [`help`], output helpers in
-//! [`output`]. Commands invoke application functionality and render results;
-//! no business logic lives here.
+//! Command-line interface: parsing, dispatch, rendering.
 
 pub mod args;
-pub mod help;
-pub mod output;
 
-pub use args::{
-    Cli, Command, CompletionShell, GlobalArgs, OperationTimeout, PaneSize, is_implemented_parts,
-};
-pub use help::{
-    CommandEntry, CommandKind, CommandStatus, build_root, help_text_for_invocation, list_commands,
-    render_all_reference, render_root_help, suggestions_for_invocation, suggestions_for_unknown,
-};
-pub use output::{ColorChoice, OutputFormat, Style, write_bytes_stdout, write_stdout};
 use std::fmt::Write as _;
+use std::io::{self, IsTerminal, Read, Write};
 
-use clap::{Command as ClapCommand, CommandFactory, FromArgMatches};
+use clap::{CommandFactory, Parser};
 use clap_complete::Shell as ClapShell;
 use clap_complete_nushell::Nushell;
 
+use crate::attach;
+use crate::client::{self, ConnectionOptions};
+use crate::config;
 use crate::diagnostics::DoctorReport;
 use crate::diagnostics::doctor::DoctorOptions;
 use crate::error::{EXIT_FAILURE, EXIT_SUCCESS, LugtermError};
+use crate::protocol::{Request, ResponseData, ServerStatus};
+use crate::server::resolve_socket_path;
 
-/// Parses CLI arguments from the process environment.
-pub fn parse_from_env() -> Result<Cli, clap::Error> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    parse_cli(args)
-}
+pub use args::{
+    Cli, Command, CompletionShell, GlobalArgs, PaneSplitArgs, SessionAttachArgs, SessionCloseArgs,
+    SessionDetachArgs, SessionNewArgs,
+};
 
 /// Parses CLI arguments.
-///
-/// Clap errors and help are rendered deterministically as plain text; `--color`
-/// controls ANSI styling of human command output (doctor/commands).
-pub fn parse_cli(args: Vec<String>) -> Result<Cli, clap::Error> {
-    let command = <Cli as CommandFactory>::command().color(clap::ColorChoice::Never);
-    let matches =
-        command.try_get_matches_from(std::iter::once("lugterm".to_owned()).chain(args))?;
-    <Cli as FromArgMatches>::from_arg_matches(&matches)
+pub fn parse_cli(args: &[String]) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(std::iter::once("lugterm".to_owned()).chain(args.iter().cloned()))
 }
 
-/// Returns `true` when raw arguments request JSON or JSONL output.
-pub fn wants_json_output(args: &[String]) -> bool {
-    let root = build_root();
-    help::scan_invocation(&root, args).json_requested
-}
+/// Executes a parsed command.
+pub async fn run(cli: Cli) -> Result<u8, LugtermError> {
+    let global = cli.global;
+    let json = global.json;
 
-/// Executes a parsed command and returns the process exit code.
-pub fn run(cli: Cli) -> Result<u8, LugtermError> {
-    let format = cli.global.output_format();
-    let style =
-        Style::new(format == OutputFormat::Human && output::stdout_color_choice(cli.global.color));
-
-    let Some(command) = cli.command else {
-        if format.is_json() {
-            return Err(LugtermError::Usage(
-                "--output json requires a command; try 'lugterm commands --all --json' or 'lugterm doctor --json'"
-                    .to_owned(),
-            ));
+    match cli.command {
+        Command::Session { command } => run_session(command, &global).await,
+        Command::New(args) => session_new(args, &global).await,
+        Command::Ls => {
+            let response = send_request(&global, true, Request::SessionList).await?;
+            print_response(response, json)
         }
-        let root = build_root();
-        write_stdout(&render_root_help(&root))?;
-        return Ok(EXIT_SUCCESS);
-    };
+        Command::Attach(args) => session_attach(args, &global).await,
+        Command::Detach(args) => session_detach(args, &global).await,
+        Command::Kill(args) => session_close(args, &global).await,
+        Command::Window { command } => run_window(command, &global).await,
+        Command::Pane { command } => run_pane(command, &global).await,
+        Command::Split(args) => pane_split(args, &global).await,
+        Command::Buffer { command } => run_buffer(command, &global).await,
+        Command::Config { command } => run_config(command, &global),
+        Command::Server { command } => run_server_command(command, &global).await,
+        Command::Hook { command } => run_hook(command, &global).await,
+        Command::Status => server_status_output(&global, json).await,
+        Command::Doctor => run_doctor(&global, json),
+        Command::Completion { shell } => run_completion(shell),
+    }
+}
 
-    tracing::debug!(command = %command.canonical_name(), format = %format, "dispatching command");
+fn connection_options(
+    global: &GlobalArgs,
+    auto_start: bool,
+) -> Result<ConnectionOptions, LugtermError> {
+    ConnectionOptions::new(
+        global.socket.as_deref(),
+        global.config.as_deref(),
+        auto_start,
+    )
+}
 
+async fn send_request(
+    global: &GlobalArgs,
+    auto_start: bool,
+    request: Request,
+) -> Result<ResponseData, LugtermError> {
+    let options = connection_options(global, auto_start)?;
+    client::send_request(&options, request).await
+}
+
+fn target_one(global: &GlobalArgs) -> Option<String> {
+    global.target.last().cloned().or_else(|| {
+        std::env::var("LUGTERM_PANE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::var("LUGTERM_SESSION")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+            })
+    })
+}
+
+async fn run_session(
+    command: args::SessionCommand,
+    global: &GlobalArgs,
+) -> Result<u8, LugtermError> {
     match command {
-        Command::Doctor => run_doctor(&cli.global, format, style),
-        Command::Completion { shell } => {
-            reject_machine_output(format, "completion")?;
-            run_completion(shell)
+        args::SessionCommand::New(args) => session_new(args, global).await,
+        args::SessionCommand::List => {
+            let response = send_request(global, true, Request::SessionList).await?;
+            print_response(response, global.json)
         }
-        Command::Commands { all } => run_commands(format, all, style),
-        Command::Help { all, command } => {
-            reject_machine_output(format, "help")?;
-            run_help(all, &command)
+        args::SessionCommand::Attach(args) => session_attach(args, global).await,
+        args::SessionCommand::Detach(args) => session_detach(args, global).await,
+        args::SessionCommand::Switch(args) => {
+            let destination = args
+                .session
+                .or_else(|| global.target.last().cloned())
+                .ok_or_else(|| {
+                    LugtermError::Usage("session switch requires a destination session".to_owned())
+                })?;
+            let from = std::env::var("LUGTERM_SESSION")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    std::env::var("LUGTERM_PANE")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                });
+            let response = send_request(
+                global,
+                true,
+                Request::SessionSwitch {
+                    from,
+                    target: destination,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
         }
-        Command::Man { command } => {
-            reject_machine_output(format, "man")?;
-            run_man(&command)
+        args::SessionCommand::Rename(args) => {
+            let response = send_request(
+                global,
+                true,
+                Request::SessionRename {
+                    target: target_one(global),
+                    name: args.name,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
         }
-        other => Err(LugtermError::NotImplemented {
-            command: other.canonical_name(),
-            area: other.planned_area(),
-        }),
+        args::SessionCommand::Close(args) => session_close(args, global).await,
+        args::SessionCommand::Export(args) => {
+            let response = send_request(
+                global,
+                true,
+                Request::SessionExport {
+                    target: target_one(global),
+                    scrollback: args.scrollback,
+                },
+            )
+            .await?;
+            if let ResponseData::Exported { session, data, .. } = &response
+                && let Some(path) = args.to
+            {
+                std::fs::write(&path, data)?;
+                if global.json {
+                    return print_response(response, true);
+                }
+                println!("exported session {session} to {}", path.display());
+                return Ok(EXIT_SUCCESS);
+            }
+            print_response(response, global.json)
+        }
+        args::SessionCommand::Import(args) => {
+            let data = match args.file.as_deref() {
+                Some("-") | None => {
+                    let mut buffer = String::new();
+                    io::stdin().read_to_string(&mut buffer)?;
+                    buffer
+                }
+                Some(file) => std::fs::read_to_string(file)?,
+            };
+            let response = send_request(
+                global,
+                true,
+                Request::SessionImport {
+                    data,
+                    name: args.name,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::SessionCommand::Group(group) => match group.command {
+            args::SessionGroupCommand::Add { group, sessions } => {
+                let response = send_request(
+                    global,
+                    true,
+                    Request::SessionGroupAdd {
+                        group,
+                        targets: sessions,
+                    },
+                )
+                .await?;
+                print_response(response, global.json)
+            }
+            args::SessionGroupCommand::Remove { group, sessions } => {
+                let response = send_request(
+                    global,
+                    true,
+                    Request::SessionGroupRemove {
+                        group,
+                        targets: sessions,
+                    },
+                )
+                .await?;
+                print_response(response, global.json)
+            }
+            args::SessionGroupCommand::List => {
+                let response = send_request(global, true, Request::SessionGroupList).await?;
+                print_response(response, global.json)
+            }
+            args::SessionGroupCommand::Delete { group } => {
+                let response =
+                    send_request(global, true, Request::SessionGroupDelete { group }).await?;
+                print_response(response, global.json)
+            }
+        },
     }
 }
 
-fn reject_machine_output(format: OutputFormat, command: &str) -> Result<(), LugtermError> {
-    if format.is_json() {
-        return Err(LugtermError::Usage(format!(
-            "--output {format} is not supported for '{command}'"
-        )));
+async fn session_new(args: SessionNewArgs, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    let response = send_request(
+        global,
+        true,
+        Request::SessionNew {
+            name: args.name,
+            cwd: args.cwd,
+            command: args.command,
+        },
+    )
+    .await?;
+    let session_name = match &response {
+        ResponseData::SessionCreated { session } => session.name.clone(),
+        _ => String::new(),
+    };
+    if !args.detach && io::stdout().is_terminal() && !global.json {
+        return attach::attach(
+            global.socket.as_deref(),
+            global.config.as_deref(),
+            Some(session_name),
+        )
+        .await;
     }
-    Ok(())
+    print_response(response, global.json)
 }
 
-fn run_doctor(global: &GlobalArgs, format: OutputFormat, style: Style) -> Result<u8, LugtermError> {
+async fn session_attach(args: SessionAttachArgs, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    let target = args.session.or_else(|| target_one(global));
+    attach::attach(global.socket.as_deref(), global.config.as_deref(), target).await
+}
+
+async fn session_detach(args: SessionDetachArgs, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    let target = args.session.or_else(|| target_one(global));
+    let response = send_request(global, false, Request::SessionDetach { target }).await?;
+    print_response(response, global.json)
+}
+
+async fn session_close(args: SessionCloseArgs, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    let mut targets = args.sessions;
+    if targets.is_empty() && !global.target.is_empty() {
+        targets = global.target.clone();
+    }
+    if !confirm(global, "close session(s)?")? {
+        println!("aborted");
+        return Ok(EXIT_FAILURE);
+    }
+    let response = send_request(global, true, Request::SessionClose { targets }).await?;
+    print_response(response, global.json)
+}
+
+async fn run_window(command: args::WindowCommand, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    match command {
+        args::WindowCommand::New(args) => {
+            let response = send_request(
+                global,
+                true,
+                Request::WindowNew {
+                    target: target_one(global),
+                    name: args.name,
+                    cwd: args.cwd,
+                    command: args.command,
+                    index: args.index,
+                    no_focus: args.no_focus,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::WindowCommand::List => {
+            let response = send_request(
+                global,
+                true,
+                Request::WindowList {
+                    target: target_one(global),
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::WindowCommand::Select { selection } => {
+            let response = send_request(
+                global,
+                true,
+                Request::WindowSelect {
+                    session: target_one(global),
+                    selection,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::WindowCommand::Rename { name } => {
+            let response = send_request(
+                global,
+                true,
+                Request::WindowRename {
+                    target: target_one(global),
+                    name,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::WindowCommand::Close { windows } => {
+            if !confirm(global, "close window(s)?")? {
+                println!("aborted");
+                return Ok(EXIT_FAILURE);
+            }
+            let response = send_request(
+                global,
+                true,
+                Request::WindowClose {
+                    target: target_one(global),
+                    targets: windows,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::WindowCommand::Reorder {
+            index,
+            before,
+            after,
+        } => {
+            let response = send_request(
+                global,
+                true,
+                Request::WindowReorder {
+                    target: target_one(global),
+                    index,
+                    before,
+                    after,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::WindowCommand::Move { to_session, index } => {
+            let response = send_request(
+                global,
+                true,
+                Request::WindowMove {
+                    target: target_one(global),
+                    to_session,
+                    index,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+    }
+}
+
+async fn run_pane(command: args::PaneCommand, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    match command {
+        args::PaneCommand::Split(args) => pane_split(args, global).await,
+        args::PaneCommand::Close { panes } => {
+            if !confirm(global, "close pane(s)?")? {
+                println!("aborted");
+                return Ok(EXIT_FAILURE);
+            }
+            let response = send_request(
+                global,
+                true,
+                Request::PaneClose {
+                    target: target_one(global),
+                    targets: panes,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Focus { direction } => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneFocus {
+                    target: target_one(global),
+                    direction: direction.into(),
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Swap { with } => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneSwap {
+                    target: target_one(global),
+                    with,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Move {
+            to,
+            index,
+            before,
+            after,
+        } => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneMove {
+                    target: target_one(global),
+                    to_window: to,
+                    index,
+                    before,
+                    after,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Zoom { on, off } => {
+            let mode = if on {
+                Some(true)
+            } else if off {
+                Some(false)
+            } else {
+                None
+            };
+            let response = send_request(
+                global,
+                true,
+                Request::PaneZoom {
+                    target: target_one(global),
+                    mode,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Resize { grow, shrink, by } => {
+            let (is_grow, edge) = if let Some(edge) = grow {
+                (true, edge)
+            } else if let Some(edge) = shrink {
+                (false, edge)
+            } else {
+                return Err(LugtermError::InvalidInput(
+                    "pane resize requires --grow or --shrink".to_owned(),
+                ));
+            };
+            let response = send_request(
+                global,
+                true,
+                Request::PaneResize {
+                    target: target_one(global),
+                    grow: is_grow,
+                    direction: edge.into(),
+                    amount: by,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::List { all } => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneList {
+                    target: target_one(global),
+                    all,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Capture {
+            scrollback,
+            lines,
+            to_buffer,
+            to,
+        } => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneCapture {
+                    target: target_one(global),
+                    scrollback,
+                    lines,
+                },
+            )
+            .await?;
+            let content = match &response {
+                ResponseData::Capture { content } => content.clone(),
+                _ => String::new(),
+            };
+            if let Some(buffer) = to_buffer {
+                let _ = send_request(
+                    global,
+                    true,
+                    Request::BufferSet {
+                        name: buffer,
+                        data: content,
+                    },
+                )
+                .await?;
+                if global.json {
+                    return print_response(response, true);
+                }
+                println!("captured pane output into buffer");
+                return Ok(EXIT_SUCCESS);
+            }
+            if let Some(path) = to {
+                std::fs::write(&path, content)?;
+                if global.json {
+                    return print_response(response, true);
+                }
+                println!("captured pane output to {}", path.display());
+                return Ok(EXIT_SUCCESS);
+            }
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Send {
+            text,
+            stdin,
+            enter,
+            keys,
+        } => {
+            let mut data = Vec::new();
+            if let Some(keys) = keys {
+                data.extend(parse_keys(&keys)?);
+            } else {
+                if !text.is_empty() {
+                    data.extend_from_slice(text.join(" ").as_bytes());
+                }
+                if stdin {
+                    let mut buffer = String::new();
+                    io::stdin().read_to_string(&mut buffer)?;
+                    data.extend_from_slice(buffer.as_bytes());
+                }
+            }
+            if enter {
+                data.push(b'\r');
+            }
+            if data.is_empty() {
+                return Err(LugtermError::InvalidInput("nothing to send".to_owned()));
+            }
+            let response = send_request(
+                global,
+                true,
+                Request::PaneSend {
+                    target: target_one(global),
+                    data,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Hide => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneHide {
+                    target: target_one(global),
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Show => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneShow {
+                    target: target_one(global),
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::PaneCommand::Mark => {
+            let response = send_request(
+                global,
+                true,
+                Request::PaneMark {
+                    target: target_one(global),
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+    }
+}
+
+async fn pane_split(args: PaneSplitArgs, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    let response = send_request(
+        global,
+        true,
+        Request::PaneSplit {
+            target: target_one(global),
+            direction: args.direction.into(),
+            size: args.size,
+            cwd: args.cwd,
+            command: args.command,
+            no_focus: args.no_focus,
+        },
+    )
+    .await?;
+    print_response(response, global.json)
+}
+
+async fn run_buffer(command: args::BufferCommand, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    match command {
+        args::BufferCommand::List => {
+            let response = send_request(global, true, Request::BufferList).await?;
+            print_response(response, global.json)
+        }
+        args::BufferCommand::Show { name } => {
+            let response = send_request(global, true, Request::BufferShow { name }).await?;
+            print_response(response, global.json)
+        }
+        args::BufferCommand::Set { name, file } => {
+            let data = match file.as_deref() {
+                None | Some("-") => {
+                    let mut buffer = String::new();
+                    io::stdin().read_to_string(&mut buffer)?;
+                    buffer
+                }
+                Some(path) => std::fs::read_to_string(path)?,
+            };
+            let response = send_request(global, true, Request::BufferSet { name, data }).await?;
+            print_response(response, global.json)
+        }
+        args::BufferCommand::Paste { name, enter } => {
+            let response = send_request(
+                global,
+                true,
+                Request::BufferPaste {
+                    name,
+                    target: target_one(global),
+                    enter,
+                },
+            )
+            .await?;
+            print_response(response, global.json)
+        }
+        args::BufferCommand::Delete { names } => {
+            let response = send_request(global, true, Request::BufferDelete { names }).await?;
+            print_response(response, global.json)
+        }
+    }
+}
+
+fn run_config(command: args::ConfigCommand, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    match command {
+        args::ConfigCommand::Path => {
+            let path = config::config_path(global.config.as_deref())?;
+            if global.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"path": path.display().to_string()})
+                    )?
+                );
+            } else {
+                println!("{}", path.display());
+            }
+            Ok(EXIT_SUCCESS)
+        }
+        args::ConfigCommand::Show { effective: _ } => {
+            let (config, _path) = config::load(global.config.as_deref())?;
+            if global.json {
+                println!("{}", serde_json::to_string_pretty(&config)?);
+            } else {
+                print!("{}", config::show_config(&config));
+            }
+            Ok(EXIT_SUCCESS)
+        }
+        args::ConfigCommand::Get { key } => {
+            let (config, _path) = config::load(global.config.as_deref())?;
+            let value = config::get_value(&config, &key)?;
+            if global.json {
+                println!("{}", serde_json::to_string(&value)?);
+            } else {
+                println!("{value}");
+            }
+            Ok(EXIT_SUCCESS)
+        }
+        args::ConfigCommand::Validate { file } => {
+            let (config, path) = if let Some(file) = file {
+                let config = config::validate_file(&file)?;
+                (config, file)
+            } else if let Some(override_path) = &global.config {
+                let config = config::validate_file(override_path)?;
+                (config, override_path.clone())
+            } else {
+                let path = config::config_path(None)?;
+                if path.exists() {
+                    let config = config::validate_file(&path)?;
+                    (config, path)
+                } else {
+                    (config::Config::default(), path)
+                }
+            };
+            if global.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "valid": true,
+                        "path": path.display().to_string(),
+                        "config": config,
+                    }))?
+                );
+            } else {
+                println!("configuration valid: {}", path.display());
+            }
+            Ok(EXIT_SUCCESS)
+        }
+    }
+}
+
+async fn run_server_command(
+    command: args::ServerCommand,
+    global: &GlobalArgs,
+) -> Result<u8, LugtermError> {
+    let socket = resolve_socket_path(global.socket.as_deref())?;
+    match command {
+        args::ServerCommand::Start => {
+            if client::server_is_running(&socket).await {
+                let status = client::server_status(&socket).await?;
+                return print_response(ResponseData::Status(status), global.json);
+            }
+            client::spawn_server_detached(&socket, global.config.as_deref())?;
+            let status = client::wait_for_server(&socket).await?;
+            print_response(ResponseData::Status(status), global.json)
+        }
+        args::ServerCommand::Run => {
+            crate::server::run_server(socket, global.config.clone()).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        args::ServerCommand::Stop => {
+            if !client::server_is_running(&socket).await {
+                return Err(LugtermError::Unavailable(format!(
+                    "server is not running at {}",
+                    socket.display()
+                )));
+            }
+            if !confirm(global, "stop the server and terminate all sessions?")? {
+                println!("aborted");
+                return Ok(EXIT_FAILURE);
+            }
+            let response = send_request(global, false, Request::ServerStop).await?;
+            // Wait for the socket to disappear / server to exit.
+            for _ in 0..40 {
+                if !client::server_is_running(&socket).await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            print_response(response, global.json)
+        }
+        args::ServerCommand::Restart => {
+            if client::server_is_running(&socket).await {
+                if !confirm(global, "restart the server and terminate all sessions?")? {
+                    println!("aborted");
+                    return Ok(EXIT_FAILURE);
+                }
+                let _ = send_request(global, false, Request::ServerStop).await;
+                for _ in 0..60 {
+                    if !client::server_is_running(&socket).await {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            client::spawn_server_detached(&socket, global.config.as_deref())?;
+            let status = client::wait_for_server(&socket).await?;
+            print_response(ResponseData::Status(status), global.json)
+        }
+        args::ServerCommand::Reload => {
+            let response = send_request(global, false, Request::ReloadConfig).await?;
+            print_response(response, global.json)
+        }
+        args::ServerCommand::Status => server_status_output(global, global.json).await,
+    }
+}
+
+async fn run_hook(command: args::HookCommand, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    match command {
+        args::HookCommand::List => {
+            let response = send_request(global, true, Request::HookList).await?;
+            print_response(response, global.json)
+        }
+        args::HookCommand::Add { event, run } => {
+            let response = send_request(global, true, Request::HookAdd { event, run }).await?;
+            print_response(response, global.json)
+        }
+        args::HookCommand::Remove { id } => {
+            let response = send_request(global, true, Request::HookRemove { id }).await?;
+            print_response(response, global.json)
+        }
+        args::HookCommand::Test { event } => {
+            let response = send_request(global, true, Request::HookTest { event }).await?;
+            print_response(response, global.json)
+        }
+    }
+}
+
+async fn server_status_output(global: &GlobalArgs, json: bool) -> Result<u8, LugtermError> {
+    let socket = resolve_socket_path(global.socket.as_deref())?;
+    let status = client::server_status(&socket).await?;
+    print_response(ResponseData::Status(status), json)
+}
+
+fn run_doctor(global: &GlobalArgs, json: bool) -> Result<u8, LugtermError> {
     let options = DoctorOptions {
         socket_override: global.socket.clone(),
         config_override: global.config.clone(),
     };
     let report = DoctorReport::run_with_options(&options);
-    let mut output = match format {
-        OutputFormat::Human => report.render_human_with_color(style.is_colored()),
-        OutputFormat::Json => report.to_json()?,
-        OutputFormat::Jsonl => report.to_jsonl()?,
+    let output = if json {
+        report.to_json()?
+    } else {
+        report.render_human()
     };
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
-    write_stdout(&output)?;
-
+    print_text(&output)?;
     Ok(if report.has_failures() {
         EXIT_FAILURE
     } else {
@@ -125,8 +848,8 @@ fn run_doctor(global: &GlobalArgs, format: OutputFormat, style: Style) -> Result
 }
 
 fn run_completion(shell: CompletionShell) -> Result<u8, LugtermError> {
-    let mut command = build_root();
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut command = Cli::command();
+    let mut buffer = Vec::new();
     match shell {
         CompletionShell::Bash => {
             clap_complete::generate(ClapShell::Bash, &mut command, "lugterm", &mut buffer);
@@ -139,465 +862,348 @@ fn run_completion(shell: CompletionShell) -> Result<u8, LugtermError> {
         }
         CompletionShell::Nushell => {
             clap_complete::generate(Nushell, &mut command, "lugterm", &mut buffer);
-            let script = String::from_utf8_lossy(&buffer).into_owned();
-            buffer = augment_nushell_aliases(&script, &command).into_bytes();
         }
     }
-    write_bytes_stdout(&buffer)?;
+    write_stdout_bytes(&buffer)?;
     Ok(EXIT_SUCCESS)
 }
 
-/// clap_complete_nushell emits extern definitions for canonical command names
-/// only. Duplicate each extern block for every alias form so aliases receive
-/// the same flag and value completion.
-fn augment_nushell_aliases(script: &str, root: &ClapCommand) -> String {
-    let mut aliases_by_path = std::collections::BTreeMap::new();
-    for entry in list_commands(root, true) {
-        if !entry.aliases.is_empty() {
-            aliases_by_path.insert(format!("lugterm {}", entry.path), entry.aliases);
-        }
+fn print_response(response: ResponseData, json: bool) -> Result<u8, LugtermError> {
+    if json {
+        let mut text = serde_json::to_string_pretty(&response)?;
+        text.push('\n');
+        print_text(&text)?;
+        return Ok(EXIT_SUCCESS);
     }
-
-    let lines: Vec<&str> = script.lines().collect();
-    let mut extra = String::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
-        if let Some(rest) = line.strip_prefix("  export extern \"lugterm ")
-            && let Some(command_path) = rest.strip_suffix("\" [")
-        {
-            let key = format!("lugterm {command_path}");
-            let mut end = index + 1;
-            while end < lines.len() && lines[end] != "  ]" {
-                end += 1;
-            }
-            if end < lines.len()
-                && let Some(aliases) = aliases_by_path.get(&key)
-            {
-                for alias in aliases {
-                    let _ = writeln!(extra, "  export extern \"lugterm {alias}\" [");
-                    for body_line in &lines[index + 1..=end] {
-                        extra.push_str(body_line);
-                        extra.push('\n');
-                    }
-                    extra.push('\n');
-                }
-            }
-            index = end;
-        }
-        index += 1;
-    }
-
-    if extra.is_empty() {
-        return script.to_owned();
-    }
-    let extra = extra.trim_end_matches('\n');
-    if let Some(position) = script.rfind("\n}\n\nexport use completions *") {
-        let (before, after) = script.split_at(position);
-        format!("{before}\n{extra}{after}")
-    } else {
-        format!("{script}\n{extra}\n")
-    }
-}
-
-fn run_commands(format: OutputFormat, all: bool, style: Style) -> Result<u8, LugtermError> {
-    let root = build_root();
-    let all_entries = list_commands(&root, true);
-    let has_planned = all_entries
-        .iter()
-        .any(|entry| entry.status == CommandStatus::Planned);
-    let selected: Vec<CommandEntry> = if all {
-        all_entries
-    } else {
-        all_entries
-            .into_iter()
-            .filter(|entry| entry.status == CommandStatus::Implemented)
-            .collect()
-    };
-
-    match format {
-        OutputFormat::Human => {
-            let text = render_commands_human(&selected, all, has_planned, style);
-            write_stdout(&text)?;
-        }
-        OutputFormat::Json => {
-            let document = serde_json::json!({
-                "schema_version": 1,
-                "ok": true,
-                "data": { "commands": selected }
-            });
-            let mut text = serde_json::to_string_pretty(&document)?;
-            text.push('\n');
-            write_stdout(&text)?;
-        }
-        OutputFormat::Jsonl => {
-            let mut text = String::new();
-            for entry in &selected {
-                let line = serde_json::json!({
-                    "schema_version": 1,
-                    "ok": true,
-                    "data": entry
-                });
-                text.push_str(&serde_json::to_string(&line)?);
-                text.push('\n');
-            }
-            write_stdout(&text)?;
-        }
+    let text = render_human(&response);
+    if !text.is_empty() {
+        print_text(&text)?;
     }
     Ok(EXIT_SUCCESS)
 }
 
-fn render_commands_human(
-    entries: &[CommandEntry],
-    include_planned: bool,
-    has_planned: bool,
-    style: Style,
-) -> String {
+fn render_human(response: &ResponseData) -> String {
+    match response {
+        ResponseData::Ok => String::new(),
+        ResponseData::Pong { version } => format!("pong (protocol {version})\n"),
+        ResponseData::Status(status) => render_status(status),
+        ResponseData::SessionCreated { session } => {
+            format!("created session {} ({})\n", session.name, session.id)
+        }
+        ResponseData::Sessions { sessions } => {
+            if sessions.is_empty() {
+                return "no sessions\n".to_owned();
+            }
+            let rows: Vec<Vec<String>> = sessions
+                .iter()
+                .map(|session| {
+                    vec![
+                        session.name.clone(),
+                        session.id.clone(),
+                        session.windows.to_string(),
+                        session.attached_clients.to_string(),
+                        if session.active { "yes" } else { "no" }.to_owned(),
+                        session.group.clone().unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            table(
+                &["SESSION", "ID", "WINDOWS", "CLIENTS", "ACTIVE", "GROUP"],
+                &rows,
+            )
+        }
+        ResponseData::Attached { session, .. } => format!("attached to session {session}\n"),
+        ResponseData::Window { window } => format!(
+            "window {}:{} {} ({}){}\n",
+            window.session,
+            window.index,
+            window.name,
+            window.id,
+            if window.active { " [active]" } else { "" }
+        ),
+        ResponseData::Windows { windows } => {
+            if windows.is_empty() {
+                return "no windows\n".to_owned();
+            }
+            let rows: Vec<Vec<String>> = windows
+                .iter()
+                .map(|window| {
+                    vec![
+                        window.session.clone(),
+                        window.index.to_string(),
+                        window.name.clone(),
+                        window.id.clone(),
+                        window.pane_count.to_string(),
+                        if window.active { "yes" } else { "no" }.to_owned(),
+                        if window.zoomed { "yes" } else { "no" }.to_owned(),
+                    ]
+                })
+                .collect();
+            table(
+                &[
+                    "SESSION", "INDEX", "NAME", "ID", "PANES", "ACTIVE", "ZOOMED",
+                ],
+                &rows,
+            )
+        }
+        ResponseData::Pane { pane } => format!(
+            "pane {} {}:{} {} {}x{} {}{}{}\n",
+            pane.id,
+            pane.session,
+            pane.window_index,
+            pane.title,
+            pane.width,
+            pane.height,
+            if pane.active { "[active] " } else { "" },
+            if pane.hidden { "[hidden] " } else { "" },
+            if pane.marked { "[marked]" } else { "" }
+        ),
+        ResponseData::Panes { panes } => {
+            if panes.is_empty() {
+                return "no panes\n".to_owned();
+            }
+            let rows: Vec<Vec<String>> = panes
+                .iter()
+                .map(|pane| {
+                    vec![
+                        pane.id.clone(),
+                        format!("{}:{}.{}", pane.session, pane.window_index, pane.index),
+                        pane.window_name.clone(),
+                        pane.title.clone(),
+                        format!("{}x{}", pane.width, pane.height),
+                        pane.pid
+                            .map_or_else(|| "-".to_owned(), |pid| pid.to_string()),
+                        if pane.active { "yes" } else { "no" }.to_owned(),
+                        if pane.hidden { "yes" } else { "no" }.to_owned(),
+                        if pane.marked { "yes" } else { "no" }.to_owned(),
+                    ]
+                })
+                .collect();
+            table(
+                &[
+                    "PANE", "TARGET", "WINDOW", "TITLE", "SIZE", "PID", "ACTIVE", "HIDDEN",
+                    "MARKED",
+                ],
+                &rows,
+            )
+        }
+        ResponseData::Capture { content } => content.clone(),
+        ResponseData::Buffers { buffers } => {
+            if buffers.is_empty() {
+                return "no buffers\n".to_owned();
+            }
+            let rows: Vec<Vec<String>> = buffers
+                .iter()
+                .map(|buffer| vec![buffer.name.clone(), buffer.size.to_string()])
+                .collect();
+            table(&["BUFFER", "BYTES"], &rows)
+        }
+        ResponseData::BufferContent { content, .. } => content.clone(),
+        ResponseData::Hooks { hooks } => {
+            if hooks.is_empty() {
+                return "no hooks\n".to_owned();
+            }
+            let rows: Vec<Vec<String>> = hooks
+                .iter()
+                .map(|hook| {
+                    vec![
+                        hook.id.clone(),
+                        hook.event.clone(),
+                        hook.source.clone(),
+                        hook.run.clone(),
+                    ]
+                })
+                .collect();
+            table(&["ID", "EVENT", "SOURCE", "COMMAND"], &rows)
+        }
+        ResponseData::Hook { hook } => {
+            format!("added hook {} for {}\n", hook.id, hook.event)
+        }
+        ResponseData::HookTest { results } => {
+            if results.is_empty() {
+                return "no matching hooks\n".to_owned();
+            }
+            let mut out = String::new();
+            for result in results {
+                let _ = writeln!(
+                    out,
+                    "{} exit={} {}{}",
+                    result.id,
+                    result
+                        .exit_code
+                        .map_or_else(|| "?".to_owned(), |code| code.to_string()),
+                    if result.output.is_empty() { "" } else { ": " },
+                    result.output
+                );
+            }
+            out
+        }
+        ResponseData::Exported { data, .. } => data.clone(),
+        ResponseData::Imported { session } => {
+            format!("imported session {} ({})\n", session.name, session.id)
+        }
+        ResponseData::Groups { groups } => {
+            if groups.is_empty() {
+                return "no groups\n".to_owned();
+            }
+            let mut out = String::new();
+            for group in groups {
+                let _ = writeln!(out, "{}: {}", group.name, group.sessions.join(", "));
+            }
+            out
+        }
+        ResponseData::Reloaded {
+            path,
+            leader,
+            hooks,
+        } => format!("reloaded configuration {path} (leader {leader}, hooks {hooks})\n"),
+        ResponseData::Stopping => "server stopping\n".to_owned(),
+    }
+}
+
+fn render_status(status: &ServerStatus) -> String {
     let mut out = String::new();
-    let implemented: Vec<CommandEntry> = entries
-        .iter()
-        .filter(|entry| entry.status == CommandStatus::Implemented)
-        .cloned()
-        .collect();
-    let planned: Vec<CommandEntry> = entries
-        .iter()
-        .filter(|entry| entry.status == CommandStatus::Planned)
-        .cloned()
-        .collect();
+    let _ = writeln!(out, "server running");
+    let _ = writeln!(out, "pid: {}", status.pid);
+    let _ = writeln!(
+        out,
+        "version: {} (protocol {})",
+        status.version, status.protocol
+    );
+    let _ = writeln!(out, "socket: {}", status.socket);
+    let _ = writeln!(out, "config: {}", status.config);
+    let _ = writeln!(out, "leader: {}", status.leader);
+    let _ = writeln!(out, "sessions: {}", status.sessions);
+    let _ = writeln!(out, "clients: {}", status.clients);
+    let _ = writeln!(out, "uptime: {}ms", status.uptime_ms);
+    out
+}
 
-    write_command_table(&mut out, "IMPLEMENTED COMMANDS", &implemented, style, false);
-    if include_planned {
-        write_command_table(
-            &mut out,
-            "PLANNED COMMANDS (not operational in this build)",
-            &planned,
-            style,
-            true,
-        );
-    } else if has_planned {
-        out.push_str("Use 'lugterm commands --all' to include planned commands.\n");
+fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|header| header.len()).collect();
+    for row in rows {
+        for (index, cell) in row.iter().enumerate() {
+            if index < widths.len() {
+                widths[index] = widths[index].max(cell.len());
+            }
+        }
+    }
+    let mut out = String::new();
+    let header_line: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| format!("{header:<width$}", width = widths[index]))
+        .collect();
+    let _ = writeln!(out, "{}", header_line.join("  ").trim_end());
+    for row in rows {
+        let line: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| format!("{cell:<width$}", width = widths[index]))
+            .collect();
+        let _ = writeln!(out, "{}", line.join("  ").trim_end());
     }
     out
 }
 
-fn write_command_table(
-    out: &mut String,
-    title: &str,
-    entries: &[CommandEntry],
-    style: Style,
-    planned: bool,
-) {
-    let heading = if planned {
-        style.warn(title)
-    } else {
-        style.heading(title)
-    };
-    let _ = writeln!(out, "{heading} ({})", entries.len());
-    if entries.is_empty() {
-        let _ = writeln!(out, "  (none)\n");
-        return;
+fn print_text(text: &str) -> Result<(), LugtermError> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|_| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
     }
+}
 
-    let path_width = entries
-        .iter()
-        .map(|entry| entry.path.len())
-        .max()
-        .unwrap_or(0)
-        .max("COMMAND".len());
-    let alias_strings: Vec<String> = entries
-        .iter()
-        .map(|entry| {
-            if entry.aliases.is_empty() {
-                "-".to_owned()
-            } else {
-                entry.aliases.join(", ")
+fn write_stdout_bytes(bytes: &[u8]) -> Result<(), LugtermError> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(bytes).and_then(|_| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn confirm(global: &GlobalArgs, prompt: &str) -> Result<bool, LugtermError> {
+    if global.yes {
+        return Ok(true);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(true);
+    }
+    eprint!("{prompt} [y/N] ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn parse_keys(spec: &str) -> Result<Vec<u8>, LugtermError> {
+    let mut out = Vec::new();
+    for token in spec.split_whitespace() {
+        if let Some(rest) = token
+            .strip_prefix("C-")
+            .or_else(|| token.strip_prefix("c-"))
+        {
+            let mut chars = rest.chars();
+            let ch = chars
+                .next()
+                .ok_or_else(|| LugtermError::InvalidInput(format!("invalid key '{token}'")))?;
+            if chars.next().is_some() {
+                return Err(LugtermError::InvalidInput(format!("invalid key '{token}'")));
             }
-        })
-        .collect();
-    let alias_width = alias_strings
-        .iter()
-        .map(String::len)
-        .max()
-        .unwrap_or(0)
-        .max("ALIASES".len());
-
-    let header = style.dim(&format!(
-        "{:<path_width$}  {:<alias_width$}  SUMMARY",
-        "COMMAND", "ALIASES"
-    ));
-    let _ = writeln!(out, "  {header}");
-    for (entry, aliases) in entries.iter().zip(alias_strings.iter()) {
-        let _ = writeln!(
-            out,
-            "  {:<path_width$}  {:<alias_width$}  {}",
-            entry.path, aliases, entry.summary
-        );
-    }
-    let _ = writeln!(out);
-}
-
-fn run_help(all: bool, command: &[String]) -> Result<u8, LugtermError> {
-    if all && !command.is_empty() {
-        return Err(LugtermError::Usage(
-            "cannot combine --all with a command path".to_owned(),
-        ));
-    }
-    let root = build_root();
-    let text = if all {
-        render_all_reference(&root)
-    } else {
-        let path = help::resolve_help_topic(&root, command)
-            .map_err(|(message, suggestions)| topic_error(message, &suggestions))?;
-        help::render_help_for_path(&root, &path).ok_or_else(|| {
-            LugtermError::Failed(format!("failed to render help for '{}'", path.join(" ")))
-        })?
-    };
-    let text = if text.ends_with('\n') {
-        text
-    } else {
-        format!("{text}\n")
-    };
-    write_stdout(&text)?;
-    Ok(EXIT_SUCCESS)
-}
-
-fn run_man(command: &[String]) -> Result<u8, LugtermError> {
-    let root = build_root();
-    let path = help::resolve_help_topic(&root, command)
-        .map_err(|(message, suggestions)| topic_error(message, &suggestions))?;
-    let mut cmd = help::command_for_path(&root, &path)
-        .ok_or_else(|| LugtermError::Failed(format!("unknown man page '{}'", path.join(" "))))?;
-    let status_note = if path.is_empty() {
-        "STATUS: The CLI grammar, help, completion, man page, and command discovery are implemented; session/window/pane/config/server/hook/status commands are planned and not operational in this build.".to_owned()
-    } else {
-        cmd = cmd.bin_name(format!("lugterm {}", path.join(" ")));
-        let parts: Vec<&str> = path.iter().map(String::as_str).collect();
-        if is_implemented_parts(&parts) {
-            "STATUS: Implemented in this build.".to_owned()
-        } else {
-            "STATUS: Planned. The underlying application runtime is not implemented in this build; invoking this command exits with code 9 (not_implemented).".to_owned()
+            let code = match ch.to_ascii_lowercase() {
+                ' ' | '@' => 0,
+                'a'..='z' => (ch.to_ascii_lowercase() as u8) & 0x1f,
+                '[' => 27,
+                '\\' => 28,
+                ']' => 29,
+                '^' => 30,
+                '_' => 31,
+                _ => return Err(LugtermError::InvalidInput(format!("invalid key '{token}'"))),
+            };
+            out.push(code);
+            continue;
         }
-    };
-    let previous_help = cmd
-        .get_after_long_help()
-        .or_else(|| cmd.get_after_help())
-        .map(ToString::to_string)
-        .unwrap_or_default();
-    let after_help = if previous_help.trim().is_empty() {
-        status_note
-    } else {
-        format!("{}\n\n{status_note}", previous_help.trim_end())
-    };
-    cmd = cmd.after_help(after_help);
-    let man = clap_mangen::Man::new(cmd)
-        .title(if path.is_empty() {
-            "LUGTERM".to_owned()
-        } else {
-            format!("LUGTERM-{}", path.join("-").to_uppercase())
-        })
-        .source("lugterm")
-        .manual("Lugterm Manual");
-    let mut buffer: Vec<u8> = Vec::new();
-    man.render(&mut buffer)
-        .map_err(|err| LugtermError::Failed(format!("failed to render man page: {err}")))?;
-    write_bytes_stdout(&buffer)?;
-    Ok(EXIT_SUCCESS)
-}
-
-fn topic_error(message: String, suggestions: &[String]) -> LugtermError {
-    if suggestions.is_empty() {
-        return LugtermError::Usage(message);
-    }
-    let mut text = message;
-    text.push_str("\n\nDid you mean:\n");
-    for suggestion in suggestions {
-        text.push_str("  ");
-        text.push_str(suggestion);
-        text.push('\n');
-    }
-    text.pop();
-    LugtermError::Usage(text)
-}
-
-/// Renders a usage error with optional suggestions for clap failures.
-pub fn format_clap_error(err: &clap::Error, raw_args: &[String], wants_json: bool) -> String {
-    let base = err.to_string();
-    let suggestions = suggestions_for_invocation(&build_root(), raw_args);
-
-    let scan = help::scan_invocation(&build_root(), raw_args);
-    let help_command = if scan.path.is_empty() {
-        "lugterm --help".to_owned()
-    } else {
-        format!("lugterm {} --help", scan.path.join(" "))
-    };
-
-    if wants_json && err.use_stderr() {
-        let payload = serde_json::json!({
-            "error": {
-                "code": "usage_error",
-                "message": base.trim(),
-                "exit": err.exit_code(),
-                "suggestions": suggestions,
-                "hint": format!("run '{help_command}' for usage and examples"),
+        if let Some(rest) = token
+            .strip_prefix("M-")
+            .or_else(|| token.strip_prefix("m-"))
+        {
+            out.push(0x1b);
+            out.extend_from_slice(rest.as_bytes());
+            continue;
+        }
+        match token {
+            "Enter" | "Return" | "CR" => out.push(b'\r'),
+            "Tab" => out.push(b'\t'),
+            "BTab" | "BackTab" => out.extend_from_slice(b"\x1b[Z"),
+            "Esc" | "Escape" => out.push(0x1b),
+            "BSpace" | "Backspace" => out.push(0x7f),
+            "Space" => out.push(b' '),
+            "Up" => out.extend_from_slice(b"\x1b[A"),
+            "Down" => out.extend_from_slice(b"\x1b[B"),
+            "Right" => out.extend_from_slice(b"\x1b[C"),
+            "Left" => out.extend_from_slice(b"\x1b[D"),
+            "Home" => out.extend_from_slice(b"\x1b[H"),
+            "End" => out.extend_from_slice(b"\x1b[F"),
+            "PageUp" | "PPage" => out.extend_from_slice(b"\x1b[5~"),
+            "PageDown" | "NPage" => out.extend_from_slice(b"\x1b[6~"),
+            "Insert" | "IC" => out.extend_from_slice(b"\x1b[2~"),
+            "Delete" | "DC" => out.extend_from_slice(b"\x1b[3~"),
+            other => {
+                if other.chars().count() == 1 {
+                    out.extend_from_slice(other.as_bytes());
+                } else {
+                    return Err(LugtermError::InvalidInput(format!("unknown key '{other}'")));
+                }
             }
-        });
-        return serde_json::to_string(&payload).unwrap_or_else(|_| base.clone());
-    }
-
-    let mut text = base.trim_end().to_owned();
-    let existing_lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let extra: Vec<&String> = suggestions
-        .iter()
-        .filter(|suggestion| !existing_lines.contains(&suggestion.as_str()))
-        .collect();
-    if !extra.is_empty() {
-        text.push_str("\n\nDid you mean:\n");
-        for suggestion in extra {
-            let _ = writeln!(text, "  {suggestion}");
-        }
-        while text.ends_with('\n') {
-            text.pop();
         }
     }
-    if err.use_stderr() {
-        let _ = write!(text, "\n\nRun '{help_command}' for usage and examples.");
-    }
-    text
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(items: &[&str]) -> Vec<String> {
-        items.iter().map(|item| (*item).to_owned()).collect()
-    }
-
-    #[test]
-    fn json_flag_is_accepted_before_and_after_subcommand() {
-        let before = parse_cli(args(&["--json", "doctor"])).unwrap();
-        assert!(before.global.json);
-        assert!(matches!(before.command, Some(Command::Doctor)));
-
-        let after = parse_cli(args(&["doctor", "--json"])).unwrap();
-        assert!(after.global.json);
-    }
-
-    #[test]
-    fn no_arguments_has_no_command() {
-        let cli = parse_cli(Vec::new()).unwrap();
-        assert!(cli.command.is_none());
-    }
-
-    #[test]
-    fn completion_requires_a_known_shell() {
-        assert!(parse_cli(args(&["completion", "bash"])).is_ok());
-        assert!(parse_cli(args(&["completion", "nushell"])).is_ok());
-        assert!(parse_cli(args(&["completion", "tcsh"])).is_err());
-        assert!(parse_cli(args(&["completion"])).is_err());
-    }
-
-    #[test]
-    fn unknown_subcommand_is_a_usage_error() {
-        assert!(parse_cli(args(&["teleport"])).is_err());
-    }
-
-    #[test]
-    fn global_options_work_before_and_after_subcommands() {
-        let before = parse_cli(args(&[
-            "-t",
-            "dev",
-            "-o",
-            "json",
-            "-q",
-            "-vv",
-            "-y",
-            "-f",
-            "--dry-run",
-            "--color",
-            "never",
-            "--timeout",
-            "5s",
-            "doctor",
-        ]))
-        .unwrap();
-        assert_eq!(before.global.target, vec!["dev".to_owned()]);
-        assert_eq!(before.global.output_format(), OutputFormat::Json);
-        assert!(before.global.quiet);
-        assert_eq!(before.global.verbose, 2);
-        assert!(before.global.yes);
-        assert!(before.global.force);
-        assert!(before.global.dry_run);
-        assert_eq!(before.global.color, Some(ColorChoice::Never));
-        assert_eq!(
-            before.global.timeout.unwrap().duration(),
-            std::time::Duration::from_secs(5)
-        );
-
-        let after = parse_cli(args(&["doctor", "-o", "jsonl", "-v"])).unwrap();
-        assert_eq!(after.global.output_format(), OutputFormat::Jsonl);
-        assert_eq!(after.global.verbose, 1);
-    }
-
-    #[test]
-    fn repeated_targets_are_collected() {
-        let cli = parse_cli(args(&["-t", "dev", "-t", "staging", "session", "close"])).unwrap();
-        assert_eq!(
-            cli.global.target,
-            vec!["dev".to_owned(), "staging".to_owned()]
-        );
-    }
-
-    #[test]
-    fn conflicting_output_options_are_rejected() {
-        assert!(parse_cli(args(&["--json", "-o", "jsonl", "doctor"])).is_err());
-        assert!(parse_cli(args(&["--json", "-o", "json", "doctor"])).is_err());
-    }
-
-    #[test]
-    fn double_dash_ends_option_parsing() {
-        let cli = parse_cli(args(&["completion", "--", "bash"])).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Completion {
-                shell: CompletionShell::Bash
-            })
-        ));
-    }
-
-    #[test]
-    fn short_and_long_aliases_parse_to_the_same_canonical_path() {
-        let cases = [
-            (vec!["session", "new", "dev"], vec!["session", "new"]),
-            (vec!["s", "n", "dev"], vec!["session", "new"]),
-            (vec!["new", "dev"], vec!["session", "new"]),
-            (vec!["session", "list"], vec!["session", "list"]),
-            (vec!["s", "ls"], vec!["session", "list"]),
-            (vec!["ls"], vec!["session", "list"]),
-            (vec!["a", "dev"], vec!["session", "attach"]),
-            (vec!["s", "rm", "dev"], vec!["session", "close"]),
-            (vec!["kill", "dev"], vec!["session", "close"]),
-            (
-                vec!["p", "sp", "--direction", "down"],
-                vec!["pane", "split"],
-            ),
-            (vec!["split", "--direction", "down"], vec!["pane", "split"]),
-            (vec!["cfg", "validate"], vec!["config", "validate"]),
-            (vec!["doc"], vec!["doctor"]),
-            (vec!["comp", "bash"], vec!["completion"]),
-        ];
-        for (input, expected) in cases {
-            let cli = parse_cli(args(&input)).unwrap();
-            let command = cli.command.expect("subcommand");
-            assert_eq!(command.canonical_path(), expected, "input: {input:?}");
-        }
-    }
-
-    #[test]
-    fn planned_commands_return_not_implemented_error() {
-        let cli = parse_cli(args(&["session", "new", "dev"])).unwrap();
-        let err = run(cli).unwrap_err();
-        assert!(matches!(err, LugtermError::NotImplemented { .. }));
-        assert_eq!(err.code(), "not_implemented");
-    }
+    Ok(out)
 }

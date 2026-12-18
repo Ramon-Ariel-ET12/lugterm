@@ -1,12 +1,65 @@
-# Configuration and Layouts (Design)
+# Configuration
 
-> **Status: planned.** Lugterm does not parse KDL configuration or layouts yet.
-> Phase 0 only resolves paths (see below). The syntax shown here is the target
-> design for Phase 4 and may change before implementation.
+Lugterm uses KDL for its configuration file (`config.kdl`). The default path is
+`$XDG_CONFIG_HOME/lugterm/config.kdl` (falling back to
+`~/.config/lugterm/config.kdl`); `--config PATH` selects another file.
 
-## Paths implemented today
+## Implemented schema
 
-`config::paths::LugtermPaths` resolves:
+The parser is strict: unknown nodes, duplicate scalar nodes, wrong argument
+types, and invalid values are rejected with `file:line:column` diagnostics and
+exit code `8`.
+
+```kdl
+// Leader key prefix for the attach client: C-<letter> or M-<letter>
+leader "C-b"
+
+// Shell used for new panes (defaults to $SHELL or /bin/sh)
+shell "/bin/bash"
+
+// Scrollback lines retained per pane (0..=1000000)
+scrollback 10000
+
+// Hooks run asynchronously on server events
+hooks {
+    event "session-created" {
+        run "notify-send lugterm \"$LUGTERM_SESSION\""
+    }
+    event "pane-created" {
+        run "echo pane > /tmp/lugterm-pane.log"
+    }
+}
+```
+
+Supported nodes:
+
+| Node | Arguments | Notes |
+|---|---|---|
+| `leader` | one string | `C-<letter>` or `M-<letter>`; default `"C-b"` |
+| `shell` | one string | non-empty; default `$SHELL` or `/bin/sh` |
+| `scrollback` | one integer | `0..=1000000`; default `10000` |
+| `hooks` | child `event "<name>" { run "<command>" }` nodes | event and command are non-empty strings |
+
+Supported hook events: `session-created`, `session-closed`, `session-attached`,
+`session-detached`, `window-created`, `window-closed`, `pane-created`,
+`pane-closed`.
+
+## Configuration commands
+
+```sh
+lugterm config path
+lugterm config show [--effective]
+lugterm config get leader|shell|scrollback|hooks
+lugterm config validate [FILE]
+```
+
+`config show --json` outputs the effective configuration object.
+`lugterm --config FILE config validate` (or `config validate FILE`) validates a
+specific file. `lugterm server reload` re-reads the server's configuration file
+and applies leader, shell, scrollback for subsequently created panes, and hooks
+without terminating existing sessions.
+
+## Paths
 
 | Location | Override | XDG variable | Default |
 |---|---|---|---|
@@ -17,87 +70,13 @@
 | Runtime directory | `LUGTERM_RUNTIME_DIR` | `XDG_RUNTIME_DIR` | `<state_dir>` |
 | Control socket | `LUGTERM_SOCKET` | — | `<runtime_dir>/lugterm.sock` (Unix) |
 
-Empty environment values are treated as unset. On Windows, the default control
-endpoint is the named pipe `\\.\pipe\lugterm`.
+Runtime hooks added with `lugterm hook add` are stored in
+`<state_dir>/hooks.json` and merged with config hooks on server start.
 
-## Target configuration model (planned)
+## Planned configuration (not implemented yet)
 
-- **Format:** KDL, main file `config.kdl` in the config directory.
-- **Modularity:** imports, user variables, and project-specific configuration.
-- **Scopes:** global, project, session, window, and pane options with an
-  explicit documented merge order.
-- **Validation:** strict validation with file/line/column diagnostics.
-- **Reload:** runtime reload applies safe keys and rejects invalid
-  configuration without disrupting the running server.
-- **Inspection:** `config show --effective`, `config get KEY`, `config
-  validate`, and generated defaults.
-- **Overrides:** CLI flags override file values for the invocation.
-
-### Example (target syntax, not yet parsed)
-
-```kdl
-leader "C-a"
-
-keybindings {
-    mode "normal" {
-        bind "h" { pane focus left }
-        bind "l" { pane focus right }
-        bind "k" { pane focus up }
-        bind "j" { pane focus down }
-        bind "s" { pane split --direction down }
-        bind "z" { pane zoom }
-        bind "c" { session new }
-    }
-    mode "copy" {
-        bind "v" { selection toggle }
-        bind "/" { search start }
-    }
-}
-
-status {
-    left "{session} : {window.name}"
-    right "{time}"
-}
-
-theme name="catppuccin-mocha"
-
-hooks {
-    event "session-created" {
-        run "notify-send lugterm {session.name}"
-    }
-}
-```
-
-### Layout example (target syntax, not yet parsed)
-
-```kdl
-layout name="dev" {
-    tab name="editor" {
-        pane size="60%" command="hx ."
-        pane size="40%" {
-            split direction="down" {
-                pane size="70%" command="cargo test"
-                pane size="30%" command="cargo watch -x check"
-            }
-        }
-    }
-    tab name="logs" {
-        pane command="journalctl -f"
-    }
-    tab name="scratch" {
-        pane { stack }
-    }
-}
-```
-
-Target layout capabilities: predefined and user layouts, nested layouts,
-proportional and fixed dimensions, tabs, initial pane commands, floating and
-stacked panes, responsive sizing based on terminal dimensions, parameterized
-templates, runtime replacement, loading through the CLI, and export/serialize.
-
-## Open questions to resolve in Phase 4
-
-- Exact merge precedence between project, session, window, and pane scopes.
-- Which keys are reload-safe versus restart-required.
-- Parameter syntax for templates and project-specific layout selection.
-- How hook environment variables and conditions are declared.
+The following capabilities remain roadmapped and are not parsed by the current
+build: declarative KDL layouts (tabs, splits, floating/stacked panes,
+parameters/templates), configurable keybindings beyond the attach leader key,
+themes, status formats, project/session/window/pane config scopes, modular
+imports/variables, and plugin declarations.

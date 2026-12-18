@@ -41,13 +41,25 @@ path = "src/main.rs"
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 clap_complete_nushell = "4.6"
-clap_mangen = "0.3"
+crossterm = "0.29"
+kdl = "6"
 lugterm-sdk = { path = "lugterm-sdk", version = "0.1.0" }
+portable-pty = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-width = "0.2"
+vte = "0.15"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["signal"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+nix028 = { package = "nix", version = "0.28", features = ["term"] }
 
 [lints]
 workspace = true

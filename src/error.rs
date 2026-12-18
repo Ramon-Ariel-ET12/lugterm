@@ -10,10 +10,10 @@ pub const EXIT_SUCCESS: u8 = 0;
 pub const EXIT_FAILURE: u8 = 1;
 /// Exit code for invalid command-line usage (also used by clap).
 pub const EXIT_USAGE: u8 = 2;
-/// Exit code reserved for "server is not running".
+/// Exit code when the server is not running or unavailable.
 pub const EXIT_UNAVAILABLE: u8 = 3;
-/// Exit code for commands whose application runtime is not implemented yet.
-pub const EXIT_NOT_IMPLEMENTED: u8 = 9;
+/// Exit code for invalid configuration.
+pub const EXIT_CONFIG: u8 = 8;
 
 /// Top-level error type used by the CLI and library entry points.
 #[derive(Debug, Error)]
@@ -30,31 +30,47 @@ pub enum LugtermError {
     /// A command or diagnostic check failed.
     #[error("{0}")]
     Failed(String),
+    /// Configuration validation or loading failure.
+    #[error("{0}")]
+    Config(String),
+    /// Requested entity was not found.
+    #[error("{0}")]
+    NotFound(String),
+    /// Operation conflicted with existing state.
+    #[error("{0}")]
+    Conflict(String),
+    /// Server or runtime unavailable.
+    #[error("{0}")]
+    Unavailable(String),
+    /// Remote server returned a structured error.
+    #[error("{message}")]
+    Remote {
+        /// Machine-readable error code.
+        code: String,
+        /// Error message.
+        message: String,
+        /// Optional hint.
+        hint: Option<String>,
+    },
     /// JSON encoding failure while producing structured output.
     #[error("failed to encode JSON output: {0}")]
     Serialization(#[from] serde_json::Error),
-    /// A registered command whose underlying runtime is not implemented yet.
-    #[error(
-        "'{command}' is planned but not available in this build: the {area} is not implemented yet"
-    )]
-    NotImplemented {
-        /// Canonical command path, for example `session new`.
-        command: String,
-        /// Missing application subsystem, for example `session runtime`.
-        area: &'static str,
-    },
 }
 
 impl LugtermError {
     /// Returns a stable machine-readable error code for JSON output.
-    pub const fn code(&self) -> &'static str {
+    pub fn code_string(&self) -> String {
         match self {
-            Self::Io(_) => "io_error",
-            Self::Usage(_) => "usage_error",
-            Self::InvalidInput(_) => "invalid_input",
-            Self::Failed(_) => "failed",
-            Self::Serialization(_) => "serialization_error",
-            Self::NotImplemented { .. } => "not_implemented",
+            Self::Io(_) => "io_error".to_owned(),
+            Self::Usage(_) => "usage_error".to_owned(),
+            Self::InvalidInput(_) => "invalid_input".to_owned(),
+            Self::Failed(_) => "failed".to_owned(),
+            Self::Config(_) => "config_error".to_owned(),
+            Self::NotFound(_) => "not_found".to_owned(),
+            Self::Conflict(_) => "conflict".to_owned(),
+            Self::Unavailable(_) => "unavailable".to_owned(),
+            Self::Remote { code, .. } => code.clone(),
+            Self::Serialization(_) => "serialization_error".to_owned(),
         }
     }
 
@@ -62,7 +78,8 @@ impl LugtermError {
     pub const fn exit_code(&self) -> Option<u8> {
         match self {
             Self::Usage(_) => Some(EXIT_USAGE),
-            Self::NotImplemented { .. } => Some(EXIT_NOT_IMPLEMENTED),
+            Self::Config(_) => Some(EXIT_CONFIG),
+            Self::Unavailable(_) => Some(EXIT_UNAVAILABLE),
             _ => Some(EXIT_FAILURE),
         }
     }
@@ -70,11 +87,16 @@ impl LugtermError {
     /// Returns an actionable hint for the error, when one is available.
     pub fn hint(&self) -> Option<String> {
         match self {
-            Self::NotImplemented { .. } => Some(
-                "run 'lugterm commands --all' to inspect implemented and planned commands"
-                    .to_owned(),
-            ),
             Self::Usage(_) => Some("run 'lugterm --help' to see usage".to_owned()),
+            Self::Config(_) => {
+                Some("run 'lugterm config validate' to check the configuration".to_owned())
+            }
+            Self::Unavailable(_) => Some(
+                "start the server with 'lugterm server start' or run 'lugterm doctor'".to_owned(),
+            ),
+            Self::Remote {
+                hint: Some(hint), ..
+            } => Some(hint.clone()),
             _ => None,
         }
     }
@@ -94,7 +116,7 @@ pub fn render_error(err: &LugtermError, json: bool) -> String {
     if json {
         let mut payload = serde_json::json!({
             "error": {
-                "code": err.code(),
+                "code": err.code_string(),
                 "message": err.to_string(),
                 "exit": err.exit_code().unwrap_or(EXIT_FAILURE),
             }
@@ -123,65 +145,61 @@ mod tests {
     fn io_errors_map_to_failure_exit_code() {
         let err: LugtermError = io::Error::new(io::ErrorKind::NotFound, "missing").into();
         assert_eq!(err.exit_code(), Some(EXIT_FAILURE));
-        assert_eq!(err.code(), "io_error");
+        assert_eq!(err.code_string(), "io_error");
     }
 
     #[test]
-    fn invalid_input_has_stable_code() {
-        let err = LugtermError::InvalidInput("bad value".to_owned());
-        assert_eq!(err.code(), "invalid_input");
-        assert_eq!(err.to_string(), "invalid input: bad value");
+    fn error_exit_codes_are_stable() {
+        assert_eq!(
+            LugtermError::Usage("bad".to_owned()).exit_code(),
+            Some(EXIT_USAGE)
+        );
+        assert_eq!(
+            LugtermError::Config("bad".to_owned()).exit_code(),
+            Some(EXIT_CONFIG)
+        );
+        assert_eq!(
+            LugtermError::Unavailable("down".to_owned()).exit_code(),
+            Some(EXIT_UNAVAILABLE)
+        );
+        assert_eq!(
+            LugtermError::NotFound("x".to_owned()).exit_code(),
+            Some(EXIT_FAILURE)
+        );
+        assert_eq!(
+            LugtermError::Conflict("x".to_owned()).exit_code(),
+            Some(EXIT_FAILURE)
+        );
     }
 
     #[test]
-    fn human_error_rendering_includes_prefix() {
-        let err = LugtermError::Failed("cannot connect".to_owned());
-        assert_eq!(render_error(&err, false), "error: cannot connect");
-    }
-
-    #[test]
-    fn json_error_rendering_is_a_structured_object() {
-        let err = LugtermError::InvalidInput("bad value".to_owned());
-        let rendered = render_error(&err, true);
-        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(value["error"]["code"], "invalid_input");
-        assert_eq!(value["error"]["message"], "invalid input: bad value");
-        assert_eq!(value["error"]["exit"], EXIT_FAILURE);
-        assert!(value["error"].get("hint").is_none());
-    }
-
-    #[test]
-    fn usage_errors_use_exit_code_two_and_json_hint() {
-        let err = LugtermError::Usage("bad combination".to_owned());
-        assert_eq!(err.code(), "usage_error");
-        assert_eq!(err.exit_code(), Some(EXIT_USAGE));
-
-        let rendered = render_error(&err, true);
-        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(value["error"]["exit"], EXIT_USAGE);
-        assert!(value["error"]["hint"].as_str().unwrap().contains("--help"));
-    }
-
-    #[test]
-    fn not_implemented_errors_use_dedicated_exit_code_and_hint() {
-        let err = LugtermError::NotImplemented {
-            command: "session new".to_owned(),
-            area: "session runtime",
-        };
-        assert_eq!(err.code(), "not_implemented");
-        assert_eq!(err.exit_code(), Some(EXIT_NOT_IMPLEMENTED));
+    fn human_and_json_rendering_include_hints() {
+        let err = LugtermError::Unavailable("server is down".to_owned());
         let human = render_error(&err, false);
-        assert!(human.contains("session new"));
-        assert!(human.contains("hint: run 'lugterm commands --all'"));
+        assert!(human.contains("error: server is down"));
+        assert!(human.contains("hint: start the server"));
         let value: serde_json::Value = serde_json::from_str(&render_error(&err, true)).unwrap();
-        assert_eq!(value["error"]["code"], "not_implemented");
-        assert_eq!(value["error"]["exit"], EXIT_NOT_IMPLEMENTED);
+        assert_eq!(value["error"]["code"], "unavailable");
+        assert_eq!(value["error"]["exit"], EXIT_UNAVAILABLE);
         assert!(
             value["error"]["hint"]
                 .as_str()
                 .unwrap()
-                .contains("commands --all")
+                .contains("server start")
         );
+    }
+
+    #[test]
+    fn remote_error_preserves_code() {
+        let err = LugtermError::Remote {
+            code: "custom_code".to_owned(),
+            message: "failed".to_owned(),
+            hint: Some("try again".to_owned()),
+        };
+        assert_eq!(err.code_string(), "custom_code");
+        let value: serde_json::Value = serde_json::from_str(&render_error(&err, true)).unwrap();
+        assert_eq!(value["error"]["code"], "custom_code");
+        assert_eq!(value["error"]["hint"], "try again");
     }
 
     #[test]

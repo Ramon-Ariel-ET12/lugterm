@@ -2,66 +2,62 @@
 
 use std::process::ExitCode;
 
-use clap::error::ErrorKind;
-use lugterm::cli::{
-    format_clap_error, help_text_for_invocation, parse_cli, run, wants_json_output, write_stdout,
-};
-use lugterm::error::{EXIT_FAILURE, EXIT_USAGE, render_error};
+use clap::{CommandFactory, Parser, error::ErrorKind};
+use lugterm::cli::{Cli, run};
+use lugterm::error::{EXIT_FAILURE, render_error};
 use lugterm::logging;
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = match parse_cli(raw_args.clone()) {
-        Ok(cli) => cli,
-        Err(err) => return report_clap_error(err, &raw_args),
-    };
-
-    let json_output = cli.global.output_format().is_json();
-    let quiet = cli.global.quiet;
-    if let Err(err) = logging::init(cli.global.verbose, cli.global.quiet)
-        && !quiet
-    {
-        eprintln!("warning: {err}");
+    if raw_args.is_empty() {
+        let mut command = Cli::command();
+        let _ = command.print_help();
+        println!();
+        return ExitCode::SUCCESS;
     }
-
-    match run(cli) {
-        Ok(code) => ExitCode::from(code),
+    let wants_json = raw_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--json");
+    let cli = match Cli::try_parse_from(std::iter::once("lugterm".to_owned()).chain(raw_args)) {
+        Ok(cli) => cli,
         Err(err) => {
-            if err.is_broken_pipe() {
+            let kind = err.kind();
+            if matches!(kind, ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = err.print();
                 return ExitCode::SUCCESS;
             }
-            eprintln!("{}", render_error(&err, json_output));
+            let exit = u16::try_from(err.exit_code()).unwrap_or(2) as u8;
+            if wants_json {
+                let payload = serde_json::json!({
+                    "error": {
+                        "code": "usage_error",
+                        "message": err.to_string().trim(),
+                        "exit": exit,
+                    }
+                });
+                match serde_json::to_string(&payload) {
+                    Ok(json) => eprintln!("{json}"),
+                    Err(_) => {
+                        let _ = err.print();
+                    }
+                }
+            } else {
+                let _ = err.print();
+            }
+            return ExitCode::from(exit);
+        }
+    };
+    let json_mode = cli.global.json;
+    if let Err(err) = logging::init(cli.global.verbose) {
+        eprintln!("warning: {err}");
+    }
+    match run(cli).await {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("{}", render_error(&err, json_mode));
             ExitCode::from(err.exit_code().unwrap_or(EXIT_FAILURE))
         }
     }
-}
-
-fn report_clap_error(err: clap::Error, raw_args: &[String]) -> ExitCode {
-    match err.kind() {
-        ErrorKind::DisplayHelp => {
-            let text = help_text_for_invocation(raw_args).unwrap_or_else(|| err.to_string());
-            let text = ensure_newline(text);
-            let _ = write_stdout(&text);
-            return ExitCode::SUCCESS;
-        }
-        ErrorKind::DisplayVersion => {
-            let text = ensure_newline(err.to_string());
-            let _ = write_stdout(&text);
-            return ExitCode::SUCCESS;
-        }
-        _ => {}
-    }
-
-    let wants_json = wants_json_output(raw_args);
-    let exit_code = err.exit_code();
-    let text = format_clap_error(&err, raw_args, wants_json);
-    eprintln!("{text}");
-    ExitCode::from(u8::try_from(exit_code).unwrap_or(EXIT_USAGE))
-}
-
-fn ensure_newline(mut text: String) -> String {
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
 }
