@@ -494,7 +494,9 @@ mod tests {
         let mut activity = ProcessActivity::default();
         for _ in 0..50 {
             activity = inspect_pane(Some(child.id()), Some("sleep 0.4"), false, None, &config());
-            if activity.state == ActivityState::Running {
+            if activity.state == ActivityState::Running
+                && activity.foreground.as_deref() == Some("sleep")
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
