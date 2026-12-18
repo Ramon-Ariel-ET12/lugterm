@@ -8,7 +8,7 @@ is used.
 
 ### Unit tests (inside `crates/*` and `apps/lugterm/src`)
 
-Current tree: **163 unit tests** across packages:
+Current tree: **164 unit tests** across packages:
 
 | Package | Count | Focus |
 |---|---:|---|
@@ -16,7 +16,7 @@ Current tree: **163 unit tests** across packages:
 | `lugterm-layout` | 6 | Splits, geometry, focus navigation, resize/swap/remove, size parsing |
 | `lugterm-config` | 21 | Strict KDL parsing/validation, UI/theme/status/manager/activity, keybindings/conflicts, get/show round-trips, default transparent theme |
 | `lugterm-protocol` | 2 | Request/response serialization round trips |
-| `lugterm-engine` | 16 | Sessions/windows/panes, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules |
+| `lugterm-engine` | 17 | Sessions/windows/panes, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules, shell-descendant process-group inspection |
 | `lugterm-runtime` | 3 | IPC framing round trip/limits, socket path override |
 | `lugterm-tui` | 69 | Canvas/ANSI/theme fallback/transparency, renderer headers/window list/overlays/compact layouts, keymap, manager navigation/search/prompts/confirm/recovery, workspace modes (leader, selectors, commands, visual, copy, resize), help |
 | `lugterm-sdk` | 19 | API version compatibility, IDs, capabilities, metadata, errors |

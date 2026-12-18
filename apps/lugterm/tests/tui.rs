@@ -2017,12 +2017,21 @@ fn window_and_session_selectors_support_keyboard_management() {
         "window selector create failed"
     );
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen("extra", Duration::from_secs(10)),
+        "new window did not appear in the workspace snapshot: {}",
+        pty.current_screen()
+    );
 
     // Window selector: rename active window.
     pty.write(b"\x1b w");
     assert!(pty.wait_screen("WINDOW SELECT", Duration::from_secs(10)));
     pty.write(b"r");
-    assert!(pty.wait_screen("Rename window 'extra'", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen("Rename window 'extra'", Duration::from_secs(10)),
+        "rename prompt missing: {}",
+        pty.current_screen()
+    );
     pty.write(&[0x15]);
     pty.write(b"renamed\r");
     assert!(
@@ -2035,6 +2044,11 @@ fn window_and_session_selectors_support_keyboard_management() {
         "window selector rename failed"
     );
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen("renamed", Duration::from_secs(10)),
+        "renamed window did not reach the workspace snapshot: {}",
+        pty.current_screen()
+    );
 
     // Window selector: move active window to another session.
     pty.write(b"\x1b w");
