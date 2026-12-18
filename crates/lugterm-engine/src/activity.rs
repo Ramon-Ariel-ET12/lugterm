@@ -79,7 +79,7 @@ fn inspect_live_pid(
     let mut extra_candidates: Vec<String> = Vec::new();
     if root.tpgid > 0
         && root.tpgid != root.pgrp
-        && let Some(foreground) = find_process_in_group(root.tpgid)
+        && let Some(foreground) = find_process_in_group(root.tpgid, root.session)
     {
         foreground_pid = Some(foreground.0);
         foreground_name = Some(foreground.1);
@@ -224,6 +224,7 @@ pub fn name_is_shell(name: &str) -> bool {
 struct ProcStat {
     comm: String,
     state: char,
+    session: i32,
     pgrp: i32,
     tpgid: i32,
 }
@@ -247,11 +248,13 @@ fn parse_proc_stat(text: &str) -> Option<ProcStat> {
     let fields: Vec<&str> = rest.split_whitespace().collect();
     // After comm, fields are: state(3), ppid(4), pgrp(5), session(6), tty_nr(7), tpgid(8).
     let state = fields.first()?.chars().next()?;
+    let session: i32 = fields.get(3)?.parse().ok()?;
     let pgrp: i32 = fields.get(2)?.parse().ok()?;
     let tpgid: i32 = fields.get(5)?.parse().ok()?;
     Some(ProcStat {
         comm,
         state,
+        session,
         pgrp,
         tpgid,
     })
@@ -278,7 +281,7 @@ fn argv0_name(pid: u32) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn find_process_in_group(pgid: i32) -> Option<(u32, String)> {
+fn find_process_in_group(pgid: i32, session: i32) -> Option<(u32, String)> {
     let entries = std::fs::read_dir("/proc").ok()?;
     let mut fallback: Option<(u32, String)> = None;
     for entry in entries.flatten() {
@@ -291,7 +294,10 @@ fn find_process_in_group(pgid: i32) -> Option<(u32, String)> {
         let Some(stat) = read_proc_stat(pid) else {
             continue;
         };
-        if stat.pgrp != pgid || matches!(stat.state, 'Z' | 'X' | 'x') {
+        if stat.pgrp != pgid
+            || (session > 0 && stat.session != session)
+            || matches!(stat.state, 'Z' | 'X' | 'x')
+        {
             continue;
         }
         let process_name = proc_name(pid).unwrap_or_else(|| stat.comm.clone());
