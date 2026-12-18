@@ -462,7 +462,7 @@ fn agent_detection_is_configurable_and_does_not_false_label() {
             activity {
                 enabled #true
                 agents {
-                    agent "Custom Agent" "claude"
+                    agent "Custom Agent" "sleep"
                 }
             }
         }
@@ -472,14 +472,7 @@ fn agent_detection_is_configurable_and_does_not_false_label() {
     let started = env.run_with_config(Some(&config), &["server", "start"]);
     assert_success(&started, "start configured server");
 
-    let claude = env.root.join("claude");
-    let sleep_target = ["/usr/bin/sleep", "/bin/sleep"]
-        .into_iter()
-        .find(|path| std::path::Path::new(path).exists())
-        .expect("sleep executable");
-    std::os::unix::fs::symlink(sleep_target, &claude).unwrap();
-    let command = format!("{} 30", claude.display());
-    let created = env.run(&["session", "new", "agent", "-d", "--cmd", &command]);
+    let created = env.run(&["session", "new", "agent", "-d", "--cmd", "sleep 60"]);
     assert_success(&created, "create agent session");
     assert!(
         env.wait_until(10000, || {
@@ -493,7 +486,7 @@ fn agent_detection_is_configurable_and_does_not_false_label() {
         session_panes(&env, "agent")
     );
 
-    let plain = env.run(&["session", "new", "plain", "-d", "--cmd", "sleep 30"]);
+    let plain = env.run(&["session", "new", "plain", "-d", "--cmd", "cat"]);
     assert_success(&plain, "create plain session");
     assert!(
         env.wait_until(10000, || {
@@ -513,7 +506,7 @@ fn agent_detection_is_configurable_and_does_not_false_label() {
         24,
     );
     assert!(pty.wait_screen("Custom Agent", Duration::from_secs(10)));
-    assert!(pty.wait_screen("claude", Duration::from_secs(10)));
+    assert!(pty.wait_screen("sleep", Duration::from_secs(10)));
     pty.write(b"\x1b d");
     assert!(
         pty.wait_exit(Duration::from_secs(10))
