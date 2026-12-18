@@ -1,0 +1,28 @@
+╭─ ● 1 · editor · hx · RUNNING ─────────────╮╭─ ○ 2 · tests · IDLE ──────────────────────╮
+│ $ hx src/main.rs                          ││ $ cargo test                              │
+│                                           ││                                           │
+│   fn main() {                             ││ running 14 tests                          │
+│       prin╭────────────────────────────────────────────────────────────────╮           │
+│   }       │LUGTERM HELP                                                 ESC│           │
+│           │Prefix: Alt+Space  ·  Esc to close                              │           │
+│           │Workspace shortcuts                                             │           │
+│           │Alt+Space  ?                  Show this help                    │           │
+│           │Alt+Space  m                  Open the Lugterm Manager          │           │
+│           │Alt+Space  :                  Enter command mode                │           │
+│           │Alt+Space  /                  Search sessions in the manager    │           │
+│           │Alt+Space  s                  Select / manage sessions          │           │
+│           │Alt+Space  w                  Select / manage windows           │           │
+│           │Alt+Space  d                  Detach from the session           │           │
+│           │Alt+Space  c                  Create a new window               │           │
+│           │Alt+Space  n                  Select next window                │           │
+│           │Alt+Space  p                  Select previous window            │           │
+│           │Alt+Space  1-9                Select window by index            │           │
+│           │Alt+Space  %                  Split pane right                  │           │
+│           │Alt+Space  "                  Split pane down                   │           │
+│           │↑↓ Scroll  PgUp/PgDn  Home/End  Esc Close                1-14/45│           │
+│           ╰────────────────────────────────────────────────────────────────╯           │
+│                                           ││                                           │
+│                                           ││                                           │
+│                                           ││                                           │
+╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
+ HELP │ development │ [1:editor*] 2:logs                1 running │ 2 panes │ ● connected

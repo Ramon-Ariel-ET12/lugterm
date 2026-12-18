@@ -559,16 +559,16 @@ impl<'de> Deserialize<'de> for ColorSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemePreset {
-    /// Modern blue-gray dark theme.
+    /// Transparent terminal-default foreground/background with ANSI accents.
     #[default]
     Default,
-    /// Terminal-native low-chrome theme.
+    /// Lower-chrome transparent terminal-default variant with inverted selection.
     Minimal,
-    /// High-contrast dark theme.
+    /// Explicit blue-gray dark palette.
     Dark,
-    /// Light theme for light terminals.
+    /// Explicit light palette for light terminals.
     Light,
-    /// Maximum contrast theme.
+    /// Maximum contrast explicit palette.
     HighContrast,
 }
 

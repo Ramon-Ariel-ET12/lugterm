@@ -1,79 +1,43 @@
 # Plugin SDK
 
-`lugterm-sdk` defines the public Rust API for Lugterm plugins. It is a separate
-workspace crate so the plugin contract evolves independently from application
-internals.
+`crates/lugterm-sdk` is the versioned Rust boundary for future Lugterm plugins.
+The plugin **host runtime does not exist yet**; no plugin loading, host services,
+wire messages, or TUI integration are implemented.
 
-## Current status (Phase 0)
+## Implemented surface
 
-The SDK crate is established with transport-agnostic, versioned types:
-
-| Item | Purpose |
+| Module | Contents |
 |---|---|
-| `API_VERSION`, `ApiVersion` | Semantic major/minor plugin API version and compatibility rules: same major, host minor ≥ plugin minor. |
-| `SessionId`, `WindowId`, `PaneId` | Stable strongly typed identifiers shared with the application domain (`s3`, `w12`, `p0` textual form). |
-| `Capability` | Declared permission areas: `state_read`, `state_write`, `layouts`, `events`, `status_bar`, `navigation`, `configuration`, `automation`, `logging`. |
-| `PluginMetadata` | Name, version, API version, and requested capabilities with acceptance validation. |
-| `SdkError` | Structured errors: incompatible API, permission denied, not found, invalid input, unavailable, internal. |
+| `version` | `API_VERSION` (1.0), `ApiVersion` major/minor with compatibility checks (same major, host minor ≥ plugin minor) |
+| `ids` | Strongly typed `SessionId`, `WindowId`, `PaneId` with textual forms `sN`, `wN`, `pN` and numeric serialization |
+| `capability` | `Capability` declarations: state read/write, layouts, events, status bar, navigation, configuration, automation, logging |
+| `metadata` | `PluginMetadata` with name/version/API version/requested capabilities and validation |
+| `error` | `SdkError`: incompatible API, permission denied, not found, invalid input, unavailable, internal |
 
-These types are tested in `lugterm-sdk`. The plugin runtime, traits, wire DTOs,
-and host services are **not implemented yet** (Phase 7).
+The crate depends only on `serde` (derive); no async runtime, OS APIs, or
+internal Lugterm crates. Identifiers are shared with the engine
+(`lugterm-layout`, `lugterm-engine`, `lugterm-runtime` depend on `lugterm-sdk`).
 
-## Runtime decision (planned)
+## Non-goals for now
 
-Plugins run as **out-of-process sidecar processes** communicating with the
-Lugterm host over stdio JSON-RPC, managed by a Rust SDK.
+- No plugin manifest/config parser or `plugins` KDL node (strict config rejects
+  unknown nodes).
+- No dynamic library loading, trait objects, or host event bus.
+- No plugin commands or UI rendering.
 
-Rationale:
+## Planned runtime architecture
 
-- Rust has no stable ABI, so loading plugin dynamic libraries into the server
-  is fragile and unsafe across compiler versions.
-- Process isolation means a plugin crash, panic, or memory error cannot take
-  down the session server.
-- Capabilities can be enforced at the host boundary and negotiated at startup.
-- No WASM runtime dependency is introduced without a concrete requirement; the
-  same SDK contract could later be implemented on a WASM host.
+Decision: **out-of-process sidecar processes over stdio JSON-RPC**.
 
-Trade-off: serialization and call latency. Plugins stay on the control plane
-(events, status widgets, navigation, automation) and never sit on the terminal
-byte or keystroke path.
+- Crash/memory isolation: a plugin failure cannot take down the server or TUI.
+- No stable Rust ABI requirement; SDK stays small and synchronous.
+- Host enforces declared capabilities, permissions, timeouts, and process-group
+  cleanup.
+- Plugins never participate in the byte/keystroke hot path.
 
-## Planned lifecycle
+Rejected alternatives: native dynamic libraries (ABI/crash/security risks) and
+embedded WASM (large runtime/host surface without a concrete requirement yet).
 
-1. Configuration declares the plugin executable, arguments, environment, and
-   granted capabilities. Plugins are not auto-discovered without configuration.
-2. Host spawns the sidecar, performs an API/capability handshake, grants only
-   declared capabilities, and negotiates event topics.
-3. Host routes events and plugin actions; every action passes a capability
-   check and enters the application engine as an input with deadlines and
-   bounded queues.
-4. Crashes restart with backoff until a crash-loop cutoff, then the plugin is
-   disabled and an event is emitted.
-5. Shutdown requests cooperation, then terminates the process group after a
-   deadline.
-
-API-level permissions are not OS sandboxing; a child running as the same user
-retains filesystem and network access. An optional sandbox launcher can wrap
-plugin commands later.
-
-## Planned plugin-facing API
-
-- `Plugin` trait (init, event handlers, action handlers, shutdown).
-- Capability-scoped `Host` handle: query session/window/pane state, subscribe
-  to events, contribute status bar items, register navigation commands, read
-  configuration, run automation actions, emit structured logs.
-- Stable wire DTOs independent of internal domain structures.
-- `run_stdio()` transport entry point implemented by the SDK.
-- SDK depends only on `std` and `serde`; plugins do not depend on Tokio,
-  server internals, or IPC framing.
-
-## Versioning policy
-
-- Additive changes increment the minor version; breaking changes increment the
-  major version.
-- A plugin built for API `X.Y` is compatible with a host exposing the same
-  major version and minor version ≥ `Y`.
-- Incompatible handshakes fail with `SdkError::IncompatibleApi` and a clear
-  host message.
-- SDK changes require contract tests, a fixture plugin in the repository, and
-  documentation updates.
+When the host runtime is implemented, wire DTOs, lifecycle management, host
+services, and integration tests belong in new runtime/app modules; the SDK crate
+should remain transport-agnostic and additive within major version 1.

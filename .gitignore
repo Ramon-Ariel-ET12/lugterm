@@ -4,3 +4,8 @@
 .idea/
 .vscode/
 .DS_Store
+
+# Website
+/web/node_modules/
+/web/dist/
+/web/.astro/

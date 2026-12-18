@@ -1,0 +1,137 @@
+---
+title: Lugterm
+description: A keyboard-first terminal multiplexer written in Rust, with persistent sessions, real PTY panes, a scriptable CLI, and a modern TUI.
+template: splash
+pagefind: false
+hero:
+  title: A keyboard-first terminal multiplexer, written in Rust.
+  tagline: Persistent sessions, real PTY panes, scriptable CLI control, strict KDL configuration, and a focused TUI — built as an independent Rust implementation.
+  actions:
+    - text: Get started
+      link: /lugterm/getting-started/installation/
+      icon: right-arrow
+      variant: primary
+    - text: CLI reference
+      link: /lugterm/cli/overview/
+      variant: secondary
+    - text: GitHub
+      link: https://github.com/Ramon-Ariel-ET12/lugterm
+      icon: external
+      variant: minimal
+---
+
+import { Aside, CardGrid, LinkCard, Tabs, TabItem } from '@astrojs/starlight/components';
+import TerminalPreview from '../../components/TerminalPreview.astro';
+
+<div class="lg-feature-grid not-content">
+  <div class="lg-feature">
+    <h3>One authoritative state</h3>
+    <p>CLI commands, the Lugterm Manager, and workspace modes all route through the same engine over a versioned IPC protocol.</p>
+  </div>
+  <div class="lg-feature">
+    <h3>Real terminals</h3>
+    <p>Every pane is a PTY process with a VT screen model, scrollback, SGR colors, alternate screen, and process-group cleanup.</p>
+  </div>
+  <div class="lg-feature">
+    <h3>Keyboard-first</h3>
+    <p>Visible leader mode, direct window navigation, visual selection, copy/scrollback, resize, sessions, and command mode — no mouse required.</p>
+  </div>
+  <div class="lg-feature">
+    <h3>Native to your terminal</h3>
+    <p>Transparent terminal-default background by default, with explicit themes and true-color, 256-color, 16-color, and monochrome fallbacks.</p>
+  </div>
+</div>
+
+<Aside type="note" title="Current documentation target">
+  These pages describe the current `main` source build of Lugterm 0.1.0. No tagged
+  binary release or crates.io package has been published yet. See
+  [Support & status](/lugterm/introduction/status/) and
+  [Releases](/lugterm/reference/releases/).
+</Aside>
+
+## See the interface
+
+The previews below are generated from the same deterministic TUI snapshots used by
+Lugterm's test suite, so they match the cards, status bar, and overlays the client
+actually renders.
+
+<Tabs syncKey="interface-preview">
+  <TabItem label="Workspace">
+    <TerminalPreview title="lugterm attach dev" caption="Pane cards, window list, status bar" snapshot="workspace" />
+  </TabItem>
+  <TabItem label="Manager">
+    <TerminalPreview title="Lugterm Manager" caption="Floating workspace control center" snapshot="manager" />
+  </TabItem>
+  <TabItem label="Help">
+    <TerminalPreview title="Keyboard help" caption="Generated from the active leader keymap" snapshot="help" />
+  </TabItem>
+</Tabs>
+
+## Quick start
+
+Build from source with stable Rust 1.88 or newer:
+
+```sh
+git clone https://github.com/Ramon-Ariel-ET12/lugterm.git
+cd lugterm
+cargo build --release -p lugterm
+./target/release/lugterm doctor
+```
+
+Connect to a session, creating it first if needed:
+
+```sh
+lugterm connect dev
+```
+
+Inside a session, press <kbd>Alt</kbd>+<kbd>Space</kbd> to enter leader mode, then
+`?` for help, `m` for the Lugterm Manager, or `d` to detach. The session keeps
+running in the background.
+
+## Explore the documentation
+
+<CardGrid>
+  <LinkCard
+    title="Getting started"
+    description="Install, start your first session, and learn the navigation model."
+    href="/lugterm/getting-started/installation/"
+  />
+  <LinkCard
+    title="User guide"
+    description="Sessions, windows, panes, modes, Manager, copy mode, status bar, themes, and hooks."
+    href="/lugterm/guide/sessions/"
+  />
+  <LinkCard
+    title="CLI reference"
+    description="Commands, aliases, targets, JSON output, exit codes, and scripts."
+    href="/lugterm/cli/overview/"
+  />
+  <LinkCard
+    title="Configuration"
+    description="Strict KDL configuration, themes, keybindings, and live reload."
+    href="/lugterm/configuration/file/"
+  />
+</CardGrid>
+
+## Independent by design
+
+Lugterm is an independent Rust implementation. It is informed by the public
+workflows of tmux (sessions, scripting, CLI control) and Zellij (modern TUI,
+customization), but it does not wrap or embed either project. tmux is used only
+as an optional black-box reference in isolated comparison tests; Lugterm never
+invokes it at runtime.
+
+## Project status at a glance
+
+- **Operational today:** sessions, windows, panes, PTYs, IPC server/client, CLI
+  control, TUI, modal workspace modes, Lugterm Manager, scrollback copy mode,
+  hooks, buffers, groups, export/import, KDL config, and live reload.
+- **Partial / platform-dependent:** activity detection uses Linux `/proc` with a
+  simpler fallback on other Unix systems; non-Unix builds compile local
+  commands but do not provide the server or attach client.
+- **Planned:** declarative layout files, floating panes, plugins host runtime,
+  automatic session resurrection, configurable non-prefix keys, mouse support,
+  Windows named-pipe IPC/ConPTY, and additional packaging.
+
+The single authoritative implementation matrix lives in
+[`docs/status.md`](https://github.com/Ramon-Ariel-ET12/lugterm/blob/main/docs/status.md).

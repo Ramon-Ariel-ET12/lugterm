@@ -1,0 +1,339 @@
+/* Lugterm public documentation theme.
+   Built on Starlight CSS variables. Accessible contrast in both themes,
+   terminal-inspired typography, restrained motion, no full-screen opacity tricks. */
+
+:root {
+  --sl-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+  --sl-font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas,
+    "Liberation Mono", monospace;
+  --sl-color-accent-low: #0f2f2f;
+  --sl-color-accent: #2dd4bf;
+  --sl-color-accent-high: #99f6e4;
+  --sl-color-white: #f3f7f9;
+  --sl-color-gray-1: #dbe7ea;
+  --sl-color-gray-2: #b4c5cc;
+  --sl-color-gray-3: #8196a1;
+  --sl-color-gray-4: #536873;
+  --sl-color-gray-5: #2d3d47;
+  --sl-color-gray-6: #16212b;
+  --sl-color-black: #090d12;
+  --sl-color-bg: var(--sl-color-black);
+  --sl-color-bg-nav: #0b1118;
+  --sl-color-bg-sidebar: #0b1118;
+  --sl-color-hairline-light: #1e2d38;
+  --sl-color-hairline: #1a2731;
+  --sl-color-bg-inline-code: #15212b;
+  --lg-terminal-bg: #0a1016;
+  --lg-terminal-border: #223640;
+  --lg-terminal-text: #d8e7eb;
+  --lg-terminal-dim: #7f98a4;
+  --lg-terminal-accent: #5eead4;
+  --lg-glow: 0 24px 60px -30px rgba(45, 212, 191, 0.35);
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #d5f5f0;
+  --sl-color-accent: #0f766e;
+  --sl-color-accent-high: #115e59;
+  --sl-color-white: #0b151c;
+  --sl-color-gray-1: #15242f;
+  --sl-color-gray-2: #2a3d49;
+  --sl-color-gray-3: #4c6270;
+  --sl-color-gray-4: #748893;
+  --sl-color-gray-5: #b7c6cc;
+  --sl-color-gray-6: #e6eef1;
+  --sl-color-black: #f5f8fa;
+  --sl-color-bg: #f5f8fa;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #ffffff;
+  --sl-color-hairline-light: #d8e2e6;
+  --sl-color-hairline: #dbe5e9;
+  --sl-color-bg-inline-code: #eaf1f4;
+  --lg-terminal-bg: #0a1016;
+  --lg-terminal-border: #223640;
+  --lg-terminal-text: #d8e7eb;
+  --lg-terminal-dim: #8ba2ad;
+  --lg-terminal-accent: #5eead4;
+  --lg-glow: 0 24px 50px -35px rgba(15, 118, 110, 0.45);
+}
+
+/* Keep the splash landing page distinct without heavy effects. */
+.page {
+  --sl-content-width: 54rem;
+}
+
+.sl-markdown-content {
+  line-height: 1.7;
+}
+
+.sl-markdown-content h2 {
+  letter-spacing: -0.015em;
+}
+
+.sl-markdown-content h3 {
+  letter-spacing: -0.01em;
+}
+
+.sl-markdown-content a:not(.not-content) {
+  text-underline-offset: 0.2em;
+}
+
+.sl-markdown-content code:not(pre code) {
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.35rem;
+}
+
+/* Starlight splash hero customization. */
+.hero {
+  padding-block: clamp(2.5rem, 5vw, 4.5rem) 1.75rem;
+}
+
+.hero h1 {
+  letter-spacing: -0.035em;
+  font-weight: 750;
+}
+
+.hero .tagline {
+  color: var(--sl-color-gray-2);
+  max-width: 44rem;
+  margin-inline: auto;
+  line-height: 1.6;
+}
+
+.hero-actions a {
+  border-radius: 0.6rem;
+  font-weight: 600;
+}
+
+@media (min-width: 50rem) {
+  .hero {
+    padding-block: clamp(3rem, 5vw, 4.75rem) 2rem;
+  }
+
+  .hero .stack,
+  .hero .copy {
+    align-items: center;
+    text-align: center;
+  }
+
+  .hero .stack {
+    margin-inline: auto;
+    max-width: 58rem;
+  }
+
+  .hero h1 {
+    max-width: 17ch;
+    font-size: clamp(2.7rem, 4.4vw, 3.95rem);
+    line-height: 1.06;
+    margin-inline: auto;
+  }
+
+  .hero .tagline {
+    max-width: 48rem;
+  }
+
+  .hero .actions,
+  .hero .hero-actions {
+    justify-content: center;
+  }
+}
+
+/* Terminal preview component used for real rendered TUI snapshots. */
+.terminal-shell {
+  margin: 1.5rem 0 2rem;
+  border: 1px solid var(--lg-terminal-border);
+  border-radius: 0.85rem;
+  background: var(--lg-terminal-bg);
+  box-shadow: var(--lg-glow);
+  overflow: hidden;
+  text-align: left;
+}
+
+.terminal-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.55rem 0.9rem;
+  background: #0f1820;
+  border-bottom: 1px solid #1b2c36;
+  color: var(--lg-terminal-dim);
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+}
+
+.terminal-bar .terminal-dots {
+  display: inline-flex;
+  gap: 0.35rem;
+  margin-inline-end: 0.5rem;
+  vertical-align: middle;
+}
+
+.terminal-bar .terminal-dots span {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: #243844;
+}
+
+.terminal-bar .terminal-dots span:first-child {
+  background: #2dd4bf;
+}
+
+.terminal-bar .terminal-dots span:nth-child(2) {
+  background: #a78bfa;
+}
+
+.terminal-bar .terminal-title {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  color: var(--lg-terminal-text);
+}
+
+.terminal-bar .terminal-caption {
+  color: var(--lg-terminal-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.terminal-body {
+  margin: 0;
+  padding: 1rem 1.1rem 1.2rem;
+  overflow-x: auto;
+  color: var(--lg-terminal-text);
+  background: transparent;
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.terminal-body code {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  padding: 0;
+  border: 0;
+  white-space: inherit;
+}
+
+.terminal-note {
+  margin-top: -1.25rem;
+  margin-bottom: 2rem;
+  color: var(--sl-color-gray-3);
+  font-size: 0.85rem;
+}
+
+/* Root landing cards. */
+.lg-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.85rem;
+  margin: 1.5rem 0 2rem;
+}
+
+.lg-feature {
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: 0.75rem;
+  padding: 1rem 1.05rem;
+  background: color-mix(in srgb, var(--sl-color-bg-nav) 78%, transparent);
+}
+
+.lg-feature h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+}
+
+.lg-feature p {
+  margin: 0;
+  color: var(--sl-color-gray-2);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.lg-kbd {
+  display: inline-block;
+  border: 1px solid var(--sl-color-hairline-light);
+  border-bottom-width: 2px;
+  border-radius: 0.35rem;
+  padding: 0.05rem 0.4rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.8em;
+  background: var(--sl-color-bg-inline-code);
+  white-space: nowrap;
+}
+
+.lg-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: 999px;
+  padding: 0.15rem 0.6rem;
+  font-size: 0.78rem;
+  font-family: var(--sl-font-mono);
+  color: var(--sl-color-gray-2);
+}
+
+.lg-status-pill::before {
+  content: '';
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--sl-color-accent);
+}
+
+/* Code blocks: improve contrast without changing Starlight features. */
+.expressive-code {
+  margin-block: 1.25rem;
+}
+
+.expressive-code .frame {
+  border-radius: 0.65rem;
+}
+
+/* Asides and tables. */
+.sl-markdown-content table {
+  font-size: 0.9rem;
+}
+
+.sl-markdown-content th {
+  background: var(--sl-color-bg-inline-code);
+}
+
+/* Copy buttons and focus rings. */
+:where(a, button, summary, input):focus-visible {
+  outline: 2px solid var(--sl-color-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 50rem) {
+  .terminal-body {
+    font-size: 0.72rem;
+    padding: 0.85rem 0.8rem 1rem;
+  }
+
+  .terminal-bar .terminal-caption {
+    display: none;
+  }
+
+  .hero {
+    padding-block: 1.75rem 1rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

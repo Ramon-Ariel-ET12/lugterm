@@ -4,6 +4,48 @@ All notable changes to Lugterm are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Public documentation platform and release infrastructure:
+  - New Astro 7 + Starlight 0.43 documentation website under `web/`, managed
+    with Bun 1.4.5 (`bun.lock`), with accessible dark/light theme, Pagefind
+    search, responsive layout, real TUI snapshot previews, CLI/configuration/
+    user guides, compatibility notes, and release/status pages.
+  - `web/scripts/verify-dist.mjs` validates generated pages, base-path links,
+    assets, Pagefind output, 404 page, and accessibility basics after builds.
+  - GitHub Actions workflow `.github/workflows/pages.yml` builds and deploys
+    `web/dist` to GitHub Pages at `/lugterm` using the official Pages Actions
+    on pushes to `main` and manual `workflow_dispatch`.
+  - CI now includes a website job (pinned Bun, frozen install, Astro check,
+    production build, artifact verification) alongside the cross-platform Rust
+    format, Clippy, check, test, and rustdoc jobs.
+  - Teakit `@teakit/astra` was evaluated and not adopted: it is distributed via
+    the private Yiplex registry with required credentials, requires Node 26.12+
+    and Astro >=7.2, and is not a Starlight integration; the site uses a custom
+    accessible Starlight theme instead so clean-checkout builds work.
+- Layered Rust workspace architecture:
+  - Split the root monolith into `apps/lugterm` (binary + CLI/attach/diagnostics
+    composition) and reusable crates: `lugterm-sdk`, `lugterm-terminal`,
+    `lugterm-layout`, `lugterm-config`, `lugterm-protocol`, `lugterm-engine`,
+    `lugterm-runtime`, and `lugterm-tui`.
+  - Centralized dependency versions, package metadata, and lint policy in the
+    workspace manifest; added typed `ConfigError` and `RuntimeError` with
+    app-level `LugtermError` conversions and preserved exit codes/JSON errors.
+  - Moved serializable `ActivityState`/`ProcessActivity` types into
+    `lugterm-protocol` (activity inspection stays in `lugterm-engine`), removing
+    the TUI's dependency on engine code; `lugterm-tui` has no runtime/IPC/tokio
+    dependency and `lugterm-runtime` has no CLI/TUI dependency.
+  - Reworked non-Linux activity fallback to report `IDLE` for shell root
+    commands and match configured agents against non-shell root commands.
+  - Platform-gated Unix/Linux integration and activity tests so CI passes on
+    Linux, macOS, and Windows; verified cross-target checks for
+    `x86_64-pc-windows-gnu` and `x86_64-apple-darwin`, plus MSRV 1.88 check.
+  - Rebuilt `docs/` as internal engineering documentation (workspace/crates,
+    architecture, runtime, internals, protocol, plugin SDK, testing,
+    development, decisions, authoritative status) and rewrote root README and
+    CONTRIBUTING concisely; removed obsolete root and duplicate user-manual
+    docs (`ARCHITECTURE.md`, `ROADMAP.md`, old `docs/` files).
+
 ### Changed
 
 - The default attach leader key is now `Alt+Space` (`leader "M-space"`).

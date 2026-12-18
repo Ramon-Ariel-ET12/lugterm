@@ -1,0 +1,23 @@
+{
+  "name": "lugterm-web",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check",
+    "verify": "bun scripts/verify-dist.mjs"
+  },
+  "dependencies": {
+    "@astrojs/check": "0.9.12",
+    "@astrojs/mdx": "8.2.0",
+    "@astrojs/starlight": "0.43.3",
+    "astro": "7.5.2",
+    "typescript": "6.0.3"
+  }
+}

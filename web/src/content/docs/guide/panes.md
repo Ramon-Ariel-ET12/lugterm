@@ -1,0 +1,118 @@
+---
+title: Panes
+description: Split, focus, move, swap, resize, zoom, capture, hide, and close PTY panes.
+---
+
+Each pane runs a real PTY process and owns a VT terminal screen with scrollback.
+Panes form a binary split layout inside their window.
+
+## Split
+
+```sh
+lugterm pane split -t dev --direction down --size 30%
+lugterm pane split -t dev --direction right --cwd ../app --cmd "npm test"
+lugterm split --direction right          # shortcut for the active pane
+```
+
+`--direction` accepts `right` (default), `down`, `left`, or `up`. `--size`
+accepts cells (`20`) or a percentage (`30%`). `--no-focus` keeps focus on the
+original pane.
+
+Inside the TUI, leader `%` splits right and leader `"` splits down. New panes
+receive `cwd` and `cmd` flags when spawned.
+
+## Focus
+
+```sh
+lugterm pane focus left -t dev:1.2
+lugterm pane focus next
+lugterm pane focus last
+```
+
+Directions: `left`, `right`, `up`, `down`, `next`, `prev`, `last`. In the TUI,
+leader `h` `j` `k` `l` or the arrow keys focus a pane, `o` focuses the next
+pane, and `;` returns to the previously focused pane.
+
+## Move and swap
+
+```sh
+lugterm pane swap -t dev:1.1 --with dev:1.2
+lugterm pane move -t dev:1.2 --to dev:2 --before dev:2.1
+```
+
+`--with` names another pane. `pane move` accepts `--to WINDOW`, an optional
+`--index`, and optional `--before` / `--after` anchors.
+
+Visual pane selection (`leader v`) highlights another pane in the active
+window; `Enter` focuses it, `s` swaps it with the originally focused pane, and
+`Esc` cancels.
+
+## Zoom and resize
+
+```sh
+lugterm pane zoom -t dev:1.1
+lugterm pane zoom --off
+lugterm pane resize -t dev:1.1 --grow right --by 10%
+lugterm pane resize -t dev:1.1 --shrink down --by 4
+```
+
+Resize accepts `--grow DIRECTION` or `--shrink DIRECTION` with `--by` in cells or
+percent. In the TUI, leader `z` toggles zoom; leader `r` enters **RESIZE** mode,
+where arrows or `h/j/k/l` grow the active pane by 5% and uppercase
+`H/J/K/L` or Shift+arrows shrink it. `Enter` or `Esc` exits.
+
+## Capture and send input
+
+```sh
+lugterm pane capture -t dev:1.1
+lugterm pane capture -t dev:1.1 --scrollback --lines 200
+lugterm pane capture -t dev:1.1 --to-buffer log
+lugterm pane capture -t dev:1.1 --to capture.txt
+
+lugterm pane send -t dev:1.1 "cargo test" --enter
+lugterm pane send -t dev:1.1 --stdin < script.txt
+lugterm pane send -t dev:1.1 --keys "C-c"
+```
+
+`pane send` accepts literal text, stdin, or key notation (for example `C-c`,
+`Enter`, `Tab`, arrow keys). `--enter` appends Enter after literal text.
+
+## Hide, show, and mark
+
+```sh
+lugterm pane hide -t dev:1.2
+lugterm pane show -t dev:1.2
+lugterm pane mark -t dev:1.1
+```
+
+A hidden pane stays alive without being rendered in the layout; show restores
+it. Marked panes display the configured mark indicator (`◆` by default) in
+their header. Marking is reference metadata and does not move or close panes.
+
+## Close
+
+```sh
+lugterm pane close -t dev:1.2 --yes
+lugterm pane close dev:1.2 dev:1.3 --yes
+```
+
+Closing the last pane closes its window, and closing the last window closes its
+session. PTY processes are terminated with process-group cleanup. In the TUI,
+leader `x` closes the active pane; the Manager and command mode also support
+closing panes.
+
+## Content insets and small panes
+
+Pane card borders and headers reserve cells so terminal output never draws under
+chrome. PTY/terminal dimensions match the inner content rectangle; CLI
+`pane list` reports outer card geometry. Narrow panes keep the focus indicator
+and title first, drop optional metadata, and truncate long values with `…`;
+very small panes fall back to borderless content.
+
+## Limits
+
+- Resize crops or pads the terminal screen; full scrollback reflow is not
+  implemented.
+- Floating panes are planned, not implemented.
+- `pane capture` reads the terminal model; use it for automation rather than
+  screen scraping.

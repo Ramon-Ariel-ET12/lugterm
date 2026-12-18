@@ -1,0 +1,156 @@
+# Architecture decision records
+
+Concise records of decisions that shape the repository. Each entry lists
+context, decision, and consequences.
+
+## ADR-001 — Layered workspace with apps and crates
+
+**Context:** The original tree was one root package with presentation, engine,
+runtime, config, protocol, and tests mixed under `src/`/`tests/`.
+
+**Decision:** Use `apps/lugterm` as a thin composition layer (CLI, attach loop,
+diagnostics, errors) and split reusable responsibilities into
+`crates/lugterm-{sdk,terminal,layout,config,protocol,engine,runtime,tui}`.
+Dependencies flow inward; no runtime/TUI dependency cycles.
+
+**Consequences:** Explicit boundaries make invariants enforceable and allow
+faster/isolated compilation and reuse. Small crates add manifest boilerplate;
+workspace dependency/package inheritance keeps it manageable.
+
+## ADR-002 — Authoritative engine with pure effects
+
+**Context:** Multiplexer state, PTY I/O, and UI updates interact heavily.
+
+**Decision:** `lugterm-engine` owns all workspace state and returns
+`(ResponseData, Vec<Effect>)`. `lugterm-runtime` executes effects and injects
+PTY events back. Config/protocol/layout/terminal crates remain free of OS side
+effects.
+
+**Consequences:** Engine logic is deterministic and unit-testable; server code
+handles resource failures and timing. All interfaces (CLI, TUI, Manager) share
+one application layer with no duplicated business logic.
+
+## ADR-003 — Custom cell-canvas TUI
+
+**Context:** A widget framework would add a large dependency and constrain
+compact/transparent rendering behavior.
+
+**Decision:** Implement a small cell-buffer canvas (`lugterm-tui`) with Unicode
+width handling, SGR serialization, theme capability fallback, responsive
+header/status/overlay rendering, and deterministic plain-text test rendering.
+
+**Consequences:** Full control over compact layouts, transparent backgrounds,
+and deterministic snapshots; we own renderer correctness and accessibility
+details ourselves.
+
+## ADR-004 — Transparent terminal-default appearance by default
+
+**Context:** Terminals vary in background color, transparency, blur, and images;
+painting a background breaks native appearance.
+
+**Decision:** Default/minimal themes use `default` fg/bg plus ANSI accents and
+emit no background SGR for ordinary cells. Explicit presets/overrides paint
+colors. Reverse video is preserved when both colors are default.
+
+**Consequences:** The multiplexer blends with the user's terminal by default.
+Lugterm cannot inherit arbitrary terminal opacity/blur/image settings through a
+portable API, so leaving them untouched is the only cross-terminal solution.
+
+## ADR-005 — Default leader `M-space` and visible leader mode
+
+**Context:** Leader chords need discoverability and must never leak to shells.
+
+**Decision:** Default leader is `Alt+Space` (`M-space`); pressing it shows a
+`LEADER` status label and pending toast, with configurable timeout, invalid-key
+feedback, and second-leader cancellation. Leader-prefix actions are configurable
+in `ui.keybindings`.
+
+**Consequences:** Users get immediate feedback and safe input routing. Keys
+inside modes/Manager remain fixed in this release (documented limitation).
+
+## ADR-006 — Linux `/proc` activity with portable fallback
+
+**Context:** Terminal output silence is not a reliable activity signal.
+
+**Decision:** Inspect OS process state: Linux `/proc` foreground process groups
+and configured exact agent basenames; non-Linux Unix falls back to root-command
+heuristics (shell → idle, other root → running with basename agent matching).
+`WAITING`/`BUSY` are never inferred.
+
+**Consequences:** Reliable foreground/agent detection on Linux without unsafe
+APIs; other platforms have coarser accuracy and never fake foreground state.
+Tests gate Linux-specific assertions accordingly.
+
+## ADR-007 — Unix domain sockets with length-prefixed JSON IPC
+
+**Context:** Clients and server need simple, debuggable, versioned local IPC.
+
+**Decision:** Use a Unix socket with user-only permissions, single-instance
+checking, exact-version Hello/Welcome handshake, 4-byte big-endian length +
+JSON frames (16 MiB cap), correlated requests, and pushed snapshot updates.
+Non-Unix builds provide stubs returning `unavailable`.
+
+**Consequences:** Easy debugging and cross-language tooling; Unix only for
+server/attach. Named-pipe IPC/ConPTY and authenticated TCP remain planned. Raw
+IPC is internal, stable CLI JSON is the automation contract.
+
+## ADR-008 — Persistence: export/import instead of fake resurrection
+
+**Context:** PTY processes cannot be resumed after the server process exits.
+
+**Decision:** Keep live sessions alive across client detach by keeping the
+server running; provide `session export`/`import` (`lugterm-v1` JSON) for
+topology transfer with fresh processes. Runtime hooks persist in
+`<state_dir>/hooks.json`; buffers/groups are server-lifetime.
+
+**Consequences:** Honest semantics and no false promise of process resurrection.
+Automatic session resurrection remains planned.
+
+## ADR-009 — Out-of-process plugin sidecar design (planned)
+
+**Context:** Native Rust dynamic libraries lack a stable ABI and can crash the
+multiplexer; WASM adds a large host surface.
+
+**Decision:** Keep `lugterm-sdk` as a small transport-agnostic crate; plan a
+stdio JSON-RPC sidecar model with capability checks and process cleanup.
+Plugins stay off the keystroke path. No host runtime is implemented yet.
+
+**Consequences:** Safe evolution path; plugin features are explicitly marked
+planned until implemented.
+
+## ADR-010 — Public site stack: Astro, Starlight, Bun; custom accessible theme
+
+**Context:** Public user documentation must be separate from internal docs,
+build reproducibly with Bun, support search/dark-light/responsive layouts, and
+deploy to repository-path GitHub Pages (`/lugterm`). The task requested "Astra";
+compatibility needed verification before adoption.
+
+**Investigation:** The only matching "Astra" package is Teakit `@teakit/astra`
+0.2.2, served from the private Yiplex registry with required credentials and
+Node ≥26.12/Astro ≥7.2; it is an Astro element library, not a Starlight
+integration, and is not publicly installable. No public Starlight "Astra" theme
+exists in npm/GitHub searches. Adding it would break clean-checkout builds.
+
+**Decision:** Build `/web` with Astro 7.5.2, `@astrojs/starlight` 0.43.3, MDX,
+and Bun 1.4.5; use Starlight's built-in search, nav, dark/light themes, and a
+custom accessible CSS theme plus semantic native components. Do not add a
+non-installable/fake "Astra" dependency; if Teakit Astra access is later
+provided, it can be integrated behind a clean theme seam.
+
+**Consequences:** Reproducible public builds and honest reporting of the Astra
+limitation. GitHub Pages base `/lugterm` is configured and validated by
+`web/scripts/verify-dist.mjs`; deployment uses the official Pages Actions and
+requires Pages source to be set to GitHub Actions.
+
+## ADR-011 — CI matrix with platform-gated tests
+
+**Context:** CI failed previously when Linux-only activity assertions and
+server-dependent CLI tests ran on macOS/Windows.
+
+**Decision:** Keep compile checks and unit/local tests across Ubuntu/macOS/
+Windows; gate Unix runtime/attach tests with `#![cfg(unix)]`, gate Linux `/proc`
+activity assertions, and keep help/config/doctor/completion tests portable. Add
+a website job with Bun gates.
+
+**Consequences:** The matrix reflects real platform capabilities without
+suppressing failures.

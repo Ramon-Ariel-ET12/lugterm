@@ -1,0 +1,25 @@
+---
+interface Props {
+  title: string;
+  caption?: string;
+  snapshot: 'workspace' | 'manager' | 'help';
+}
+
+import workspace from '../data/workspace.txt?raw';
+import manager from '../data/manager.txt?raw';
+import help from '../data/help.txt?raw';
+
+const { title, caption = 'Lugterm attach client', snapshot } = Astro.props;
+const content = { workspace, manager, help }[snapshot];
+---
+
+<div class="terminal-shell not-content" role="img" aria-label={`${title}: rendered Lugterm terminal interface`}>
+  <div class="terminal-bar">
+    <span class="terminal-title">
+      <span class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+      {title}
+    </span>
+    <span class="terminal-caption">{caption}</span>
+  </div>
+  <pre class="terminal-body" tabindex="0"><code>{content.trimEnd()}</code></pre>
+</div>
