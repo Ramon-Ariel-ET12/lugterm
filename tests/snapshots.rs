@@ -14,8 +14,12 @@ use lugterm::protocol::{
     ManagerPane, ManagerSession, ManagerWindow, PaneView, Snapshot, WindowSummary,
 };
 use lugterm::tui::help::HelpOverlay;
-use lugterm::tui::manager::{Manager, ManagerSection, NoticeKind};
-use lugterm::tui::render::{render_plain, render_plain_with_help};
+use lugterm::tui::keymap::Keymap;
+use lugterm::tui::manager::{InteractionMode, Manager, ManagerSection, NoticeKind};
+use lugterm::tui::render::{
+    effective_mode, render_plain, render_plain_with_help, render_plain_with_state,
+};
+use lugterm::tui::workspace::WorkspaceUi;
 
 fn snapshot_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -155,18 +159,42 @@ fn workspace_snapshot_sized(ui: UiConfig, cols: u16, content_rows: u16) -> Snaps
         session: "development".to_owned(),
         width: cols,
         height: content_rows,
+        sessions: vec![
+            lugterm::protocol::SessionInfo {
+                id: "s1".to_owned(),
+                name: "development".to_owned(),
+                windows: 2,
+                attached_clients: 1,
+                active: true,
+                group: Some("work".to_owned()),
+                created_seq: 1,
+            },
+            lugterm::protocol::SessionInfo {
+                id: "s2".to_owned(),
+                name: "production".to_owned(),
+                windows: 1,
+                attached_clients: 0,
+                active: false,
+                group: None,
+                created_seq: 2,
+            },
+        ],
         windows: vec![
             WindowSummary {
+                id: "w1".to_owned(),
                 index: 1,
                 name: "editor".to_owned(),
                 active: true,
                 panes: 2,
+                running: 1,
             },
             WindowSummary {
+                id: "w2".to_owned(),
                 index: 2,
                 name: "logs".to_owned(),
                 active: false,
                 panes: 1,
+                running: 0,
             },
         ],
         active_window: Some("editor".to_owned()),
@@ -541,5 +569,128 @@ fn help_overlay_compact_snapshot() {
     assert_snapshot(
         "help_overlay_compact",
         &render_plain_with_help(&snapshot, &manager, &help, 36, 12, true),
+    );
+}
+
+fn leader_key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn workspace_with_leader(snapshot: &Snapshot, key: KeyCode) -> (WorkspaceUi, std::time::Instant) {
+    let now = std::time::Instant::now();
+    let keymap = Keymap::default();
+    let mut workspace = WorkspaceUi::new();
+    workspace.begin_leader(now, keymap.timeout);
+    let _ = workspace.handle_leader_key(&leader_key(key), Some(snapshot), &keymap, now);
+    (workspace, now)
+}
+
+#[test]
+fn window_status_overflow_snapshot() {
+    let mut snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
+    snapshot.windows = (1..=6)
+        .map(|index| WindowSummary {
+            id: format!("w{index}"),
+            index,
+            name: format!("win{index}"),
+            active: index == 4,
+            panes: 1,
+            running: usize::from(index == 2 || index == 4),
+        })
+        .collect();
+    snapshot.ui.status.max_windows = 3;
+    let manager = Manager::new();
+    assert_snapshot(
+        "window_status_overflow",
+        &render_plain(&snapshot, &manager, 90, 28, true),
+    );
+}
+
+#[test]
+fn visual_mode_snapshot() {
+    let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
+    let (mut workspace, now) = workspace_with_leader(&snapshot, KeyCode::Char('v'));
+    workspace.handle_modal_key(&leader_key(KeyCode::Char('l')), Some(&snapshot), now, 20);
+    let manager = Manager::new();
+    let help = HelpOverlay::new();
+    let mode = effective_mode(&help, &manager, &workspace);
+    assert_snapshot(
+        "visual_mode",
+        &render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true),
+    );
+}
+
+#[test]
+fn leader_mode_snapshot() {
+    let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
+    let now = std::time::Instant::now();
+    let mut workspace = WorkspaceUi::new();
+    workspace.begin_leader(now, std::time::Duration::from_millis(1500));
+    let manager = Manager::new();
+    let help = HelpOverlay::new();
+    let mode = effective_mode(&help, &manager, &workspace);
+    assert_eq!(mode, InteractionMode::Leader);
+    assert_snapshot(
+        "leader_mode",
+        &render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true),
+    );
+}
+
+#[test]
+fn session_selector_snapshot() {
+    let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
+    let (workspace, _) = workspace_with_leader(&snapshot, KeyCode::Char('s'));
+    let manager = Manager::new();
+    let help = HelpOverlay::new();
+    let mode = effective_mode(&help, &manager, &workspace);
+    assert_snapshot(
+        "session_selector",
+        &render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true),
+    );
+}
+
+#[test]
+fn window_selector_snapshot() {
+    let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
+    let (workspace, _) = workspace_with_leader(&snapshot, KeyCode::Char('w'));
+    let manager = Manager::new();
+    let help = HelpOverlay::new();
+    let mode = effective_mode(&help, &manager, &workspace);
+    assert_snapshot(
+        "window_selector",
+        &render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true),
+    );
+}
+
+#[test]
+fn command_mode_snapshot() {
+    let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
+    let (mut workspace, now) = workspace_with_leader(&snapshot, KeyCode::Char(':'));
+    for ch in "split down".chars() {
+        workspace.handle_modal_key(&leader_key(KeyCode::Char(ch)), Some(&snapshot), now, 20);
+    }
+    let manager = Manager::new();
+    let help = HelpOverlay::new();
+    let mode = effective_mode(&help, &manager, &workspace);
+    assert_snapshot(
+        "command_mode",
+        &render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true),
+    );
+}
+
+#[test]
+fn copy_mode_snapshot() {
+    let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
+    let (mut workspace, now) = workspace_with_leader(&snapshot, KeyCode::Char('['));
+    assert!(workspace.set_copy_content("p1", "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta"));
+    workspace.handle_modal_key(&leader_key(KeyCode::Char(' ')), Some(&snapshot), now, 12);
+    workspace.handle_modal_key(&leader_key(KeyCode::Char('k')), Some(&snapshot), now, 12);
+    workspace.handle_modal_key(&leader_key(KeyCode::Char('k')), Some(&snapshot), now, 12);
+    let manager = Manager::new();
+    let help = HelpOverlay::new();
+    let mode = effective_mode(&help, &manager, &workspace);
+    assert_snapshot(
+        "copy_mode",
+        &render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true),
     );
 }

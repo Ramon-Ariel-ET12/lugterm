@@ -21,4 +21,4 @@
 │                                                                              │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- NORMAL │ development │ 1:editor               1 running │ 1 pane │ ● connected
+ NORMAL │ development │ [1:editor*] 2:logs     1 running │ 1 pane │ ● connected

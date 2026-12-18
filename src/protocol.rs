@@ -628,7 +628,7 @@ pub struct PaneInfo {
 }
 
 /// Pane entry in a manager overview.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerPane {
     /// Stable pane id.
     pub id: String,
@@ -659,7 +659,7 @@ pub struct ManagerPane {
 }
 
 /// Window entry in a manager overview.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerWindow {
     /// Stable window id.
     pub id: String,
@@ -676,7 +676,7 @@ pub struct ManagerWindow {
 }
 
 /// Session entry in a manager overview.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerSession {
     /// Stable session id.
     pub id: String,
@@ -762,6 +762,9 @@ pub struct ServerStatus {
 /// Window entry in an attach snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowSummary {
+    /// Stable window id.
+    #[serde(default)]
+    pub id: String,
     /// Window index.
     pub index: u32,
     /// Window name.
@@ -770,6 +773,9 @@ pub struct WindowSummary {
     pub active: bool,
     /// Number of panes.
     pub panes: usize,
+    /// Number of panes currently running a foreground process.
+    #[serde(default)]
+    pub running: usize,
 }
 
 /// Rendered pane view inside an attach snapshot.
@@ -839,6 +845,9 @@ pub struct Snapshot {
     pub width: u16,
     /// Content height (terminal rows excluding the client status bar).
     pub height: u16,
+    /// Sessions known to the server (for session selection).
+    #[serde(default)]
+    pub sessions: Vec<SessionInfo>,
     /// Windows in the session.
     pub windows: Vec<WindowSummary>,
     /// Active window name.

@@ -21,6 +21,20 @@ pub enum InteractionMode {
     Confirm,
     /// Help overlay active.
     Help,
+    /// Leader key pending.
+    Leader,
+    /// Command-line input active.
+    Command,
+    /// Pane visual selection active.
+    Visual,
+    /// Scrollback copy view active.
+    Copy,
+    /// Pane resize mode active.
+    Resize,
+    /// Session selector active.
+    SessionSelect,
+    /// Window selector active.
+    WindowSelect,
 }
 
 /// Manager tab/section.
@@ -406,6 +420,13 @@ impl Manager {
         self.stabilize_all();
     }
 
+    /// Opens the manager directly in search mode.
+    pub fn open_search(&mut self) {
+        self.open();
+        self.search_active = true;
+        self.notice = None;
+    }
+
     /// Closes the manager and clears transient state.
     pub fn close(&mut self) {
         self.open = false;
@@ -426,7 +447,8 @@ impl Manager {
     }
 
     /// Replaces the manager data from a server snapshot and recovers selection.
-    pub fn set_state(&mut self, sessions: Vec<ManagerSession>) {
+    pub fn set_state(&mut self, sessions: Vec<ManagerSession>) -> bool {
+        let changed = self.sessions != sessions;
         let previous_ids = self.selected_ids.clone();
         let previous_selected = self.selected;
         self.sessions = sessions;
@@ -440,6 +462,7 @@ impl Manager {
             );
         }
         self.stabilize_all();
+        changed
     }
 
     /// Current interaction mode.

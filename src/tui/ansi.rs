@@ -22,8 +22,12 @@ impl ParsedStyle {
         let mut bg = self.bg.unwrap_or(theme.background);
         let mut attrs = self.attrs;
         if attrs & ATTR_REVERSE != 0 {
-            std::mem::swap(&mut fg, &mut bg);
-            attrs &= !ATTR_REVERSE;
+            if fg == UiColor::Default && bg == UiColor::Default {
+                // Keep terminal-native reverse video when both colors are default.
+            } else {
+                std::mem::swap(&mut fg, &mut bg);
+                attrs &= !ATTR_REVERSE;
+            }
         }
         Style { fg, bg, attrs }
     }
@@ -185,8 +189,23 @@ mod tests {
     }
 
     #[test]
-    fn reverse_swaps_foreground_and_background_against_theme() {
-        let theme = Theme::with_color_mode(&UiConfig::default(), ColorMode::TrueColor);
+    fn reverse_swaps_explicit_colors_and_preserves_default_reverse() {
+        let default_theme = Theme::with_color_mode(&UiConfig::default(), ColorMode::TrueColor);
+        let preserved = ParsedStyle {
+            fg: None,
+            bg: None,
+            attrs: ATTR_REVERSE,
+        }
+        .resolve(&default_theme);
+        assert_eq!(preserved.fg, UiColor::Default);
+        assert_eq!(preserved.bg, UiColor::Default);
+        assert!(preserved.attrs & ATTR_REVERSE != 0);
+
+        let ui = UiConfig {
+            theme: crate::config::ThemeConfig::from_preset(crate::config::ThemePreset::Dark),
+            ..UiConfig::default()
+        };
+        let theme = Theme::with_color_mode(&ui, ColorMode::TrueColor);
         let style = ParsedStyle {
             fg: None,
             bg: None,

@@ -210,6 +210,14 @@ pub fn spawn_server_detached(
             command.stderr(std::process::Stdio::null());
         }
     }
+    // Run the background server in its own process group so a controlling
+    // terminal closing when the auto-starting CLI exits does not deliver SIGHUP
+    // to the server.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command.spawn().map_err(|err| {
         LugtermError::Unavailable(format!("could not start server process: {err}"))
     })?;

@@ -19,8 +19,8 @@ use crate::protocol::{Request, ResponseData, ServerStatus};
 use crate::server::resolve_socket_path;
 
 pub use args::{
-    Cli, Command, CompletionShell, GlobalArgs, PaneSplitArgs, SessionAttachArgs, SessionCloseArgs,
-    SessionDetachArgs, SessionNewArgs,
+    Cli, Command, CompletionShell, ConnectArgs, GlobalArgs, PaneSplitArgs, SessionAttachArgs,
+    SessionCloseArgs, SessionDetachArgs, SessionNewArgs,
 };
 
 /// Parses CLI arguments.
@@ -40,6 +40,7 @@ pub async fn run(cli: Cli) -> Result<u8, LugtermError> {
             let response = send_request(&global, true, Request::SessionList).await?;
             print_response(response, json)
         }
+        Command::Connect(args) => connect_session(args, &global).await,
         Command::Attach(args) => session_attach(args, &global).await,
         Command::Detach(args) => session_detach(args, &global).await,
         Command::Kill(args) => session_close(args, &global).await,
@@ -244,6 +245,112 @@ async fn session_new(args: SessionNewArgs, global: &GlobalArgs) -> Result<u8, Lu
         .await;
     }
     print_response(response, global.json)
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ConnectOutput {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    session: String,
+    created: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    info: Option<crate::protocol::SessionInfo>,
+}
+
+async fn connect_session(args: ConnectArgs, global: &GlobalArgs) -> Result<u8, LugtermError> {
+    let requested = args.session.or_else(|| target_one(global));
+    let list = send_request(global, true, Request::SessionList).await?;
+    let sessions = match list {
+        ResponseData::Sessions { sessions } => sessions,
+        _ => Vec::new(),
+    };
+
+    let (target_name, created) = if let Some(name) = requested {
+        if sessions.iter().any(|session| session.name == name) {
+            (name, false)
+        } else {
+            match send_request(
+                global,
+                true,
+                Request::SessionNew {
+                    name: Some(name.clone()),
+                    cwd: args.cwd,
+                    command: args.command,
+                },
+            )
+            .await
+            {
+                Ok(ResponseData::SessionCreated { session }) => (session.name, true),
+                Ok(_) => {
+                    return Err(LugtermError::Failed(
+                        "server returned an unexpected session response".to_owned(),
+                    ));
+                }
+                Err(LugtermError::Conflict(_)) => (name, false),
+                Err(err) => return Err(err),
+            }
+        }
+    } else if let Some(current) = sessions
+        .iter()
+        .find(|session| session.active)
+        .or_else(|| sessions.last())
+    {
+        (current.name.clone(), false)
+    } else {
+        match send_request(
+            global,
+            true,
+            Request::SessionNew {
+                name: None,
+                cwd: args.cwd,
+                command: args.command,
+            },
+        )
+        .await?
+        {
+            ResponseData::SessionCreated { session } => (session.name, true),
+            _ => {
+                return Err(LugtermError::Failed(
+                    "server returned an unexpected session response".to_owned(),
+                ));
+            }
+        }
+    };
+
+    if io::stdout().is_terminal() && !global.json {
+        return attach::attach(
+            global.socket.as_deref(),
+            global.config.as_deref(),
+            Some(target_name),
+        )
+        .await;
+    }
+
+    let info = if let Ok(ResponseData::Sessions { sessions }) =
+        send_request(global, true, Request::SessionList).await
+    {
+        sessions
+            .into_iter()
+            .find(|session| session.name == target_name)
+    } else {
+        None
+    };
+    if global.json {
+        let payload = ConnectOutput {
+            kind: "connect",
+            session: target_name,
+            created,
+            info,
+        };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else if created {
+        println!("created session {target_name}");
+        println!("attach skipped: stdout is not a terminal");
+    } else {
+        println!("session {target_name} ready");
+        println!("attach skipped: stdout is not a terminal");
+    }
+    Ok(EXIT_SUCCESS)
 }
 
 async fn session_attach(args: SessionAttachArgs, global: &GlobalArgs) -> Result<u8, LugtermError> {

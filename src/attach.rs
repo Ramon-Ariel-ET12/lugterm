@@ -18,14 +18,18 @@ use crate::client::{self, ConnectionOptions};
 use crate::config::{LeaderKey, UiConfig};
 use crate::error::LugtermError;
 use crate::ipc;
-use crate::layout::{Direction, FocusDirection, PaneSize};
+use crate::layout::{Direction, PaneSize};
 use crate::protocol::{
     ClientMessage, Request, ResponseData, RpcError, RpcResult, ServerMessage, Snapshot,
 };
 use crate::tui::help::{HelpOutcome, HelpOverlay, help_entries};
+use crate::tui::keymap::Keymap;
 use crate::tui::manager::{Manager, ManagerCommand, ManagerOutcome, NoticeKind};
-use crate::tui::render::{build_frame_with_help, help_visible_rows, status_visible};
+use crate::tui::render::{
+    build_frame_with_state, copy_visible_rows, effective_mode, help_visible_rows, status_visible,
+};
 use crate::tui::theme::ColorMode;
+use crate::tui::workspace::{WorkspaceAction, WorkspaceOutcome, WorkspaceUi};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGER_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -56,6 +60,7 @@ impl Drop for TerminalGuard {
 enum PendingKind {
     ManagerState,
     Action { label: String },
+    CopyCapture { pane_id: String },
     Silent,
 }
 
@@ -177,6 +182,7 @@ pub async fn attach(
     let mut advertised = (terminal_cols, initial_rows);
     let mut manager = Manager::new();
     let mut help = HelpOverlay::new();
+    let mut workspace = WorkspaceUi::new();
     if let Some(current) = &snapshot {
         manager.set_context(
             Some(current.session_id.clone()),
@@ -186,7 +192,7 @@ pub async fn attach(
     let mut pending: BTreeMap<u64, PendingKind> = BTreeMap::new();
     let mut manager_state_in_flight: Option<u64> = None;
     let mut last_manager_request = Instant::now() - MANAGER_POLL_INTERVAL;
-    let mut prefix_pending = false;
+    let mut help_prefix_pending = false;
     let mut manager_tick = tokio::time::interval(MANAGER_POLL_INTERVAL);
     manager_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -207,6 +213,7 @@ pub async fn attach(
         snapshot.as_ref(),
         &manager,
         &help,
+        &workspace,
         terminal_cols,
         terminal_rows,
         color_mode,
@@ -223,6 +230,8 @@ pub async fn attach(
                             Some(next.session_id.clone()),
                             next.active_pane.clone(),
                         );
+                        let now = Instant::now();
+                        workspace.on_snapshot(&next, now);
                         snapshot = Some(next);
                         if let Err(err) = sync_client_size(
                             &mut writer,
@@ -257,6 +266,7 @@ pub async fn attach(
                             snapshot.as_ref(),
                             &manager,
                             &help,
+                            &workspace,
                             terminal_cols,
                             terminal_rows,
                             color_mode,
@@ -268,26 +278,30 @@ pub async fn attach(
                         }
                     }
                     Some(Ok(Some(ServerMessage::Response { id, result }))) => {
-                        handle_response(
+                        let should_render = handle_response(
                             id,
                             result,
                             &mut manager,
+                            &mut workspace,
                             &mut pending,
                             &mut manager_state_in_flight,
                             &mut writer,
                             &mut next_id,
                             &mut last_manager_request,
                         ).await;
-                        if let Err(err) = render_frame(
-                            snapshot.as_ref(),
-                            &manager,
-                            &help,
-                            terminal_cols,
-                            terminal_rows,
-                            color_mode,
-                            false,
-                            true,
-                        ) {
+                        if should_render
+                            && let Err(err) = render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                &workspace,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            )
+                        {
                             tracing::debug!(%err, "render failed");
                             break;
                         }
@@ -325,6 +339,7 @@ pub async fn attach(
                             snapshot.as_ref(),
                             &manager,
                             &help,
+                            &workspace,
                             terminal_cols,
                             terminal_rows,
                             color_mode,
@@ -344,6 +359,24 @@ pub async fn attach(
                                 snapshot.as_ref(),
                                 &manager,
                                 &help,
+                                &workspace,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if workspace.has_modal() {
+                            workspace.handle_paste(&text);
+                            if render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                &workspace,
                                 terminal_cols,
                                 terminal_rows,
                                 color_mode,
@@ -368,21 +401,41 @@ pub async fn attach(
                         if key.kind == KeyEventKind::Release {
                             continue;
                         }
+                        let now = Instant::now();
+                        let keymap = snapshot
+                            .as_ref()
+                            .map(|snap| Keymap::from_ui(&snap.ui))
+                            .unwrap_or_default();
+                        if workspace.expire(now, keymap.timeout)
+                            && render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                &workspace,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err()
+                        {
+                            break;
+                        }
                         if help.is_open() {
                             let leader = snapshot
                                 .as_ref()
                                 .and_then(|snap| LeaderKey::parse(&snap.leader))
                                 .unwrap_or(LeaderKey { ctrl: false, alt: true, ch: ' ' });
-                            if !prefix_pending && leader_matches(leader, &key) {
-                                prefix_pending = true;
-                                continue;
-                            }
                             let leader_raw = snapshot
                                 .as_ref()
                                 .map(|snap| snap.leader.clone())
                                 .unwrap_or_else(|| "M-space".to_owned());
-                            if prefix_pending {
-                                prefix_pending = false;
+                            if !help_prefix_pending && leader_matches(leader, &key) {
+                                help_prefix_pending = true;
+                                continue;
+                            }
+                            if help_prefix_pending {
+                                help_prefix_pending = false;
                                 if matches!(key.code, KeyCode::Char('?')) {
                                     help.close();
                                 }
@@ -390,6 +443,7 @@ pub async fn attach(
                                     snapshot.as_ref(),
                                     &manager,
                                     &help,
+                                    &workspace,
                                     terminal_cols,
                                     terminal_rows,
                                     color_mode,
@@ -410,14 +464,16 @@ pub async fn attach(
                                 terminal_rows,
                                 ui,
                             );
-                            let total = help_entries(&leader_raw).len();
+                            let total = help_entries(&leader_raw, &keymap).len();
                             if help.handle_key(&key, visible, total) == HelpOutcome::Close {
                                 help.close();
+                                help_prefix_pending = false;
                             }
                             if render_frame(
                                 snapshot.as_ref(),
                                 &manager,
                                 &help,
+                                &workspace,
                                 terminal_cols,
                                 terminal_rows,
                                 color_mode,
@@ -452,6 +508,7 @@ pub async fn attach(
                                 snapshot.as_ref(),
                                 &manager,
                                 &help,
+                                &workspace,
                                 terminal_cols,
                                 terminal_rows,
                                 color_mode,
@@ -466,78 +523,133 @@ pub async fn attach(
                             .as_ref()
                             .and_then(|snap| LeaderKey::parse(&snap.leader))
                             .unwrap_or(LeaderKey { ctrl: false, alt: true, ch: ' ' });
-                        if !prefix_pending && leader_matches(leader, &key) {
-                            prefix_pending = true;
-                            continue;
-                        }
-                        if prefix_pending {
-                            prefix_pending = false;
-                            match prefix_action(&key, snapshot.as_ref()) {
-                                Some(AttachAction::Detach) => {
-                                    if send_request(
-                                        &mut writer,
-                                        &mut next_id,
-                                        &mut pending,
-                                        PendingKind::Silent,
-                                        Request::ClientDetach,
-                                    ).await.is_err() {
-                                        break;
-                                    }
+                        if workspace.leader_pending() {
+                            if leader_matches(leader, &key) {
+                                workspace.cancel_leader(now);
+                                if render_frame(
+                                    snapshot.as_ref(),
+                                    &manager,
+                                    &help,
+                                    &workspace,
+                                    terminal_cols,
+                                    terminal_rows,
+                                    color_mode,
+                                    false,
+                                    true,
+                                ).is_err() {
                                     break;
                                 }
-                                Some(AttachAction::OpenManager) => {
-                                    manager.open();
-                                    manager_state_in_flight = None;
-                                    if let Err(err) = request_manager_state(
-                                        &mut writer,
-                                        &mut next_id,
-                                        &mut pending,
-                                        &mut manager_state_in_flight,
-                                    ).await {
-                                        tracing::debug!(%err, "manager open failed");
-                                        break;
-                                    }
-                                    last_manager_request = Instant::now();
-                                    if render_frame(
-                                        snapshot.as_ref(),
-                                        &manager,
-                                        &help,
-                                        terminal_cols,
-                                        terminal_rows,
-                                        color_mode,
-                                        false,
-                                        true,
-                                    ).is_err() {
-                                        break;
-                                    }
+                                continue;
+                            }
+                            let outcome = workspace.handle_leader_key(
+                                &key,
+                                snapshot.as_ref(),
+                                &keymap,
+                                now,
+                            );
+                            match handle_workspace_outcome(
+                                outcome,
+                                &mut workspace,
+                                &mut manager,
+                                &mut help,
+                                &mut writer,
+                                &mut next_id,
+                                &mut pending,
+                                &mut manager_state_in_flight,
+                                snapshot.as_ref(),
+                                advertised,
+                                &mut last_manager_request,
+                                now,
+                            ).await {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::debug!(%err, "workspace action failed");
+                                    break;
                                 }
-                                Some(AttachAction::OpenHelp) => {
-                                    help.open();
-                                    if render_frame(
-                                        snapshot.as_ref(),
-                                        &manager,
-                                        &help,
-                                        terminal_cols,
-                                        terminal_rows,
-                                        color_mode,
-                                        false,
-                                        true,
-                                    ).is_err() {
-                                        break;
-                                    }
+                            }
+                            if render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                &workspace,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if workspace.has_modal() {
+                            let default_ui = UiConfig::default();
+                            let ui = snapshot
+                                .as_ref()
+                                .map(|snap| snap.ui.as_ref())
+                                .unwrap_or(&default_ui);
+                            let visible = copy_visible_rows(
+                                terminal_cols,
+                                terminal_rows,
+                                ui,
+                            );
+                            let outcome = workspace.handle_modal_key(
+                                &key,
+                                snapshot.as_ref(),
+                                now,
+                                visible,
+                            );
+                            match handle_workspace_outcome(
+                                outcome,
+                                &mut workspace,
+                                &mut manager,
+                                &mut help,
+                                &mut writer,
+                                &mut next_id,
+                                &mut pending,
+                                &mut manager_state_in_flight,
+                                snapshot.as_ref(),
+                                advertised,
+                                &mut last_manager_request,
+                                now,
+                            ).await {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::debug!(%err, "workspace action failed");
+                                    break;
                                 }
-                                Some(AttachAction::Request(request)) => {
-                                    if send_request(
-                                        &mut writer,
-                                        &mut next_id,
-                                        &mut pending,
-                                        PendingKind::Silent,
-                                        request,
-                                    ).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                None => {}
+                            }
+                            if render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                &workspace,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if leader_matches(leader, &key) {
+                            workspace.begin_leader(now, keymap.timeout);
+                            if render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                &workspace,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err() {
+                                break;
                             }
                             continue;
                         }
@@ -567,6 +679,26 @@ pub async fn attach(
                 }
             }
             _ = manager_tick.tick() => {
+                let now = Instant::now();
+                let keymap = snapshot
+                    .as_ref()
+                    .map(|snap| Keymap::from_ui(&snap.ui))
+                    .unwrap_or_default();
+                if workspace.expire(now, keymap.timeout)
+                    && render_frame(
+                        snapshot.as_ref(),
+                        &manager,
+                        &help,
+                        &workspace,
+                        terminal_cols,
+                        terminal_rows,
+                        color_mode,
+                        false,
+                        true,
+                    ).is_err()
+                {
+                    break;
+                }
                 if manager.is_open()
                     && manager_state_in_flight.is_none()
                     && last_manager_request.elapsed() >= MANAGER_REQUEST_THROTTLE
@@ -618,16 +750,19 @@ async fn handle_response(
     id: u64,
     result: RpcResult,
     manager: &mut Manager,
+    workspace: &mut WorkspaceUi,
     pending: &mut BTreeMap<u64, PendingKind>,
     manager_state_in_flight: &mut Option<u64>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     next_id: &mut u64,
     last_manager_request: &mut Instant,
-) {
+) -> bool {
     let Some(kind) = pending.remove(&id) else {
-        return;
+        return false;
     };
+    let now = Instant::now();
     let mut should_refresh = false;
+    let mut render = false;
     match kind {
         PendingKind::ManagerState => {
             if *manager_state_in_flight == Some(id) {
@@ -635,31 +770,50 @@ async fn handle_response(
             }
             match result {
                 RpcResult::Ok(ResponseData::ManagerState { sessions }) => {
-                    manager.set_state(sessions);
+                    let changed = manager.set_state(sessions);
+                    if manager.is_open() && changed {
+                        render = true;
+                    }
                 }
                 RpcResult::Ok(_) => {}
                 RpcResult::Error(err) => {
                     if manager.is_open() {
                         manager.set_notice(NoticeKind::Error, err.message);
+                        render = true;
                     }
                 }
             }
         }
         PendingKind::Action { label } => {
             should_refresh = true;
+            render = true;
             match result {
                 RpcResult::Ok(_) => {
                     if manager.is_open() {
                         manager.set_notice(NoticeKind::Info, label);
+                    } else {
+                        workspace.show_flash(NoticeKind::Info, label, now);
                     }
                 }
                 RpcResult::Error(err) => {
+                    let message = error_text(&err);
                     if manager.is_open() {
-                        manager.set_notice(NoticeKind::Error, error_text(&err));
+                        manager.set_notice(NoticeKind::Error, message);
+                    } else {
+                        workspace.show_flash(NoticeKind::Error, message, now);
                     }
                 }
             }
         }
+        PendingKind::CopyCapture { pane_id } => match result {
+            RpcResult::Ok(ResponseData::Capture { content }) => {
+                render = workspace.set_copy_content(&pane_id, &content);
+            }
+            RpcResult::Ok(_) => {}
+            RpcResult::Error(err) => {
+                render = workspace.copy_failed(&pane_id, error_text(&err), now);
+            }
+        },
         PendingKind::Silent => {
             if let RpcResult::Error(err) = result {
                 tracing::debug!(message = %err.message, "request failed");
@@ -675,6 +829,332 @@ async fn handle_response(
     {
         *last_manager_request = Instant::now();
     }
+    render
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_workspace_outcome(
+    outcome: WorkspaceOutcome,
+    workspace: &mut WorkspaceUi,
+    manager: &mut Manager,
+    help: &mut HelpOverlay,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    next_id: &mut u64,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    manager_state_in_flight: &mut Option<u64>,
+    snapshot: Option<&Snapshot>,
+    advertised: (u16, u16),
+    last_manager_request: &mut Instant,
+    now: Instant,
+) -> Result<bool, LugtermError> {
+    match outcome {
+        WorkspaceOutcome::None => Ok(false),
+        WorkspaceOutcome::CapturePane { target, title: _ } => {
+            let pane_id = workspace
+                .copy()
+                .map(|copy| copy.target.clone())
+                .unwrap_or_default();
+            send_request(
+                writer,
+                next_id,
+                pending,
+                PendingKind::CopyCapture { pane_id },
+                Request::PaneCapture {
+                    target: Some(target),
+                    scrollback: true,
+                    lines: Some(2000),
+                },
+            )
+            .await?;
+            Ok(false)
+        }
+        WorkspaceOutcome::Action(action) => {
+            execute_workspace_action(
+                action,
+                workspace,
+                manager,
+                help,
+                writer,
+                next_id,
+                pending,
+                manager_state_in_flight,
+                snapshot,
+                advertised,
+                last_manager_request,
+                now,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_workspace_action(
+    action: WorkspaceAction,
+    workspace: &mut WorkspaceUi,
+    manager: &mut Manager,
+    help: &mut HelpOverlay,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    next_id: &mut u64,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    manager_state_in_flight: &mut Option<u64>,
+    snapshot: Option<&Snapshot>,
+    advertised: (u16, u16),
+    last_manager_request: &mut Instant,
+    now: Instant,
+) -> Result<bool, LugtermError> {
+    match action {
+        WorkspaceAction::Detach => {
+            send_request(
+                writer,
+                next_id,
+                pending,
+                PendingKind::Silent,
+                Request::ClientDetach,
+            )
+            .await?;
+            Ok(true)
+        }
+        WorkspaceAction::OpenManager => {
+            workspace.reset_for_overlay();
+            workspace.clear_flash();
+            manager.open();
+            *manager_state_in_flight = None;
+            request_manager_state(writer, next_id, pending, manager_state_in_flight).await?;
+            *last_manager_request = Instant::now();
+            Ok(false)
+        }
+        WorkspaceAction::OpenManagerSearch => {
+            workspace.reset_for_overlay();
+            workspace.clear_flash();
+            manager.open_search();
+            *manager_state_in_flight = None;
+            request_manager_state(writer, next_id, pending, manager_state_in_flight).await?;
+            *last_manager_request = Instant::now();
+            Ok(false)
+        }
+        WorkspaceAction::OpenHelp => {
+            workspace.reset_for_overlay();
+            workspace.clear_flash();
+            help.open();
+            Ok(false)
+        }
+        other => {
+            let Some((request, done_label, pending_label)) =
+                workspace_action_request(&other, advertised, snapshot)
+            else {
+                return Ok(false);
+            };
+            workspace.show_flash(NoticeKind::Info, pending_label, now);
+            send_request(
+                writer,
+                next_id,
+                pending,
+                PendingKind::Action {
+                    label: done_label.to_owned(),
+                },
+                request,
+            )
+            .await?;
+            Ok(false)
+        }
+    }
+}
+
+fn workspace_action_request(
+    action: &WorkspaceAction,
+    advertised: (u16, u16),
+    _snapshot: Option<&Snapshot>,
+) -> Option<(Request, &'static str, &'static str)> {
+    let result = match action {
+        WorkspaceAction::NewSession { name } => (
+            Request::SessionNew {
+                name: name.clone(),
+                cwd: None,
+                command: None,
+            },
+            "Session created",
+            "Creating session…",
+        ),
+        WorkspaceAction::SwitchSession { target } => (
+            Request::SessionAttach {
+                target: Some(target.clone()),
+                cols: advertised.0,
+                rows: advertised.1,
+                label: None,
+            },
+            "Switched session",
+            "Switching session…",
+        ),
+        WorkspaceAction::RenameSession { target, name } => (
+            Request::SessionRename {
+                target: Some(target.clone()),
+                name: name.clone(),
+            },
+            "Session renamed",
+            "Renaming session…",
+        ),
+        WorkspaceAction::CloseSession { target } => (
+            Request::SessionClose {
+                targets: vec![target.clone()],
+            },
+            "Session closed",
+            "Closing session…",
+        ),
+        WorkspaceAction::NewWindow { session, name } => (
+            Request::WindowNew {
+                target: Some(session.clone()),
+                name: name.clone(),
+                cwd: None,
+                command: None,
+                index: None,
+                no_focus: false,
+            },
+            "Window created",
+            "Creating window…",
+        ),
+        WorkspaceAction::SelectWindow { session, selection } => (
+            Request::WindowSelect {
+                session: Some(session.clone()),
+                selection: selection.clone(),
+            },
+            "Window selected",
+            "Selecting window…",
+        ),
+        WorkspaceAction::RenameWindow { target, name } => (
+            Request::WindowRename {
+                target: Some(target.clone()),
+                name: name.clone(),
+            },
+            "Window renamed",
+            "Renaming window…",
+        ),
+        WorkspaceAction::CloseWindow { target } => (
+            Request::WindowClose {
+                target: None,
+                targets: vec![target.clone()],
+            },
+            "Window closed",
+            "Closing window…",
+        ),
+        WorkspaceAction::ReorderWindow {
+            target,
+            index,
+            before,
+            after,
+        } => (
+            Request::WindowReorder {
+                target: Some(target.clone()),
+                index: *index,
+                before: before.clone(),
+                after: after.clone(),
+            },
+            "Window reordered",
+            "Reordering window…",
+        ),
+        WorkspaceAction::MoveWindow {
+            target,
+            to_session,
+            index,
+        } => (
+            Request::WindowMove {
+                target: Some(target.clone()),
+                to_session: to_session.clone(),
+                index: *index,
+            },
+            "Window moved",
+            "Moving window…",
+        ),
+        WorkspaceAction::SplitPane {
+            target,
+            direction,
+            size,
+        } => (
+            Request::PaneSplit {
+                target: Some(target.clone()),
+                direction: *direction,
+                size: *size,
+                cwd: None,
+                command: None,
+                no_focus: false,
+            },
+            "Pane split",
+            "Splitting pane…",
+        ),
+        WorkspaceAction::ClosePane { target } => (
+            Request::PaneClose {
+                target: None,
+                targets: vec![target.clone()],
+            },
+            "Pane closed",
+            "Closing pane…",
+        ),
+        WorkspaceAction::ZoomPane { target, mode } => (
+            Request::PaneZoom {
+                target: Some(target.clone()),
+                mode: *mode,
+            },
+            "Pane zoom toggled",
+            "Toggling zoom…",
+        ),
+        WorkspaceAction::ResizePane {
+            target,
+            grow,
+            direction,
+            amount,
+        } => (
+            Request::PaneResize {
+                target: Some(target.clone()),
+                grow: *grow,
+                direction: *direction,
+                amount: *amount,
+            },
+            "Pane resized",
+            "Resizing pane…",
+        ),
+        WorkspaceAction::FocusPane { target, direction } => (
+            Request::PaneFocus {
+                target: Some(target.clone()),
+                direction: *direction,
+            },
+            "Pane focus moved",
+            "Focusing pane…",
+        ),
+        WorkspaceAction::SwapPanes { target, with } => (
+            Request::PaneSwap {
+                target: Some(target.clone()),
+                with: with.clone(),
+            },
+            "Panes swapped",
+            "Swapping panes…",
+        ),
+        WorkspaceAction::SelectPane { target } => (
+            Request::PaneSelect {
+                target: Some(target.clone()),
+            },
+            "Pane focused",
+            "Focusing pane…",
+        ),
+        WorkspaceAction::CopyToBuffer { name, data } => (
+            Request::BufferSet {
+                name: name.clone(),
+                data: data.clone(),
+            },
+            "Copied to buffer 'copy'",
+            "Copying lines…",
+        ),
+        WorkspaceAction::Detach
+        | WorkspaceAction::OpenManager
+        | WorkspaceAction::OpenManagerSearch
+        | WorkspaceAction::OpenHelp
+        | WorkspaceAction::EnterVisual
+        | WorkspaceAction::EnterCopy
+        | WorkspaceAction::EnterResize
+        | WorkspaceAction::EnterCommand
+        | WorkspaceAction::OpenSessionSelect
+        | WorkspaceAction::OpenWindowSelect => return None,
+    };
+    Some(result)
 }
 
 fn error_text(err: &RpcError) -> String {
@@ -1116,6 +1596,7 @@ fn empty_snapshot(cols: u16, rows: u16) -> Snapshot {
         session: String::new(),
         width: cols,
         height: rows.saturating_sub(u16::from(visible)),
+        sessions: Vec::new(),
         windows: Vec::new(),
         active_window: None,
         active_window_index: None,
@@ -1132,6 +1613,7 @@ fn render_frame(
     snapshot: Option<&Snapshot>,
     manager: &Manager,
     help: &HelpOverlay,
+    workspace: &WorkspaceUi,
     cols: u16,
     rows: u16,
     color_mode: ColorMode,
@@ -1146,7 +1628,10 @@ fn render_frame(
             &fallback
         }
     };
-    let frame = build_frame_with_help(snapshot, manager, help, cols, rows, connected, color_mode);
+    let mode = effective_mode(help, manager, workspace);
+    let frame = build_frame_with_state(
+        snapshot, manager, help, workspace, mode, cols, rows, connected, color_mode,
+    );
     let mut out = String::new();
     if force_clear {
         out.push_str("\x1b[2J");
@@ -1156,90 +1641,6 @@ fn render_frame(
     stdout.write_all(out.as_bytes())?;
     stdout.flush()?;
     Ok(())
-}
-
-enum AttachAction {
-    Detach,
-    OpenManager,
-    OpenHelp,
-    Request(Request),
-}
-
-fn prefix_action(key: &KeyEvent, snapshot: Option<&Snapshot>) -> Option<AttachAction> {
-    let session = snapshot
-        .map(|snapshot| snapshot.session_id.clone())
-        .unwrap_or_default();
-    let target = Some(session.clone());
-    match key.code {
-        KeyCode::Char('d') => Some(AttachAction::Detach),
-        KeyCode::Char('m') => Some(AttachAction::OpenManager),
-        KeyCode::Char('?') => Some(AttachAction::OpenHelp),
-        KeyCode::Char('c') => Some(AttachAction::Request(Request::WindowNew {
-            target,
-            name: None,
-            cwd: None,
-            command: None,
-            index: None,
-            no_focus: false,
-        })),
-        KeyCode::Char('n') => Some(AttachAction::Request(Request::WindowSelect {
-            session: Some(session),
-            selection: "next".to_owned(),
-        })),
-        KeyCode::Char('p') => Some(AttachAction::Request(Request::WindowSelect {
-            session: Some(session),
-            selection: "prev".to_owned(),
-        })),
-        KeyCode::Char('%') => Some(AttachAction::Request(Request::PaneSplit {
-            target,
-            direction: Direction::Right,
-            size: None,
-            cwd: None,
-            command: None,
-            no_focus: false,
-        })),
-        KeyCode::Char('"') => Some(AttachAction::Request(Request::PaneSplit {
-            target,
-            direction: Direction::Down,
-            size: None,
-            cwd: None,
-            command: None,
-            no_focus: false,
-        })),
-        KeyCode::Char('h') | KeyCode::Left => Some(AttachAction::Request(Request::PaneFocus {
-            target,
-            direction: FocusDirection::Left,
-        })),
-        KeyCode::Char('j') | KeyCode::Down => Some(AttachAction::Request(Request::PaneFocus {
-            target,
-            direction: FocusDirection::Down,
-        })),
-        KeyCode::Char('k') | KeyCode::Up => Some(AttachAction::Request(Request::PaneFocus {
-            target,
-            direction: FocusDirection::Up,
-        })),
-        KeyCode::Char('l') | KeyCode::Right => Some(AttachAction::Request(Request::PaneFocus {
-            target,
-            direction: FocusDirection::Right,
-        })),
-        KeyCode::Char('o') => Some(AttachAction::Request(Request::PaneFocus {
-            target,
-            direction: FocusDirection::Next,
-        })),
-        KeyCode::Char(';') => Some(AttachAction::Request(Request::PaneFocus {
-            target,
-            direction: FocusDirection::Last,
-        })),
-        KeyCode::Char('x') => Some(AttachAction::Request(Request::PaneClose {
-            target,
-            targets: Vec::new(),
-        })),
-        KeyCode::Char('z') => Some(AttachAction::Request(Request::PaneZoom {
-            target,
-            mode: None,
-        })),
-        _ => None,
-    }
 }
 
 fn leader_matches(leader: LeaderKey, key: &KeyEvent) -> bool {

@@ -281,6 +281,9 @@ fn emit_sgr(out: &mut String, style: Style, color_mode: ColorMode) {
     if style.attrs & ATTR_UNDERLINE != 0 {
         out.push_str(";4");
     }
+    if style.attrs & super::theme::ATTR_REVERSE != 0 {
+        out.push_str(";7");
+    }
     let mut color_written = false;
     push_sgr_color(out, style.fg, true, color_mode, &mut color_written);
     let mut bg_written = false;

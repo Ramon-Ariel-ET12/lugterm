@@ -5,6 +5,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 use kdl::{KdlNode, KdlValue};
+
+use super::keymap::{KeybindingsConfig, parse_keybindings};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::LugtermError;
@@ -150,6 +152,22 @@ pub struct ModeLabels {
     pub confirm: String,
     /// Help overlay mode label.
     pub help: String,
+    /// Pending leader-key mode label.
+    pub leader: String,
+    /// Command-line mode label.
+    pub command: String,
+    /// Pane visual-selection mode label.
+    pub visual: String,
+    /// Scrollback copy mode label.
+    pub copy: String,
+    /// Pane resize mode label.
+    pub resize: String,
+    /// Session selector mode label.
+    #[serde(rename = "session-select")]
+    pub session_select: String,
+    /// Window selector mode label.
+    #[serde(rename = "window-select")]
+    pub window_select: String,
 }
 
 impl Default for ModeLabels {
@@ -161,6 +179,13 @@ impl Default for ModeLabels {
             prompt: "PROMPT".to_owned(),
             confirm: "CONFIRM".to_owned(),
             help: "HELP".to_owned(),
+            leader: "LEADER".to_owned(),
+            command: "COMMAND".to_owned(),
+            visual: "VISUAL".to_owned(),
+            copy: "COPY".to_owned(),
+            resize: "RESIZE".to_owned(),
+            session_select: "SESSION SELECT".to_owned(),
+            window_select: "WINDOW SELECT".to_owned(),
         }
     }
 }
@@ -277,6 +302,9 @@ pub struct StatusLabels {
     pub error: String,
     /// Exited activity label.
     pub exited: String,
+    /// Running-window marker in the window list.
+    #[serde(rename = "window-running")]
+    pub window_running: String,
 }
 
 impl Default for StatusLabels {
@@ -291,6 +319,7 @@ impl Default for StatusLabels {
             waiting: "waiting".to_owned(),
             error: "error".to_owned(),
             exited: "exited".to_owned(),
+            window_running: "*".to_owned(),
         }
     }
 }
@@ -300,6 +329,11 @@ impl Default for StatusLabels {
 pub struct StatusConfig {
     /// Placement or hidden.
     pub position: StatusPosition,
+    /// Maximum number of windows shown in the window list (1..=32).
+    #[serde(rename = "max-windows")]
+    pub max_windows: usize,
+    /// Compact presentation (index-only window list).
+    pub compact: bool,
     /// Left-aligned components.
     pub left: Vec<StatusComponent>,
     /// Center-aligned components.
@@ -316,10 +350,12 @@ impl Default for StatusConfig {
     fn default() -> Self {
         Self {
             position: StatusPosition::Bottom,
+            max_windows: 4,
+            compact: false,
             left: vec![
                 StatusComponent::Mode,
                 StatusComponent::Session,
-                StatusComponent::Window,
+                StatusComponent::WindowList,
             ],
             center: Vec::new(),
             right: vec![
@@ -564,10 +600,10 @@ impl ThemePreset {
     pub fn palette(self) -> ThemePalette {
         match self {
             Self::Default => palette(
-                "#0b0f17", "#c9d4e3", "#7aa2f7", "#bb9af7", "#6b7a90", "#2a3446", "#7aa2f7",
-                "#2a3446", "#111827", "#d7deea", "#7aa2f7", "#bb9af7", "#e0af68", "#7aa2f7",
-                "#f7768e", "#f7768e", "#e0af68", "#7dd3a8", "#7aa2f7", "#e0af68", "#24324a",
-                "#e6edf7", "#0f1622", "#d7deea", "#3b4a63",
+                "default", "default", "ansi:4", "ansi:5", "ansi:8", "ansi:8", "ansi:4", "ansi:8",
+                "default", "default", "ansi:4", "ansi:5", "ansi:3", "ansi:6", "ansi:1", "ansi:1",
+                "ansi:3", "ansi:2", "ansi:4", "ansi:3", "ansi:4", "ansi:15", "default", "default",
+                "ansi:8",
             ),
             Self::Minimal => palette(
                 "default", "default", "ansi:4", "ansi:6", "ansi:8", "ansi:8", "ansi:4", "ansi:8",
@@ -887,6 +923,8 @@ pub struct UiConfig {
     pub manager: ManagerConfig,
     /// Theme settings.
     pub theme: ThemeConfig,
+    /// Configurable leader-prefix keybindings and timeout.
+    pub keybindings: KeybindingsConfig,
 }
 
 impl UiConfig {
@@ -909,6 +947,8 @@ impl UiConfig {
             "status.center" => component_list(&self.status.center),
             "status.right" => component_list(&self.status.right),
             "status.separator" => self.status.separator.clone(),
+            "status.max-windows" => self.status.max_windows.to_string(),
+            "status.compact" => self.status.compact.to_string(),
             "status.labels.connected" => self.status.labels.connected.clone(),
             "status.labels.disconnected" => self.status.labels.disconnected.clone(),
             "status.labels.pane" => self.status.labels.pane.clone(),
@@ -918,6 +958,7 @@ impl UiConfig {
             "status.labels.waiting" => self.status.labels.waiting.clone(),
             "status.labels.error" => self.status.labels.error.clone(),
             "status.labels.exited" => self.status.labels.exited.clone(),
+            "status.labels.window-running" => self.status.labels.window_running.clone(),
             "manager.width" => self.manager.width.to_string(),
             "manager.height" => self.manager.height.to_string(),
             "manager.border" => self.manager.border.as_str().to_owned(),
@@ -928,6 +969,14 @@ impl UiConfig {
             "modes.prompt" => self.modes.prompt.clone(),
             "modes.confirm" => self.modes.confirm.clone(),
             "modes.help" => self.modes.help.clone(),
+            "modes.leader" => self.modes.leader.clone(),
+            "modes.command" => self.modes.command.clone(),
+            "modes.visual" => self.modes.visual.clone(),
+            "modes.copy" => self.modes.copy.clone(),
+            "modes.resize" => self.modes.resize.clone(),
+            "modes.session-select" => self.modes.session_select.clone(),
+            "modes.window-select" => self.modes.window_select.clone(),
+            "keybindings.timeout-ms" => self.keybindings.timeout_ms.to_string(),
             "symbols.focused" => self.symbols.focused.clone(),
             "symbols.unfocused" => self.symbols.unfocused.clone(),
             "symbols.selected" => self.symbols.selected.clone(),
@@ -962,6 +1011,9 @@ impl UiConfig {
             "theme.panel-background" => palette.panel_background.to_string(),
             "theme.panel-foreground" => palette.panel_foreground.to_string(),
             "theme.panel-border" => palette.panel_border.to_string(),
+            key if key.starts_with("keybindings.") => self
+                .keybindings
+                .get_value(key.trim_start_matches("keybindings."))?,
             _ => return None,
         };
         Some(value)
@@ -1001,6 +1053,14 @@ impl UiConfig {
         out.push_str(&format!(
             "        position \"{}\"\n",
             self.status.position.as_str()
+        ));
+        out.push_str(&format!(
+            "        max-windows {}\n",
+            self.status.max_windows
+        ));
+        out.push_str(&format!(
+            "        compact {}\n",
+            kdl_bool(self.status.compact)
         ));
         render_component_list(&mut out, "left", &self.status.left);
         render_component_list(&mut out, "center", &self.status.center);
@@ -1046,6 +1106,10 @@ impl UiConfig {
             "            exited \"{}\"\n",
             escape(&self.status.labels.exited)
         ));
+        out.push_str(&format!(
+            "            window-running \"{}\"\n",
+            escape(&self.status.labels.window_running)
+        ));
         out.push_str("        }\n");
         out.push_str("    }\n");
         out.push_str("    modes {\n");
@@ -1070,6 +1134,31 @@ impl UiConfig {
             escape(&self.modes.confirm)
         ));
         out.push_str(&format!("        help \"{}\"\n", escape(&self.modes.help)));
+        out.push_str(&format!(
+            "        leader \"{}\"\n",
+            escape(&self.modes.leader)
+        ));
+        out.push_str(&format!(
+            "        command \"{}\"\n",
+            escape(&self.modes.command)
+        ));
+        out.push_str(&format!(
+            "        visual \"{}\"\n",
+            escape(&self.modes.visual)
+        ));
+        out.push_str(&format!("        copy \"{}\"\n", escape(&self.modes.copy)));
+        out.push_str(&format!(
+            "        resize \"{}\"\n",
+            escape(&self.modes.resize)
+        ));
+        out.push_str(&format!(
+            "        session-select \"{}\"\n",
+            escape(&self.modes.session_select)
+        ));
+        out.push_str(&format!(
+            "        window-select \"{}\"\n",
+            escape(&self.modes.window_select)
+        ));
         out.push_str("    }\n");
         out.push_str("    symbols {\n");
         render_symbol(&mut out, "focused", &self.symbols.focused);
@@ -1102,6 +1191,8 @@ impl UiConfig {
             out.push_str(&format!("        {name} \"{value}\"\n"));
         }
         out.push_str("    }\n");
+        out.push_str("    ");
+        out.push_str(&self.keybindings.render_kdl());
         out.push_str("}\n");
         out
     }
@@ -1156,7 +1247,7 @@ fn kdl_bool(value: bool) -> &'static str {
     if value { "#true" } else { "#false" }
 }
 
-fn escape(value: &str) -> String {
+pub(super) fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
@@ -1172,11 +1263,11 @@ fn render_symbol(out: &mut String, name: &str, value: &str) {
     out.push_str(&format!("        {name} \"{}\"\n", escape(value)));
 }
 
-fn entries(node: &KdlNode) -> Vec<&KdlValue> {
+pub(super) fn entries(node: &KdlNode) -> Vec<&KdlValue> {
     positional_entries(node)
 }
 
-fn string_argument(
+pub(super) fn string_argument(
     text: &str,
     path: &Path,
     node: &KdlNode,
@@ -1235,7 +1326,7 @@ fn bool_argument(
     ))
 }
 
-fn integer_argument(
+pub(super) fn integer_argument(
     text: &str,
     path: &Path,
     node: &KdlNode,
@@ -1266,7 +1357,7 @@ fn integer_argument(
     Ok(value)
 }
 
-fn no_children(text: &str, path: &Path, node: &KdlNode) -> Result<(), LugtermError> {
+pub(super) fn no_children(text: &str, path: &Path, node: &KdlNode) -> Result<(), LugtermError> {
     if node.children().is_some() {
         return Err(semantic_error(
             text,
@@ -1278,7 +1369,7 @@ fn no_children(text: &str, path: &Path, node: &KdlNode) -> Result<(), LugtermErr
     Ok(())
 }
 
-fn no_arguments(text: &str, path: &Path, node: &KdlNode) -> Result<(), LugtermError> {
+pub(super) fn no_arguments(text: &str, path: &Path, node: &KdlNode) -> Result<(), LugtermError> {
     if !entries(node).is_empty() {
         return Err(semantic_error(
             text,
@@ -1293,7 +1384,7 @@ fn no_arguments(text: &str, path: &Path, node: &KdlNode) -> Result<(), LugtermEr
     Ok(())
 }
 
-fn see_once(
+pub(super) fn see_once(
     seen: &mut Vec<String>,
     text: &str,
     path: &Path,
@@ -1584,6 +1675,15 @@ fn parse_status(text: &str, path: &Path, node: &KdlNode) -> Result<StatusConfig,
             "left" => config.left = component_arguments(text, path, child)?,
             "center" => config.center = component_arguments(text, path, child)?,
             "right" => config.right = component_arguments(text, path, child)?,
+            "max-windows" => {
+                no_children(text, path, child)?;
+                let value = integer_argument(text, path, child, "max-windows", 1, 32)?;
+                config.max_windows = usize::try_from(value).unwrap_or(4);
+            }
+            "compact" => {
+                no_children(text, path, child)?;
+                config.compact = bool_argument(text, path, child, "compact")?;
+            }
             "separator" => {
                 no_children(text, path, child)?;
                 config.separator = string_argument(text, path, child, "separator")?;
@@ -1609,6 +1709,7 @@ fn parse_status(text: &str, path: &Path, node: &KdlNode) -> Result<StatusConfig,
                         "waiting" => config.labels.waiting = value,
                         "error" => config.labels.error = value,
                         "exited" => config.labels.exited = value,
+                        "window-running" => config.labels.window_running = value,
                         other => {
                             return Err(semantic_error(
                                 text,
@@ -1660,6 +1761,13 @@ fn parse_modes(text: &str, path: &Path, node: &KdlNode) -> Result<ModeLabels, Lu
             "prompt" => config.prompt = value,
             "confirm" => config.confirm = value,
             "help" => config.help = value,
+            "leader" => config.leader = value,
+            "command" => config.command = value,
+            "visual" => config.visual = value,
+            "copy" => config.copy = value,
+            "resize" => config.resize = value,
+            "session-select" => config.session_select = value,
+            "window-select" => config.window_select = value,
             other => {
                 return Err(semantic_error(
                     text,
@@ -1835,6 +1943,7 @@ pub(crate) fn parse_ui(text: &str, path: &Path, node: &KdlNode) -> Result<UiConf
             "symbols" => config.symbols = parse_symbols(text, path, child)?,
             "manager" => config.manager = parse_manager(text, path, child)?,
             "theme" => config.theme = parse_theme(text, path, child)?,
+            "keybindings" => config.keybindings = parse_keybindings(text, path, child)?,
             other => {
                 return Err(semantic_error(
                     text,

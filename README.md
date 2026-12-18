@@ -19,12 +19,22 @@ The core multiplexer runtime and CLI are implemented and operational:
   hide, show, mark).
 - Modern attach TUI with bordered pane cards, responsive contextual headers,
   focus indicators, OS-backed process/agent activity, a minimal customizable
-  bottom status bar, theme presets with true-color/256/16/mono fallbacks, and
-  live `server reload` of UI settings.
-- Floating **Lugterm Manager** (leader `m`) with Sessions/Windows/Panes/Actions
-  sections, fuzzy search, prompts with validation, destructive confirmations,
-  pane split/zoom/resize, window reorder, external CLI state synchronization,
-  focus restoration, and graceful handling of failures/shutdown/resizes.
+  bottom status bar with a **navigable window list** (active/running markers,
+  `max-windows` overflow, compact mode), transparent terminal-default
+  background by default, theme presets with true-color/256/16/mono fallbacks,
+  and live `server reload` of UI settings.
+- Visible **leader mode** with pending/invalid/timeout/action feedback and
+  configurable leader-prefix keybindings (`ui.keybindings`).
+- Keyboard-first workspace management without the Manager: Session Select
+  (`leader s`), Window Select (`leader w`), direct index switching
+  (`leader 1-9`), resize mode (`leader r`), visual pane selection/swap
+  (`leader v`), scrollback copy mode (`leader [`), command mode (`leader :`),
+  Manager search (`leader /`), and shortcut help (`leader ?`, `Alt+Space ?`).
+- Floating **Lugterm Manager** (leader `m`) remains an optional visual control
+  center with Sessions/Windows/Panes/Actions sections, fuzzy search, prompts
+  with validation, destructive confirmations, pane split/zoom/resize, window
+  reorder, authoritative state synchronization, focus restoration, and graceful
+  failure/shutdown/resize handling.
 - Buffers, server lifecycle commands, hooks (config and runtime), and KDL
   configuration with validation and reload.
 - CLI with standard Clap help, nested `--help`, short aliases/shortcuts,
@@ -33,10 +43,11 @@ The core multiplexer runtime and CLI are implemented and operational:
 - `lugterm-sdk` crate boundary with versioned API foundation types.
 
 Not yet implemented (documented in [ROADMAP.md](ROADMAP.md)): declarative KDL
-layout files, configurable manager/modal keybinding tables and conflict
-checks, which-key/command palette, copy/visual mode and clipboard, status format
-templates/refresh intervals, plugins runtime/host, Windows named-pipe IPC and
-ConPTY, and automatic session resurrection across server restarts.
+layout files, configurable keys inside Manager/selector/copy/visual/resize
+modes, which-key/command palette, copy-mode regex search and system clipboard,
+floating panes, status format templates/refresh intervals, plugins runtime/host,
+Windows named-pipe IPC and ConPTY, and automatic session resurrection across
+server restarts.
 
 ## Relationship to tmux and Zellij
 
@@ -70,7 +81,10 @@ cargo install --path .
 # Diagnose environment
 lugterm doctor
 
-# Create and attach a session (interactive attach happens on a TTY unless -d)
+# Attach to a session, creating it if missing (alias: lugterm c dev)
+lugterm connect dev
+
+# Create a session explicitly (interactive attach happens on a TTY unless -d)
 lugterm session new dev
 lugterm new dev -d
 
@@ -93,10 +107,16 @@ lugterm attach dev
 ```
 
 Inside an attached session, `Alt+Space` (`leader "M-space"`, configurable in
-`config.kdl`) is the default leader: `?` show the keyboard shortcut help,
-`m` open the Lugterm Manager, `d` detach, `c` new window, `n`/`p` next/prev
-window, `%`/`"` split right/down, `h/j/k/l` or arrows focus, `o` next pane,
-`;` last pane, `x` close pane, `z` toggle zoom.
+`config.kdl`) is the default leader and its pending state is shown immediately
+in the status bar as `LEADER`: `?` shortcut help, `m` Lugterm Manager,
+`: ` command mode, `/` manager search, `s` session selector, `w` window
+selector, `1`-`9` select window by index, `d` detach, `c` new window,
+`n`/`p` next/prev window, `%`/`"` split right/down, `h/j/k/l` or arrows focus,
+`o`/`;` next/last pane, `x` close pane, `z` toggle zoom, `r` resize mode,
+`v` visual pane select/swap, `[` scrollback copy mode. The bottom status bar
+lists the session's windows (`[active]`, `*` running, `+N` overflow) and can be
+customized or compacted. By default Lugterm leaves the terminal background
+transparent; configure an explicit theme background if you want one.
 
 In the manager, use `Tab`/`Shift-Tab` or arrows to switch between Sessions,
 Windows, Panes, and Actions; `↑`/`↓` moves; `Enter` activates; `/` starts fuzzy
@@ -120,7 +140,8 @@ Canonical commands and aliases:
 | Doctor | `doctor` | `doc` | Diagnose environment |
 | Completion | `completion` | `comp` | Shell completions |
 
-Quick shortcuts: `new`, `ls`, `attach`/`a`, `detach`, `kill`, `split`.
+Quick shortcuts: `connect`/`c` (attach existing or create+attach), `new`, `ls`,
+`attach`/`a`, `detach`, `kill`, `split`.
 
 Global options: `--config <PATH>`, `--socket <PATH>`, `--json`, `-v/--verbose`,
 `-t/--target`, `-y/--yes`, `-h/--help`, `-V/--version`.
@@ -146,22 +167,25 @@ ui {
     header-fields "index" "title" "process" "state"
     status {
         position "bottom"
-        left "mode" "session" "window"
+        max-windows 4
+        compact #false
+        left "mode" "session" "window-list"
         right "activity" "pane-count" "connection"
     }
-    manager {
-        width 74
-        height 68
-        backdrop #true
+    keybindings {
+        manager "m"
+        help "?"
+        timeout-ms 1500
     }
-    theme { preset "default" }
+    theme { preset "default" } // transparent terminal-default background
 }
 ```
 
 Validate with `lugterm config validate`; inspect with `lugterm config show` or
 `lugterm config get <key>` (for example `ui.status.position`,
-`ui.theme.preset`, `ui.manager.width`). `lugterm server reload` applies UI
-changes live. See [docs/configuration.md](docs/configuration.md) and
+`ui.status.max-windows`, `ui.theme.background`, `ui.keybindings.manager`,
+`ui.manager.width`). `lugterm server reload` applies UI and keybinding changes
+live. See [docs/configuration.md](docs/configuration.md) and
 [docs/tui.md](docs/tui.md). Declarative KDL layouts remain planned.
 
 ## Plugin SDK overview
@@ -190,12 +214,13 @@ Tests include:
 
 - Unit tests for terminal emulation, layout, config/UI, canvas/theme/ANSI,
   manager logic, renderer, activity, engine, protocol, and IPC.
-- CLI help/alias/config/completion tests.
+- CLI help/alias/config/completion and `connect`/`c` tests.
 - Native end-to-end tests with real PTYs, processes, server IPC, attach client,
   resizing, detach/reconnect, multiple clients, buffers/groups/hooks,
   export/import, config reload, and cleanup.
-- Dedicated TUI/manager/help PTY tests (`tests/tui.rs`), deterministic UI
-  snapshots (`tests/snapshots/`), and seeded model/PTY stress coverage.
+- Dedicated TUI/manager/help/modes/window-navigation/connect PTY tests
+  (`tests/tui.rs`), deterministic UI snapshots (`tests/snapshots/`), and seeded
+  model/PTY stress coverage.
 - tmux comparison tests running in isolated sockets when `tmux` is installed.
 
 See [docs/testing.md](docs/testing.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

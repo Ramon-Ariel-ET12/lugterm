@@ -47,6 +47,7 @@ parsing. Environment variables:
 | `status` | `st` | Show server status |
 | `doctor` | `doc` | Diagnose environment and installation |
 | `completion` | `comp` | Generate `bash`, `zsh`, `fish`, or `nushell` completions |
+| `connect` | `c` | Attach to an existing session, creating it first when missing |
 | `new` | — | Shortcut for `session new` |
 | `ls` | — | Shortcut for `session list` |
 | `attach` | `a` | Shortcut for `session attach` |
@@ -192,13 +193,22 @@ and captured output.
 ### Attach client and keybindings
 
 `lugterm attach [SESSION]` (or `session attach`) opens an interactive client on
-the terminal. The leader key defaults to `Alt+Space` (`M-space`) and is configurable via
-`leader "C-a"` in `config.kdl`. Prefix actions:
+the terminal; `lugterm connect [SESSION]` (alias `c`) attaches or creates first.
+The leader key defaults to `Alt+Space` (`M-space`) and is configurable via
+`leader "C-a"` in `config.kdl`; leader-prefix shortcuts are configurable under
+`ui { keybindings { ... } }`. Pressing the leader immediately shows `LEADER` in
+the status bar plus a pending hint; invalid keys and timeouts show feedback and
+are never sent to the shell. Default leader actions:
 
 | Keys after leader | Action |
 |---|---|
-| `?` | Open/close the keyboard shortcuts help overlay |
+| `?` | Open/close keyboard shortcut help |
 | `m` | Open the Lugterm Manager |
+| `:` | Enter command mode |
+| `/` | Open the Manager in search mode |
+| `s` | Session selector (switch, new, rename, close) |
+| `w` | Window selector (switch, new, rename, close, reorder, move) |
+| `1`-`9` | Select window by index |
 | `d` | Detach (session keeps running) |
 | `c` | New window |
 | `n` / `p` | Next / previous window |
@@ -207,14 +217,24 @@ the terminal. The leader key defaults to `Alt+Space` (`M-space`) and is configur
 | `o` / `;` | Next pane / previously focused pane |
 | `x` | Close active pane |
 | `z` | Toggle pane zoom |
+| `r` | Enter resize mode (`h/j/k/l` or arrows grow, Shift/uppercase shrink, Enter/Esc exit) |
+| `v` | Enter visual pane selection (`h/j/k/l` move, Enter focus, `s` swap, Esc cancel) |
+| `[` | Enter copy/scrollback mode (`↑`/`↓`, PgUp/PgDn, Home/End, Space select, `y` copy to buffer `copy`, Esc exit) |
 
-While the help overlay or Lugterm Manager is open it owns keyboard input; no
-keys are forwarded to a pane until it closes. Normal input is forwarded to the
-active pane with terminal resize propagation.
-The client uses the smallest attached client size for the session. Detaching or
-closing the connection leaves the session and processes running; reattaching
-resumes with the current screen and scrollback. Terminal raw mode and alternate
-screen are restored on detach and on error.
+The status bar displays the session's window list (`[active]`, running `*`,
+overflow `+N`, configurable `max-windows`/compact mode) and supports direct
+navigation with leader `n`/`p`, `1`-`9`, or the window selector. By default the
+TUI uses terminal default background/foreground and ANSI accents so terminal
+transparency is preserved; configure an explicit theme background to paint one.
+See [tui.md](tui.md) for all modes and customization.
+
+While any modal mode (help, Manager, leader pending, command, visual, copy,
+resize, selector, prompt, confirmation) owns input, no keys or paste are
+forwarded to a pane. Normal input is forwarded to the active pane with terminal
+resize propagation. The client uses the smallest attached client size for the
+session. Detaching or closing the connection leaves the session and processes
+running; reattaching resumes with the current screen and scrollback. Terminal
+raw mode and alternate screen are restored on detach and on error.
 
 ## Targets
 

@@ -2848,11 +2848,30 @@ impl Engine {
             .iter()
             .filter_map(|id| {
                 let window = self.windows.get(id)?;
+                let leaves = window.layout.leaves();
+                let running = leaves
+                    .iter()
+                    .filter(|pane_id| {
+                        self.panes.get(pane_id).is_some_and(|pane| {
+                            activity::inspect_pane(
+                                pane.pid,
+                                pane.command.as_deref(),
+                                false,
+                                None,
+                                &self.config.ui.activity,
+                            )
+                            .state
+                                == activity::ActivityState::Running
+                        })
+                    })
+                    .count();
                 Some(WindowSummary {
+                    id: window.id.to_string(),
                     index: window.index,
                     name: window.name.clone(),
                     active: session.active_window == Some(*id),
-                    panes: window.layout.leaves().len(),
+                    panes: leaves.len(),
+                    running,
                 })
             })
             .collect();
@@ -2924,11 +2943,22 @@ impl Engine {
             .filter(|pane| pane.marked)
             .map(|pane| pane.id.to_string())
             .collect();
+        let mut sessions: Vec<SessionInfo> = self
+            .sessions
+            .keys()
+            .filter_map(|id| self.session_info(*id))
+            .collect();
+        sessions.sort_by(|a, b| {
+            a.created_seq
+                .cmp(&b.created_seq)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         Some(Snapshot {
             session_id: session_id.to_string(),
             session: session.name.clone(),
             width,
             height,
+            sessions,
             windows,
             active_window: active_window.map(|window| window.name.clone()),
             active_window_index: active_window.map(|window| window.index),

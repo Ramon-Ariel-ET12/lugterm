@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{BIN, TestEnv, assert_success};
+use common::{BIN, TestEnv, assert_success, stderr, stdout};
 use nix028::sys::termios::Termios;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use unicode_width::UnicodeWidthChar;
@@ -1393,5 +1393,862 @@ fn manager_handles_attached_session_closure_gracefully() {
         "attach did not exit cleanly when session closed"
     );
     assert!(env.wait_until(6000, || pty.canonical_termios()));
+    assert!(!pty.output_string().contains("panicked"));
+}
+
+#[test]
+fn connect_attaches_existing_and_creates_missing_via_pty() {
+    let env = TestEnv::new("tui-connect");
+    let mut pty = AttachPty::spawn_with(&env, &["connect", "work"], 100, 30);
+    assert!(
+        pty.wait_screen("NORMAL", Duration::from_secs(10)),
+        "connect did not attach: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("work", Duration::from_secs(10)));
+    assert!(env.session_exists("work"));
+    let panes = session_panes(&env, "work");
+    let pid = panes[0]["pid"].as_u64().expect("pid");
+    pty.write(b"echo connected-marker\r");
+    env.wait_capture("work", "connected-marker");
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+    let listed = env.run(&["--json", "session", "list"]);
+    assert!(
+        env.session_exists("work"),
+        "session gone after detach: rc={:?} out={} err={} pty_tail={}",
+        listed.status.code(),
+        stdout(&listed),
+        stderr(&listed),
+        pty.output_string()
+            .chars()
+            .rev()
+            .take(500)
+            .collect::<String>()
+    );
+
+    // Connecting again reuses the same session/process via the short alias.
+    let mut pty2 = AttachPty::spawn_with(&env, &["c", "work"], 100, 30);
+    assert!(
+        pty2.wait_screen("NORMAL", Duration::from_secs(10)),
+        "alias connect did not attach: {}",
+        pty2.current_screen()
+    );
+    assert!(pty2.wait_screen("work", Duration::from_secs(10)));
+    let panes_after = session_panes(&env, "work");
+    assert_eq!(panes_after[0]["pid"].as_u64(), Some(pid));
+    pty2.write(b"\x1b d");
+    assert!(
+        pty2.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+
+    // A new name creates a fresh session and attaches immediately.
+    let mut pty3 = AttachPty::spawn_with(&env, &["connect", "new-session"], 100, 30);
+    assert!(pty3.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(pty3.wait_screen("new-session", Duration::from_secs(10)));
+    assert!(env.session_exists("new-session"));
+    pty3.write(b"\x1b d");
+    assert!(
+        pty3.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+    assert!(!pty3.output_string().contains("panicked"));
+}
+
+#[test]
+fn status_window_list_navigates_and_reflects_external_changes() {
+    let env = TestEnv::new("tui-windows");
+    create_shell_session(&env, "dev");
+    for name in ["tests", "logs"] {
+        let output = env.run(&["window", "new", name, "-t", "dev"]);
+        assert_success(&output, &format!("window new {name}"));
+    }
+    let mut pty = AttachPty::spawn(&env, "dev", 110, 30);
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    let screen = pty.current_screen();
+    assert!(screen.contains("1:shell"), "{screen}");
+    assert!(screen.contains("2:tests"), "{screen}");
+    assert!(screen.contains("[3:logs]"), "{screen}");
+    assert!(!screen.contains("[1:shell]"), "{screen}");
+
+    // Navigate with leader+n and direct index selection.
+    pty.write(b"\x1b 1");
+    assert!(
+        env.wait_until(10000, || {
+            let windows = env.json_output(&["window", "list", "-t", "dev"]);
+            windows["windows"].as_array().is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|w| w["index"] == 1 && w["active"] == true)
+            })
+        }),
+        "leader+1 did not select window 1"
+    );
+    assert!(
+        pty.wait_screen("[1:shell]", Duration::from_secs(10)),
+        "status did not show active window 1: {}",
+        pty.current_screen()
+    );
+    pty.write(b"\x1b n");
+    assert!(
+        env.wait_until(10000, || {
+            let windows = env.json_output(&["window", "list", "-t", "dev"]);
+            windows["windows"].as_array().is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|w| w["index"] == 2 && w["active"] == true)
+            })
+        }),
+        "leader+n did not select next window"
+    );
+    assert!(
+        pty.wait_screen("[2:tests]", Duration::from_secs(10)),
+        "status did not show active window 2: {}",
+        pty.current_screen()
+    );
+    pty.write(b"\x1b p");
+    assert!(
+        env.wait_until(10000, || {
+            let windows = env.json_output(&["window", "list", "-t", "dev"]);
+            windows["windows"].as_array().is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|w| w["index"] == 1 && w["active"] == true)
+            })
+        }),
+        "leader+p did not select previous window"
+    );
+
+    // External CLI rename/create/close/reorder reflect in the status bar.
+    let rename = env.run(&["window", "rename", "editors", "-t", "dev:3"]);
+    assert_success(&rename, "external window rename");
+    assert!(
+        pty.wait_screen("3:editors", Duration::from_secs(10)),
+        "rename not reflected: {}",
+        pty.current_screen()
+    );
+    let external = env.run(&["window", "new", "ops", "-t", "dev"]);
+    assert_success(&external, "external window new");
+    assert!(
+        pty.wait_screen("4:ops", Duration::from_secs(10)),
+        "new window not reflected: {}",
+        pty.current_screen()
+    );
+    let close = env.run(&["window", "close", "-t", "dev:4", "--yes"]);
+    assert_success(&close, "external window close");
+    assert!(
+        pty.wait_screen_absent("4:ops", Duration::from_secs(10)),
+        "closed window still shown: {}",
+        pty.current_screen()
+    );
+    // Running activity marker in the window list.
+    let send = env.run(&["pane", "send", "-t", "dev:tests.1", "sleep 10", "--enter"]);
+    assert_success(&send, "start sleep in tests window");
+    assert!(
+        pty.wait_screen("2:tests*", Duration::from_secs(10)),
+        "running marker missing: {}",
+        pty.current_screen()
+    );
+    let interrupt = env.run(&["pane", "send", "-t", "dev:tests.1", "--keys", "C-c"]);
+    assert_success(&interrupt, "interrupt sleep");
+    assert!(
+        pty.wait_screen("2:tests", Duration::from_secs(10)),
+        "running marker did not clear: {}",
+        pty.current_screen()
+    );
+
+    let reorder = env.run(&["window", "reorder", "-t", "dev:3", "--index", "1"]);
+    assert_success(&reorder, "external window reorder");
+    assert!(
+        pty.wait_screen("1:editors", Duration::from_secs(10)),
+        "reorder not reflected: {}",
+        pty.current_screen()
+    );
+
+    // Overflow: default max-windows is 4, active window stays visible with +N.
+    for name in ["w4", "w5"] {
+        let output = env.run(&["window", "new", name, "-t", "dev"]);
+        assert_success(&output, &format!("window new {name}"));
+    }
+    assert!(
+        env.wait_until(10000, || {
+            let screen = pty.current_screen();
+            let status = screen.lines().last().unwrap_or_default();
+            status.contains("+1") && status.contains("[5:w5]")
+        }),
+        "window list overflow not handled: {}",
+        pty.current_screen()
+    );
+
+    // Move a window to another session and confirm it disappears from status.
+    assert_success(
+        &env.run(&["session", "new", "other", "-d", "--cmd", "sh"]),
+        "other session",
+    );
+    let moved = env.run(&["window", "move", "-t", "dev:tests", "--to-session", "other"]);
+    assert_success(&moved, "window move");
+    assert!(
+        pty.wait_screen_absent("tests", Duration::from_secs(10)),
+        "moved window remained in status: {}",
+        pty.current_screen()
+    );
+
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+    assert!(!pty.output_string().contains("panicked"));
+}
+
+#[test]
+fn leader_mode_feedback_invalid_timeout_and_valid_actions() {
+    let env = TestEnv::new("tui-leader");
+    let config = env.root.join("leader.kdl");
+    fs::write(
+        &config,
+        "ui {\n  keybindings {\n    manager \"g\"\n    timeout-ms 300\n  }\n}\n",
+    )
+    .unwrap();
+    assert_success(
+        &env.run_with_config(Some(&config), &["server", "start"]),
+        "start server",
+    );
+    create_shell_session(&env, "dev");
+    let mut pty = AttachPty::spawn_with(
+        &env,
+        &["--config", config.to_str().unwrap(), "attach", "dev"],
+        100,
+        30,
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // Leader alone shows LEADER immediately with pending feedback.
+    pty.write(b"\x1b ");
+    assert!(
+        pty.wait_screen("LEADER", Duration::from_secs(10)),
+        "leader mode not shown: {}",
+        pty.current_screen()
+    );
+    assert!(
+        pty.wait_screen("waiting for key", Duration::from_secs(10)),
+        "leader hint missing: {}",
+        pty.current_screen()
+    );
+
+    // Invalid sequence recovers to NORMAL and is not forwarded to the shell.
+    pty.write(b"Z");
+    assert!(
+        pty.wait_screen("Unknown leader key", Duration::from_secs(10)),
+        "invalid leader feedback missing: {}",
+        pty.current_screen()
+    );
+    assert!(
+        pty.wait_screen_absent("LEADER:", Duration::from_secs(10))
+            || pty.wait_screen("NORMAL", Duration::from_secs(5))
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(
+        !env.capture("dev").contains('Z'),
+        "invalid leader key leaked to shell"
+    );
+
+    // Valid sequence executes immediately and shows completion feedback.
+    pty.write(b"\x1b c");
+    assert!(
+        env.wait_until(10000, || {
+            let windows = env.json_output(&["window", "list", "-t", "dev"]);
+            windows["windows"].as_array().is_some_and(|w| w.len() == 2)
+        }),
+        "valid leader action did not execute"
+    );
+    assert!(
+        pty.wait_screen("Window created", Duration::from_secs(10)),
+        "valid action feedback missing: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // Unfinished leader sequence expires with visible feedback.
+    pty.write(b"\x1b ");
+    assert!(pty.wait_screen("LEADER", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen("timed out", Duration::from_secs(10)),
+        "timeout feedback missing: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(!pty.output_string().contains("panicked"));
+
+    // Pressing the leader again cancels a pending sequence.
+    pty.write(b"\x1b ");
+    assert!(pty.wait_screen("LEADER", Duration::from_secs(10)));
+    pty.write(b"\x1b ");
+    assert!(
+        pty.wait_screen("Leader cancelled", Duration::from_secs(10)),
+        "leader cancellation hint missing: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // Configurable leader binding: manager is bound to 'g' in this config.
+    pty.write(b"\x1b g");
+    assert!(
+        pty.wait_screen("LUGTERM MANAGER", Duration::from_secs(10)),
+        "custom keybinding did not open manager: {}",
+        pty.current_screen()
+    );
+    pty.tap(b"\x1b", Duration::from_millis(60));
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+}
+
+#[test]
+fn default_theme_preserves_terminal_background_and_explicit_theme_paints() {
+    let env = TestEnv::new("tui-bg-default");
+    create_shell_session(&env, "dev");
+    let mut pty = AttachPty::spawn(&env, "dev", 80, 24);
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    let raw = pty.output_string();
+    assert!(
+        !raw.contains(";48;"),
+        "default theme painted an explicit background: {raw:?}"
+    );
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+    assert!(env.wait_until(3000, || pty.canonical_termios()));
+
+    let themed = TestEnv::new("tui-bg-explicit");
+    let config = themed.root.join("theme.kdl");
+    fs::write(
+        &config,
+        "ui {\n  theme {\n    background \"#010203\"\n    foreground \"#f0f0f0\"\n  }\n}\n",
+    )
+    .unwrap();
+    assert_success(
+        &themed.run_with_config(Some(&config), &["server", "start"]),
+        "start themed server",
+    );
+    create_shell_session(&themed, "dev");
+    let mut pty = AttachPty::spawn_with(
+        &themed,
+        &["--config", config.to_str().unwrap(), "attach", "dev"],
+        80,
+        24,
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    let raw = pty.output_string();
+    assert!(
+        raw.contains("48;2;1;2;3"),
+        "explicit background color not applied"
+    );
+    pty.resize(110, 30);
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+    assert!(themed.wait_until(3000, || pty.canonical_termios()));
+    assert!(!pty.output_string().contains("panicked"));
+}
+
+#[test]
+fn keyboard_modes_visual_resize_command_copy_and_search() {
+    let env = TestEnv::new("tui-modes");
+    create_shell_session(&env, "dev");
+    assert_success(
+        &env.run(&["pane", "split", "-t", "dev", "--direction", "right"]),
+        "initial split",
+    );
+    let mut pty = AttachPty::spawn(&env, "dev", 110, 30);
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert_eq!(active_pane_id(&env, "dev"), "p2");
+
+    // VISUAL mode: highlight, navigate, focus selected pane.
+    pty.write(b"\x1b v");
+    assert!(
+        pty.wait_screen("VISUAL", Duration::from_secs(10)),
+        "visual mode not shown: {}",
+        pty.current_screen()
+    );
+    let screen = pty.current_screen();
+    assert!(
+        screen.lines().last().unwrap_or_default().contains("VISUAL"),
+        "{screen}"
+    );
+    assert!(screen.contains("VISUAL:"), "{screen}");
+    pty.write(b"h");
+    pty.write(b"\r");
+    assert!(
+        env.wait_until(10000, || active_pane_id(&env, "dev") == "p1"),
+        "visual selection did not focus p1: {}",
+        active_pane_id(&env, "dev")
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen("● 1 ·", Duration::from_secs(10)),
+        "focused pane indicator did not update: {}",
+        pty.current_screen()
+    );
+
+    // VISUAL swap swaps p1 and p2.
+    pty.write(b"\x1b v");
+    assert!(pty.wait_screen("VISUAL", Duration::from_secs(10)));
+    pty.write(b"l");
+    thread::sleep(Duration::from_millis(80));
+    pty.write(b"s");
+    assert!(
+        env.wait_until(10000, || {
+            let panes = session_panes(&env, "dev");
+            panes.len() == 2 && panes[0]["id"] == "p2"
+        }),
+        "visual swap did not reorder panes: {:?} screen:\n{}",
+        session_panes(&env, "dev"),
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    pty.write(b"\x1b v");
+    assert!(pty.wait_screen("VISUAL", Duration::from_secs(10)));
+    pty.write(b"\x1b");
+    assert!(pty.wait_screen_absent("VISUAL", Duration::from_secs(10)));
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // RESIZE mode grows and shrinks the active pane.
+    let active = active_pane_id(&env, "dev");
+    let width_before = session_panes(&env, "dev")
+        .iter()
+        .find(|pane| pane["id"] == active.as_str())
+        .and_then(|pane| pane["width"].as_u64())
+        .unwrap_or(0);
+    pty.write(b"\x1b r");
+    assert!(
+        pty.wait_screen("RESIZE", Duration::from_secs(10)),
+        "resize mode not shown: {}",
+        pty.current_screen()
+    );
+    pty.write(b"h");
+    assert!(
+        env.wait_until(10000, || {
+            session_panes(&env, "dev")
+                .iter()
+                .find(|pane| pane["id"] == active.as_str())
+                .and_then(|pane| pane["width"].as_u64())
+                .is_some_and(|width| width > width_before)
+        }),
+        "resize grow failed: before={width_before} after={:?}",
+        session_panes(&env, "dev")
+    );
+    let width_grown = session_panes(&env, "dev")
+        .iter()
+        .find(|pane| pane["id"] == active.as_str())
+        .and_then(|pane| pane["width"].as_u64())
+        .unwrap_or(0);
+    pty.write(b"H");
+    assert!(
+        env.wait_until(10000, || {
+            session_panes(&env, "dev")
+                .iter()
+                .find(|pane| pane["id"] == active.as_str())
+                .and_then(|pane| pane["width"].as_u64())
+                .is_some_and(|width| width < width_grown)
+        }),
+        "resize shrink failed: grown={width_grown} after={:?}",
+        session_panes(&env, "dev")
+    );
+    pty.write(b"\x1b");
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // COMMAND mode executes and reports parse errors without leaving mode.
+    pty.write(b"\x1b :");
+    assert!(
+        pty.wait_screen("COMMAND", Duration::from_secs(10)),
+        "command mode not shown: {}",
+        pty.current_screen()
+    );
+    pty.write(b"split down\r");
+    assert!(
+        env.wait_until(10000, || session_panes(&env, "dev").len() == 3),
+        "command split failed: {:?}",
+        session_panes(&env, "dev")
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    pty.write(b"\x1b :");
+    assert!(pty.wait_screen("COMMAND", Duration::from_secs(10)));
+    pty.write(b"bogus\r");
+    assert!(
+        pty.wait_screen("unknown command", Duration::from_secs(10)),
+        "command error missing: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("COMMAND", Duration::from_secs(10)));
+    pty.write(b"\x1b");
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // COPY mode captures scrollback, selects lines, and writes a buffer.
+    let active_id = active_pane_id(&env, "dev");
+    let active = format!("%{}", active_id.trim_start_matches('p'));
+    let sent = env.run(&["pane", "send", "-t", &active, "seq 1 25", "--enter"]);
+    assert_success(&sent, "generate scrollback lines");
+    env.wait_capture(&active, "25");
+    pty.write(b"\x1b [");
+    assert!(
+        pty.wait_screen("COPY", Duration::from_secs(10)),
+        "copy mode not shown: {}",
+        pty.current_screen()
+    );
+    assert!(
+        pty.wait_screen("Line ", Duration::from_secs(10)),
+        "copy content did not load: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("25", Duration::from_secs(10)));
+    pty.write(b" ");
+    pty.write(b"\x1b[5~");
+    pty.write(b"y");
+    assert!(
+        env.wait_until(10000, || {
+            let buffer = env.run(&["buffer", "show", "copy"]);
+            buffer.status.success() && stdout(&buffer).contains("25")
+        }),
+        "copy buffer missing scrollback: {}",
+        stderr(&env.run(&["buffer", "show", "copy"]))
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen("Copied to buffer", Duration::from_secs(10)),
+        "copy feedback missing: {}",
+        pty.current_screen()
+    );
+
+    // Search shortcut opens the manager directly in SEARCH mode.
+    pty.write(b"\x1b /");
+    assert!(
+        pty.wait_screen("SEARCH", Duration::from_secs(10)),
+        "search mode not shown: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("Search:", Duration::from_secs(10)));
+    pty.write(b"dev");
+    assert!(pty.wait_screen("Search: dev", Duration::from_secs(10)));
+    pty.tap(b"\x1b", Duration::from_millis(60));
+    assert!(
+        pty.wait_screen_absent("SEARCH", Duration::from_secs(10)),
+        "first escape did not leave manager search: {}",
+        pty.current_screen()
+    );
+    pty.tap(b"\x1b", Duration::from_millis(60));
+    assert!(
+        pty.wait_screen("NORMAL", Duration::from_secs(10)),
+        "manager did not close after search: {}",
+        pty.current_screen()
+    );
+    assert!(!pty.output_string().contains("panicked"));
+
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+}
+
+#[test]
+fn window_and_session_selectors_support_keyboard_management() {
+    let env = TestEnv::new("tui-selectors");
+    create_shell_session(&env, "dev");
+    create_shell_session(&env, "other");
+    let mut pty = AttachPty::spawn(&env, "dev", 110, 30);
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // Window selector: create window with prompt.
+    pty.write(b"\x1b w");
+    assert!(
+        pty.wait_screen("WINDOW SELECT", Duration::from_secs(10)),
+        "window selector not shown: {}",
+        pty.current_screen()
+    );
+    pty.write(b"n");
+    assert!(pty.wait_screen("PROMPT", Duration::from_secs(10)));
+    pty.write(b"extra\r");
+    assert!(
+        env.wait_until(10000, || {
+            let windows = env.json_output(&["window", "list", "-t", "dev"]);
+            windows["windows"]
+                .as_array()
+                .is_some_and(|windows| windows.iter().any(|w| w["name"] == "extra"))
+        }),
+        "window selector create failed"
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // Window selector: rename active window.
+    pty.write(b"\x1b w");
+    assert!(pty.wait_screen("WINDOW SELECT", Duration::from_secs(10)));
+    pty.write(b"r");
+    assert!(pty.wait_screen("Rename window 'extra'", Duration::from_secs(10)));
+    pty.write(&[0x15]);
+    pty.write(b"renamed\r");
+    assert!(
+        env.wait_until(10000, || {
+            let windows = env.json_output(&["window", "list", "-t", "dev"]);
+            windows["windows"]
+                .as_array()
+                .is_some_and(|windows| windows.iter().any(|w| w["name"] == "renamed"))
+        }),
+        "window selector rename failed"
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // Window selector: move active window to another session.
+    pty.write(b"\x1b w");
+    assert!(pty.wait_screen("WINDOW SELECT", Duration::from_secs(10)));
+    pty.write(b"m");
+    assert!(
+        pty.wait_screen("Move window 'renamed' to session", Duration::from_secs(10)),
+        "move prompt missing: {}",
+        pty.current_screen()
+    );
+    pty.write(b"other\r");
+    assert!(
+        env.wait_until(10000, || {
+            let windows = env.json_output(&["window", "list", "-t", "other"]);
+            windows["windows"]
+                .as_array()
+                .is_some_and(|windows| windows.iter().any(|w| w["name"] == "renamed"))
+        }),
+        "window selector move failed: {:?}",
+        env.json_output(&["window", "list", "-t", "other"])
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen_absent("renamed", Duration::from_secs(10)),
+        "moved window still in dev status: {}",
+        pty.current_screen()
+    );
+
+    // Session selector: switch to other session.
+    pty.write(b"\x1b s");
+    assert!(
+        pty.wait_screen("SESSION SELECT", Duration::from_secs(10)),
+        "session selector not shown: {}",
+        pty.current_screen()
+    );
+    pty.write(b"\x1b[B");
+    pty.write(b"\r");
+    assert!(
+        env.wait_until(10000, || {
+            let sessions = env.json_output(&["session", "list"]);
+            sessions["sessions"].as_array().is_some_and(|sessions| {
+                sessions
+                    .iter()
+                    .any(|session| session["name"] == "other" && session["attached_clients"] == 1)
+            })
+        }),
+        "session selector switch failed"
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(pty.wait_screen("other", Duration::from_secs(10)));
+
+    // Session selector: create a session.
+    pty.write(b"\x1b s");
+    assert!(pty.wait_screen("SESSION SELECT", Duration::from_secs(10)));
+    pty.write(b"n");
+    assert!(pty.wait_screen("PROMPT", Duration::from_secs(10)));
+    pty.write(b"fresh\r");
+    assert!(env.wait_until(10000, || env.session_exists("fresh")));
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
+    // Session selector: rename current session.
+    pty.write(b"\x1b s");
+    assert!(pty.wait_screen("SESSION SELECT", Duration::from_secs(10)));
+    pty.write(b"r");
+    assert!(pty.wait_screen("Rename session 'other'", Duration::from_secs(10)));
+    pty.write(&[0x15]);
+    pty.write(b"stage\r");
+    assert!(
+        env.wait_until(10000, || {
+            env.session_exists("stage") && !env.session_exists("other")
+        }),
+        "session selector rename failed"
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(pty.wait_screen("stage", Duration::from_secs(10)));
+
+    // Session selector: close a non-current session with confirmation.
+    pty.write(b"\x1b s");
+    assert!(pty.wait_screen("SESSION SELECT", Duration::from_secs(10)));
+    pty.write(b"\x1b[B");
+    pty.write(b"x");
+    assert!(
+        pty.wait_screen("CONFIRM", Duration::from_secs(10)),
+        "confirmation not shown: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen_absent("Close session 'stage'", Duration::from_secs(10)));
+    pty.write(b"y");
+    assert!(
+        env.wait_until(10000, || !env.session_exists("fresh")
+            || !env.session_exists("dev")),
+        "session selector close did not remove a session"
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(!pty.output_string().contains("panicked"));
+
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+}
+
+#[test]
+fn seeded_mode_and_window_switching_stress() {
+    let env = TestEnv::new("tui-mode-stress");
+    for name in ["dev", "alpha", "beta"] {
+        create_shell_session(&env, name);
+    }
+    for name in ["win2", "win3"] {
+        assert_success(
+            &env.run(&["window", "new", name, "-t", "dev"]),
+            &format!("create {name}"),
+        );
+    }
+    let mut pty = AttachPty::spawn(&env, "dev", 110, 30);
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+    for step in 0..100 {
+        match next() % 18 {
+            0..=2 => pty.write(b"\x1b n"),
+            3..=4 => pty.write(b"\x1b p"),
+            5 => {
+                let index = next() % 3 + 1;
+                pty.write(format!("\x1b {index}").as_bytes());
+            }
+            6 => pty.write(b"\x1b v"),
+            7 => {
+                let key = match next() % 4 {
+                    0 => "h",
+                    1 => "j",
+                    2 => "k",
+                    _ => "l",
+                };
+                pty.write(key.as_bytes());
+                pty.write(b"\x1b");
+            }
+            8 => {
+                pty.write(b"\x1b r");
+                pty.write(if next() % 2 == 0 { b"h" } else { b"L" });
+                pty.write(b"\x1b");
+            }
+            9 => {
+                pty.write(b"\x1b s");
+                pty.write(b"\x1b[B");
+                pty.write(b"\x1b");
+            }
+            10 => {
+                pty.write(b"\x1b w");
+                pty.write(b"\x1b[B");
+                pty.write(b"\x1b");
+            }
+            11 => {
+                pty.write(b"\x1b :");
+                pty.write(b"bogus\r");
+                pty.write(b"\x1b");
+            }
+            12 => {
+                pty.write(b"\x1b [");
+                thread::sleep(Duration::from_millis(20));
+                pty.write(b"\x1b");
+            }
+            13 => {
+                pty.write(b"\x1b m");
+                thread::sleep(Duration::from_millis(25));
+                pty.write(b"\x1b");
+            }
+            14 => {
+                pty.write(b"\x1b ");
+                thread::sleep(Duration::from_millis(20));
+                pty.write(b"\x1b");
+            }
+            15 => {
+                if step % 10 == 5 {
+                    let cols = 60 + (next() % 60) as u16;
+                    let rows = 14 + (next() % 24) as u16;
+                    pty.resize(cols, rows);
+                }
+            }
+            16 => {
+                let name = format!("tmp{}", next() % 4);
+                let _ = env.run(&["window", "new", &name, "-t", "dev"]);
+                thread::sleep(Duration::from_millis(15));
+                let windows = env.json_output(&["window", "list", "-t", "dev"]);
+                if windows["windows"]
+                    .as_array()
+                    .is_some_and(|windows| windows.len() > 3)
+                    && let Some(target) = windows["windows"]
+                        .as_array()
+                        .and_then(|windows| windows.iter().find(|w| w["name"] == name.as_str()))
+                {
+                    let target = format!("dev:{}", target["index"].as_u64().unwrap_or(1));
+                    let _ = env.run(&["window", "close", "-t", &target, "--yes"]);
+                }
+            }
+            _ => {
+                // Rapid escape / normalization sequence, separated to avoid ESC coalescing.
+                pty.tap(b"\x1b", Duration::from_millis(15));
+            }
+        }
+        thread::sleep(Duration::from_millis(4));
+        assert!(
+            !matches!(pty.child.try_wait(), Ok(Some(_))),
+            "attach exited during stress step {step}"
+        );
+        assert!(
+            !pty.output_string().contains("panicked"),
+            "panic during stress step {step}"
+        );
+    }
+    pty.resize(110, 30);
+    thread::sleep(Duration::from_millis(120));
+    for _ in 0..4 {
+        pty.tap(b"\x1b", Duration::from_millis(80));
+    }
+    assert!(
+        pty.wait_screen("NORMAL", Duration::from_secs(10)),
+        "did not return to normal after stress: {}",
+        pty.current_screen()
+    );
+    // Clear any shell line edits left by keys that legitimately reached the
+    // shell while in NORMAL mode during the randomized run.
+    pty.write(b"\x03");
+    thread::sleep(Duration::from_millis(80));
+    pty.write(b"\r");
+    thread::sleep(Duration::from_millis(80));
+    pty.write(b"clear; echo stress-finished\r");
+    env.wait_capture("dev", "stress-finished");
+    pty.write(b"\x1b d");
+    assert!(
+        pty.wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success()),
+        "attach did not detach after stress"
+    );
     assert!(!pty.output_string().contains("panicked"));
 }

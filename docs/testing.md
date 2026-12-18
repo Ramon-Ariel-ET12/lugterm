@@ -10,14 +10,17 @@ temporary directories. No network access or developer tmux/server state is used.
   layout split/geometry/focus/resize/swap, KDL config parsing/validation
   including UI/theme/status/manager/activity, canvas/ANSI/theme color fallback,
   manager navigation/search/selection recovery/prompts/confirmations/repeat-key
-  handling, renderer headers/status/manager compact layouts, activity parsing
-  and agent rules, engine operations (sessions, windows, panes, buffers, zoom,
+  handling, configurable keymap parsing/conflicts, workspace modes (leader,
+  selectors, prompts, confirmations, command parser, visual, copy, resize),
+  renderer headers/window-list status/overlays/compact layouts/transparent
+  background, activity parsing and agent rules, engine operations (sessions, windows, panes, buffers, zoom,
   hide, export/import, groups, hooks), IPC framing, protocol round trips, error
   codes, paths, logging filters, and doctor rendering.
 - **CLI tests (`tests/cli.rs`)**: no-argument help and exit 0, `--help`/`-h`,
   nested help, alias help equivalence, Clap usage errors and JSON usage errors,
   global option placement, doctor human/JSON, KDL config commands and error
-  locations, and completions for Bash/Zsh/Fish/Nushell.
+  locations, completions for Bash/Zsh/Fish/Nushell, and `connect`/`c`
+  attach-or-create non-interactive/error/help/completion coverage.
 - **Native runtime tests (`tests/runtime.rs`, Unix)** run the compiled binary
   with an isolated environment and include:
   - server start/idempotency/auto-start/stop, socket/process cleanup;
@@ -39,13 +42,21 @@ temporary directories. No network access or developer tmux/server state is used.
   create/rename/close/confirm/reorder/split/zoom/resize/focus actions, external
   CLI state sync and stale-target errors, server shutdown with manager open,
   process exit while open, repeated open/close stability, UI config reload,
-  help overlay shortcuts/scrolling/focus ownership, and long/Unicode names on
-  small terminals.
+  help overlay shortcuts/scrolling/focus ownership, long/Unicode names on small
+  terminals; leader mode visibility/invalid/expired/valid feedback and custom
+  keybindings; window-list rendering, active/running markers, leader index/
+  next/previous navigation, external rename/create/close/reorder/move updates
+  and overflow; visual pane focus/swap, resize grow/shrink, command execution
+  and errors, copy-mode scrollback/selection/buffer copy, session/window
+  selectors and prompts/confirmations; default transparent background and
+  explicit theme colors with terminal restoration; `connect`/`c` PTY
+  attach-or-create; seeded rapid mode/window-switching stress.
 - **UI snapshot tests (`tests/snapshots.rs`, `tests/snapshots/*.txt`)** render
   deterministic plain-text frames for workspace cards, focused pane, minimal
   border/status, manager sessions/search/windows/panes/actions/prompt/confirm,
-  empty state, compact terminal, error state, and help overlay (normal/compact).
-  Regenerate intentionally with
+  empty state, compact terminal, error state, help overlay (normal/compact),
+  window-list overflow, visual mode, leader mode, session/window selectors,
+  command mode, and copy mode. Regenerate intentionally with
   `UPDATE_SNAPSHOTS=1 cargo test --test snapshots`.
 - **Model stress tests** run seeded pseudorandom manager key/data/section
   sequences and random render sizes, asserting valid selection indices, unique

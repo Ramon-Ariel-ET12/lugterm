@@ -1,0 +1,28 @@
+╭─ ● 1 · editor · hx · RUNNING ─────────────╮╭─ ○ 2 · tests · IDLE ──────────────────────╮
+│ $ hx src/main.rs                          ││ $ cargo test                              │
+│                                           ││                                           │
+│   fn main() {                             ││ running 14 tests                          │
+│       prin╭────────────────────────────────────────────────────────────────╮           │
+│   }       │SESSION SELECT                                               ESC│           │
+│           │Select a session to switch to                                   │           │
+│           │▸ ● development  2 windows · 1 attached · work                  │           │
+│           │  ○ production  1 window                                        │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │↑↓ Select  Enter Switch  n New  r Rename  x Close  Esc Cancel   │           │
+│           ╰────────────────────────────────────────────────────────────────╯           │
+│                                           ││                                           │
+│                                           ││                                           │
+│                                           ││                                           │
+╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
+ SESSION SELECT │ development │ [1:editor*] 2:logs      1 running │ 2 panes │ ● connected

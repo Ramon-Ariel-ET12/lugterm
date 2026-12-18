@@ -242,6 +242,143 @@ fn config_commands_validate_and_inspect_kdl() {
 }
 
 #[test]
+fn connect_help_aliases_and_completions() {
+    let root = Command::new(BIN)
+        .env_clear()
+        .env("HOME", "/tmp")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(root.status.success());
+    let root_text = stdout(&root);
+    assert!(root_text.contains("connect"), "{root_text}");
+    assert!(root_text.contains("lugterm connect dev"), "{root_text}");
+
+    let help = Command::new(BIN)
+        .args(["connect", "--help"])
+        .output()
+        .unwrap();
+    assert_success(&help, "connect help");
+    let text = stdout(&help);
+    assert!(text.contains("Connect to a session"), "{text}");
+    assert!(text.contains("--cwd"), "{text}");
+    assert!(text.contains("--cmd"), "{text}");
+    assert!(text.contains("[SESSION]"), "{text}");
+
+    let alias = Command::new(BIN).args(["c", "--help"]).output().unwrap();
+    assert_success(&alias, "connect alias help");
+    assert!(stdout(&alias).contains("Connect to a session"));
+
+    for shell in ["bash", "zsh", "fish", "nushell"] {
+        let output = Command::new(BIN)
+            .args(["completion", shell])
+            .output()
+            .unwrap();
+        assert_success(&output, &format!("completion {shell}"));
+        let script = stdout(&output);
+        assert!(
+            script.contains("connect"),
+            "missing connect in {shell} completions"
+        );
+    }
+}
+
+#[test]
+fn connect_creates_reuses_and_validates_sessions_non_interactively() {
+    let env = TestEnv::new("connect");
+    let json = env.run(&["--json", "connect", "work"]);
+    assert_success(&json, "connect --json first");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["type"], "connect");
+    assert_eq!(value["session"], "work");
+    assert_eq!(value["created"], true);
+    assert_eq!(value["info"]["name"], "work");
+    assert!(env.session_exists("work"));
+
+    let again = env.run(&["connect", "work"]);
+    assert_success(&again, "connect existing");
+    let text = stdout(&again);
+    assert!(text.contains("session work ready"), "{text}");
+    assert!(text.contains("attach skipped"), "{text}");
+    let sessions = env.json_output(&["session", "list"]);
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+
+    let alias = env.run(&["c", "alias-sess"]);
+    assert_success(&alias, "connect alias");
+    assert!(stdout(&alias).contains("created session alias-sess"));
+    assert!(env.session_exists("alias-sess"));
+
+    // With no name, connect reuses the active/latest existing session.
+    let default = env.run(&["connect"]);
+    assert_success(&default, "connect default existing");
+    let text = stdout(&default);
+    assert!(text.contains("session alias-sess ready"), "{text}");
+    assert_eq!(
+        env.json_output(&["session", "list"])["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Invalid session names are reported clearly and create nothing.
+    let invalid = env.run(&["connect", "bad name"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    let err = stderr(&invalid);
+    assert!(
+        err.contains("session name cannot contain whitespace"),
+        "{err}"
+    );
+    assert_eq!(
+        env.json_output(&["session", "list"])["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // With no sessions at all, connect creates a generated default session.
+    let empty = TestEnv::new("connect-empty");
+    let created = empty.run(&["connect"]);
+    assert_success(&created, "connect empty default");
+    let text = stdout(&created);
+    assert!(text.contains("created session main"), "{text}");
+    assert!(empty.session_exists("main"));
+}
+
+#[test]
+fn connect_reports_server_start_failure_clearly() {
+    let env = TestEnv::new("connect-fail");
+    let blocker = env.root.join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let socket = blocker.join("sock");
+    let output = Command::new(BIN)
+        .env_clear()
+        .env("HOME", &env.root)
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm-256color")
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("XDG_CONFIG_HOME", env.root.join("config"))
+        .env("XDG_DATA_HOME", env.root.join("data"))
+        .env("XDG_STATE_HOME", env.root.join("state"))
+        .env("XDG_CACHE_HOME", env.root.join("cache"))
+        .env("XDG_RUNTIME_DIR", env.root.join("run"))
+        .arg("--socket")
+        .arg(&socket)
+        .args(["connect", "work"])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(0));
+    let err = stderr(&output);
+    assert!(err.contains("error:"), "{err}");
+    assert!(
+        err.contains("server") || err.contains("I/O") || err.contains("No such file"),
+        "{err}"
+    );
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
 fn config_commands_validate_and_inspect_ui_settings() {
     let env = TestEnv::new("config-ui");
     let config = env.root.join("ui.kdl");
@@ -289,7 +426,14 @@ fn config_commands_validate_and_inspect_ui_settings() {
         ("ui.manager.width", "80"),
         ("ui.activity.enabled", "true"),
         ("ui.status.labels.connected", "online"),
+        ("ui.status.max-windows", "4"),
+        ("ui.status.compact", "false"),
+        ("ui.status.labels.window-running", "*"),
         ("ui.modes.help", "HELP"),
+        ("ui.modes.visual", "VISUAL"),
+        ("ui.keybindings.manager", "m"),
+        ("ui.keybindings.timeout-ms", "1500"),
+        ("ui.theme.background", "#f6f8fa"),
         ("ui.pane.header-fields", "index title state"),
     ] {
         let output = env.run_with_config(Some(&config), &["config", "get", key]);

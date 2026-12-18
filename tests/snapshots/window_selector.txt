@@ -1,0 +1,28 @@
+╭─ ● 1 · editor · hx · RUNNING ─────────────╮╭─ ○ 2 · tests · IDLE ──────────────────────╮
+│ $ hx src/main.rs                          ││ $ cargo test                              │
+│                                           ││                                           │
+│   fn main() {                             ││ running 14 tests                          │
+│       prin╭────────────────────────────────────────────────────────────────╮           │
+│   }       │WINDOW SELECT                                                ESC│           │
+│           │Select a window in development                                  │           │
+│           │▸ ● 1: editor  2 panes · 1 running                              │           │
+│           │  ○ 2: logs  1 pane                                             │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │↑↓ Select  Enter Switch  n/r/x  [ ] Reorder  m Move  Esc        │           │
+│           ╰────────────────────────────────────────────────────────────────╯           │
+│                                           ││                                           │
+│                                           ││                                           │
+│                                           ││                                           │
+╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
+ WINDOW SELECT │ development │ [1:editor*] 2:logs       1 running │ 2 panes │ ● connected

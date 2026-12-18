@@ -138,8 +138,14 @@ impl Style {
     }
 
     /// Returns a copy with reversed foreground/background when requested.
+    ///
+    /// When both colors are terminal defaults, the reverse attribute is kept
+    /// so the terminal itself performs the inversion instead of losing it.
     pub fn resolved(mut self) -> Self {
         if self.attrs & ATTR_REVERSE != 0 {
+            if self.fg == UiColor::Default && self.bg == UiColor::Default {
+                return self;
+            }
             std::mem::swap(&mut self.fg, &mut self.bg);
             self.attrs &= !ATTR_REVERSE;
         }
@@ -283,7 +289,11 @@ impl Theme {
             attrs |= ATTR_UNDERLINE;
         }
         if cell.attrs & 0b0001_0000 != 0 {
-            std::mem::swap(&mut fg, &mut bg);
+            if fg == UiColor::Default && bg == UiColor::Default {
+                attrs |= ATTR_REVERSE;
+            } else {
+                std::mem::swap(&mut fg, &mut bg);
+            }
         }
         Style { fg, bg, attrs }
     }

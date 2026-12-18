@@ -40,6 +40,27 @@ tested, formatted/linted, documented, and reviewed.
 
 ## Phase 3 — TUI — Partial
 
+- [x] Window list in status bar with index/name, active emphasis/brackets,
+  running marker, `max-windows` overflow (`+N`, active kept visible), compact
+  index-only presentation, direct keyboard navigation (leader `n`/`p`, `1`-`9`,
+  window selector), immediate updates for CLI/Manager mutations.
+- [x] `connect`/`c` CLI command attaches existing or creates+attaches missing,
+  defaults to active/new session, auto-starts server in its own process group,
+  clear errors for invalid names/startup failures, help/completions/docs.
+- [x] Visible leader mode (`LEADER` status + pending toast), immediate feedback
+  for valid actions, unknown-key and timeout feedback, no shell forwarding.
+- [x] Keyboard-first management without Manager: session selector
+  (new/switch/rename/close), window selector (new/select/rename/close/reorder/
+  move), direct window index switching, resize mode, visual pane selection/swap,
+  copy mode, command mode, search shortcut, scrollable help reference.
+- [x] Configurable leader-prefix keymap (`ui.keybindings`) with duplicate
+  detection, timeout, and help generated from the active keymap.
+- [x] Modal status/routing for actual modes: NORMAL, LEADER, COMMAND, VISUAL,
+  COPY, RESIZE, SESSION SELECT, WINDOW SELECT, PROMPT, CONFIRM, SEARCH, MANAGER,
+  HELP. Non-existent modes are not displayed.
+- [x] Default transparent terminal background (terminal default colors + ANSI
+  accents, no explicit full-screen background SGR); explicit theme backgrounds
+  still paint; reverse video default preserved; theme/reload fallbacks.
 - [x] Card-based pane borders (rounded/square/minimal/hidden), responsive
   headers with focus/title priority, truncation, marked/zoom badges.
 - [x] Focused vs unfocused pane distinction via color, weight, and non-color
@@ -63,8 +84,9 @@ tested, formatted/linted, documented, and reviewed.
 - [x] Attach client raw-mode/alternate-screen restoration, resize propagation,
   multi-client smallest-size policy, prefix keybindings, configurable leader.
 - [ ] Full widget framework/mouse support, configurable manager/modal
-  keybinding tables, which-key/command palette, copy/visual mode/clipboard,
-  status format templates/refresh intervals.
+  keybindings beyond leader-prefix actions, which-key/command palette,
+  copy-mode regex search/system clipboard, floating panes, status format
+  templates/refresh intervals.
 
 ## Phase 4 — Layouts and configuration — Partial
 
@@ -96,6 +118,7 @@ tested, formatted/linted, documented, and reviewed.
   policy, reconnect after detach, marked panes, hide/show/zoom.
 - [x] Process/agent activity inspection and floating manager with external
   state sync/failure handling.
+- [x] Live window-list status/navigation and transparent default appearance.
 - [ ] Synchronize input, silence/content monitoring and explicit agent
   waiting/busy integrations, advanced status formats, copy-mode search history,
   automatic resurrection, window groups.

@@ -18,6 +18,43 @@ All notable changes to Lugterm are documented here.
 
 ### Added
 
+- TUI usability, modal modes, window navigation, and terminal integration:
+  - Status-bar window list with `index:name`, active brackets/emphasis,
+    running-pane `*` marker, configurable `max-windows` (active kept visible
+    with `+N` overflow), compact index-only mode, and direct keyboard navigation
+    via leader `n`/`p`, leader `1`-`9`, and the Window Select overlay; updates
+    from CLI, Manager, and keyboard mutations immediately.
+  - `lugterm connect [SESSION]` / `lugterm c` attaches to an existing session or
+    creates and attaches when missing, reuses the active/latest or generated
+    default session when unnamed, auto-starts the server, and reports clear
+    errors; JSON output, help, completions, and docs updated.
+  - Visible leader mode (`LEADER` status + pending toast), optimistic valid-key
+    feedback, unknown-key feedback, configurable timeout with expiry feedback,
+    double-leader cancellation, and no forwarding of leader sequences to shells.
+  - Configurable leader-prefix keybindings (`ui.keybindings`) with duplicate
+    validation and `timeout-ms`; help overlay generated from the active keymap.
+  - Keyboard-first workspace modes without the Manager: Session Select
+    (`create/switch/rename/close`), Window Select (`create/select/rename/close/
+    reorder/move`), Resize mode (grow/shrink), Visual pane selection (`Enter`
+    focus, `s` swap), Copy/scrollback mode (`Space` selection, `y`/`Enter` copy
+    to `copy` buffer), Command mode with parser/errors, and Manager search
+    shortcut (`leader /`).
+  - Status-bar mode coverage for `NORMAL`, `LEADER`, `COMMAND`, `VISUAL`,
+    `SEARCH`, `COPY`, `RESIZE`, `SESSION SELECT`, `WINDOW SELECT`, `PROMPT`,
+    `CONFIRM`, `MANAGER`, and `HELP` labels, all routed without input leaks.
+  - Event-driven redraw refinements: unchanged manager poll responses do not
+    redraw, optimistic action feedback, timeout/flash expiry redraws only when
+    state changes.
+  - Transparent default theme: terminal default foreground/background plus ANSI
+    accents (no full-screen opaque background by default); explicit theme
+    backgrounds still paint; terminal-native reverse video preserved.
+  - Fixed background server auto-start to run in its own process group so a
+    closing controlling terminal does not SIGHUP and kill the server.
+  - Added PTY tests for connect, window-list navigation/overflow, leader
+    feedback/timeout/custom bindings, visual/resize/command/copy/search,
+    selectors, transparent/explicit backgrounds, and seeded mode-switch stress;
+    new deterministic snapshots for the new overlays/modes.
+
 - Modern TUI redesign and customizable visual system:
   - Card-based panes with rounded/square/minimal/hidden borders, responsive
     contextual headers (focus indicator, title priority, configurable fields,

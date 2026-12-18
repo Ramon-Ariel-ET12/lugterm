@@ -54,18 +54,34 @@ Done:
   focused/unfocused styling, marked/zoom badges, minimal/square/hidden borders,
   and compact borderless fallback for tiny panes.
 - Status bar (bottom default, configurable top/hidden): mode indicator,
-  session/window/pane context, activity/pane counts/connection state,
-  configurable components, ordering, icons/labels, separator, colors, and
-  narrow-terminal dropping.
+  session/window context, live navigable window list (`index:name`, active
+  brackets/emphasis, running marker, `max-windows` overflow counts, active
+  window kept visible, compact index-only mode), pane context/count, activity,
+  connection; configurable components/order, icons/labels, separator, colors,
+  and narrow-terminal dropping.
+- Transparent terminal-default background by default (terminal foreground/
+  background + ANSI accents, explicit backgrounds only when configured).
 - Theme presets (default/minimal/dark/light/high-contrast) with per-property
   overrides, truecolor/256/16/mono fallbacks, and live config reload.
 - OS-backed process/activity inspection and configurable agent name rules
-  independent of rendering.
-- Floating Lugterm Manager (leader `m`): Sessions, Windows, Panes, Actions;
-  ranked fuzzy search; create/rename/close with prompts and confirmations;
-  switch session/window/focus pane; split/zoom/resize/close; window reorder;
-  quick actions; authoritative polling/selection recovery; focus ownership and
-  restoration; resize/compact/fallback rendering; failure notices.
+  independent of rendering, including per-window running markers.
+- Visible leader mode with immediate status/toast feedback, pending key
+  handling, unknown-key errors, configurable timeout/expiry, and no shell leak.
+- Modal status system with implemented input routing: `NORMAL`, `LEADER`,
+  `COMMAND`, `VISUAL` (pane selection/swap), `COPY` (scrollback + line
+  selection to buffer), `RESIZE`, `SESSION SELECT`, `WINDOW SELECT`, `PROMPT`,
+  `CONFIRM`, `SEARCH`, `MANAGER`, and `HELP`.
+- Keyboard-first management without the Manager: session/window selectors with
+  create/rename/close/move/reorder, direct window index/navigation, resize mode,
+  visual pane focus/swap, copy mode, command mode, manager search shortcut, and
+  scrollable shortcut help.
+- Floating Lugterm Manager (leader `m`) remains an optional visual control
+  center: Sessions, Windows, Panes, Actions; ranked fuzzy search;
+  create/rename/close with prompts and confirmations; switch session/window/
+  focus pane; split/zoom/resize/close; window reorder; quick actions;
+  authoritative polling/selection recovery; focus ownership and restoration;
+  resize/compact/fallback rendering; failure notices.
+- Configurable leader-prefix keymap with conflict validation and timeout.
 - Prefix keybindings: detach, manager, new window, next/prev window, split
   right/down, focus directions/next/last, close pane, zoom toggle; configurable
   leader key.
@@ -74,10 +90,10 @@ Done:
 Planned:
 
 - Mouse support, pane borders/theme beyond current cell renderer (for example a
-  full widget framework if needed), configurable manager/modal keybinding
-  tables, context conditions, conflict detection, command chaining, which-key,
-  command palette, copy/visual mode and clipboard, status format templates and
-  refresh intervals.
+  full widget framework if needed), configurable keys inside manager/selector/
+  copy/visual/resize modes, which-key, command palette, copy-mode regex search
+  and system clipboard, floating panes, status format templates and refresh
+  intervals.
 
 ## Phase 4 — Layouts and configuration — Partial
 
@@ -86,8 +102,10 @@ Done:
 - KDL configuration with strict validation and line/column diagnostics for
   `leader`, `shell`, `scrollback`, event hooks, and `ui { ... }`.
 - Pane card/header fields, border styles, symbols, mode labels, status bar
-  position/components/labels/separator, manager geometry/border/backdrop,
-  activity rules, theme presets/colors, and config get/show/validate.
+  position/components/labels/separator/`max-windows`/compact mode, manager
+  geometry/border/backdrop, activity rules, leader-prefix keybindings with
+  conflict validation and timeout, theme presets/colors (transparent default),
+  and config get/show/validate.
 - `config path/show/get/validate`, runtime `server reload` applying leader,
   shell, hooks (scrollback for new panes), UI theme/status/borders, and pane
   content size recomputation without dropping sessions.
@@ -97,9 +115,9 @@ Planned:
 - Declarative KDL layout files (tabs, nested splits, floating/stacked panes,
   initial commands, templates, parameters, project layouts, layout CLI load/
   replace/export).
-- Scoped options (project/session/window/pane), imports, variables, configurable
-  keybinding tables, status format templates/refresh intervals, plugin
-  declarations.
+- Scoped options (project/session/window/pane), imports, variables, keys
+  configurable for non-prefix modal/manager actions, status format templates/
+  refresh intervals, plugin declarations.
 
 ## Phase 5 — CLI and automation — Partial
 

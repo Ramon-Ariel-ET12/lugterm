@@ -28,10 +28,15 @@ IPC client (client.rs)  <--JSON frames-->  server (server.rs)
 - `src/tui/` is the presentation layer: `canvas.rs` (unicode cell buffer +
   ANSI output with color-capability fallback), `ansi.rs` (server row SGR
   parsing), `theme.rs` (preset/override resolution and truecolor/256/16/mono
-  detection), `manager.rs` (pure manager state machine: navigation, ranked
-  fuzzy filtering, selection recovery, text inputs, confirmations, quick-action
-  commands), and `render.rs` (pane cards/headers, responsive status bar, and
-  floating manager composition).
+  detection, transparent terminal-default background by default),
+  `manager.rs` (pure manager state machine), `keymap.rs` (configurable
+  leader-prefix keymap and timeout), `help.rs` (scrollable shortcut overlay
+  generated from the active keymap), `workspace.rs` (non-manager modes: leader
+  pending/expiry, flash feedback, session/window selectors, prompts,
+  confirmations, command parser, visual pane selection, copy/scrollback view,
+  and resize mode), and `render.rs` (pane cards/headers, visual highlight,
+  window-list status bar with overflow/compact mode, modal overlays/input bars,
+  flash toast, floating manager, and help composition).
 - `src/activity.rs` inspects OS process state (Linux `/proc` foreground process
   group/name) and configured agent rules into serializable `ProcessActivity`
   data. It is independent of rendering and never lives in the TUI.
@@ -56,7 +61,9 @@ IPC client (client.rs)  <--JSON frames-->  server (server.rs)
 - `src/ipc.rs` implements length-prefixed JSON framing (4-byte big-endian
   length + UTF-8 JSON, 16 MiB frame cap).
 - `src/client.rs` implements handshake/request handling, error mapping, server
-  auto-start, and status queries.
+  auto-start, and status queries. Auto-started server processes run in their own
+  process group (`process_group(0)`) so closing a controlling terminal when the
+  foreground CLI exits does not deliver SIGHUP to the background server.
 - `src/error.rs` defines typed errors and stable exit codes (`0` success, `1`
   failure, `2` usage, `3` server unavailable, `8` config error).
 - `src/diagnostics/doctor.rs` performs read-only environment checks.
@@ -128,47 +135,65 @@ Attached clients send `SessionAttach` with advertised terminal dimensions. The
 client advertises rows so the server reserves one content row exactly when the
 configured status bar is visible at the current terminal size; the server
 resizes the session to the smallest attached client's content dimensions.
-Snapshots contain ANSI-rendered rows, cursor state, window summaries, leader
-key, the full serialized UI configuration, and per-pane content rectangles,
-titles, indices, marks, and `ProcessActivity`. Servers push updates only for
-dirty sessions.
+Snapshots contain ANSI-rendered rows, cursor state, session summaries, window
+summaries (id, index, name, active, pane count, running-pane count), active
+window index, leader key, the full serialized UI configuration, and per-pane
+content rectangles, titles, indices, marks, and `ProcessActivity`. Servers push
+updates only for dirty sessions; CLI mutations and manager/keyboard actions
+therefore update status-bar window lists, selectors, and manager views without
+manual refresh.
 
 On each frame the client composes an off-screen cell canvas: pane cards,
-responsive headers, terminal rows parsed from SGR, cursor placement, and the
-responsive status bar (bottom/top/hidden). The floating manager overlays this
-canvas with a dimmed backdrop. Manager data is never inferred from stale local
-snapshots: the client requests an authoritative `ManagerState` overview on
-open, periodically (150 ms) while open, and after actions; snapshots update the
-attached session context. No manager state request is issued while closed and
-responses do not self-trigger, so background request loops cannot starve input.
+responsive headers, terminal rows parsed from SGR, visual-selection highlight,
+cursor placement, a responsive status bar (bottom/top/hidden) whose window list
+marks active/running windows and handles `max-windows` overflow/compact mode,
+modal overlays (selectors, copy/scrollback, manager, help), bottom input bars
+(command/prompt/confirm), and a transient flash toast. The default theme uses
+terminal default background/foreground plus ANSI accents, so the canvas does
+not emit explicit background colors for normal workspace/status/panel cells and
+preserves terminal transparency; explicit theme backgrounds still paint.
+Rendering is event-driven: mode keys render immediately, optimistic action
+feedback appears before responses, unchanged manager poll responses do not
+redraw, and timeouts/flash expiry render only on state changes. Frames are full
+cell-buffer updates using explicit row positioning to keep flicker low.
 
-Focus ownership is local: while the manager is open, all keys/paste go to the
-manager state machine and are never forwarded to a pane. Closing the manager
-sends no focus mutation; input resumes at the server-authoritative active pane
-(including external CLI focus/session changes or deletion of the previously
-focused pane). Manager commands map to shared IPC requests (for example
-`PaneSelect`, `WindowReorder`, `SessionAttach` for switching the calling client,
-and buffer/window/session operations), preserving the single application layer.
-Key repeat/release events are ignored for manager actions.
+Focus ownership is local and modal: help/manager or workspace modes (leader
+pending, command, visual, copy, resize, selectors, prompt, confirm) own keyboard
+input; keys/paste are never forwarded to a pane while any modal is active, and
+Ctrl/Alt-modified keys are ignored by non-input modes so leader chords cannot
+leak. Leader pending shows `LEADER` plus a hint toast, expires after the
+configured timeout, reports unknown keys, and never forwards the sequence to
+the shell. Workspace actions map to shared IPC requests (`SessionAttach` for
+switching the calling client, `WindowSelect`/`WindowReorder`/`WindowMove`,
+`PaneSplit`/`PaneFocus`/`PaneSelect`/`PaneSwap`/`PaneResize`, pane capture for
+copy mode, buffer set for copying, etc.), and the manager uses the same request
+layer; no business logic is duplicated in presentation code. Manager/selector
+state is backed by authoritative snapshots or `ManagerState` requests, with
+stable selection recovery. Selected panes in `VISUAL` are highlighted in the
+secondary theme color.
 
-The client restores raw mode/alternate screen through a RAII guard on detach,
-server close, or error; multiple clients receive the same snapshot stream;
-detaching keeps sessions and processes running; reattaching resumes the current
-screen. Terminal resize events trigger a full-frame clear and re-layout.
+The client reads IPC frames in a dedicated task so UI events or the manager poll
+timer can never cancel a partially-read frame on the stream. The client restores
+raw mode/alternate screen through a RAII guard on detach, server close, or
+error; multiple clients receive the same snapshot stream; detaching keeps
+sessions and processes running; reattaching resumes the current screen.
+Terminal resize events trigger a full-frame clear and re-layout.
 
 ### Configuration and hooks
 
 KDL configuration supports `leader`, `shell`, `scrollback`, `hooks { event
 "<name>" { run "<command>" } }`, and the `ui { ... }` tree (pane border/header
-fields, activity/agent rules, status position/components/labels/separator, mode
-labels, symbols, manager geometry/border/backdrop, and theme presets/overrides)
-with strict validation and `file:line:column` errors. Servers load
-configuration at start and on `server reload` without dropping sessions; reload
-also recomputes pane content sizes for changed border insets and pushes the new
-UI configuration in snapshots so attached clients recolor and re-layout live.
-Runtime hooks added via `hook add` persist in `<state_dir>/hooks.json`; hook
-commands execute asynchronously with bounded timeout and event/environment
-context, and `hook test` runs them synchronously.
+fields, activity/agent rules, status position/components/labels/separator/
+`max-windows`/compact/window-running marker, mode labels, symbols, manager
+geometry/border/backdrop, configurable leader-prefix `keybindings` with
+conflict validation and timeout, and theme presets/overrides including a
+transparent default) with strict validation and `file:line:column` errors.
+Servers load configuration at start and on `server reload` without dropping
+sessions; reload also recomputes pane content sizes for changed border insets
+and pushes the new UI configuration in snapshots so attached clients recolor,
+re-keybind, and re-layout live. Runtime hooks added via `hook add` persist in
+`<state_dir>/hooks.json`; hook commands execute asynchronously with bounded
+timeout and event/environment context, and `hook test` runs them synchronously.
 
 ### Persistence and export/import
 

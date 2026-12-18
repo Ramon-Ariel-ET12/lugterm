@@ -8,8 +8,10 @@ use crate::protocol::{PaneView, Snapshot};
 use crate::tui::ansi::parse_ansi_line;
 use crate::tui::canvas::{Canvas, center_offset, fit_text, text_width};
 use crate::tui::help::{HelpEntry, HelpOverlay, format_leader, help_entries};
+use crate::tui::keymap::Keymap;
 use crate::tui::manager::{InteractionMode, Manager, ManagerSection, NoticeKind};
 use crate::tui::theme::{ATTR_BOLD, ColorMode, Style, Theme, UiColor};
+use crate::tui::workspace::{CopyState, FlashMessage, SelectorKind, WorkspaceMode, WorkspaceUi};
 
 /// A fully composed frame ready to render.
 #[derive(Debug, Clone)]
@@ -53,6 +55,32 @@ pub fn manager_panel(cols: u16, rows: u16, ui: &UiConfig) -> (Rect, bool) {
     (Rect::new(x, y, width, height), false)
 }
 
+/// Maps overlay/workspace state to the effective status-bar mode.
+pub fn effective_mode(
+    help: &HelpOverlay,
+    manager: &Manager,
+    workspace: &WorkspaceUi,
+) -> InteractionMode {
+    if help.is_open() {
+        return InteractionMode::Help;
+    }
+    if manager.is_open() {
+        return manager.mode();
+    }
+    match workspace.mode() {
+        WorkspaceMode::Normal => InteractionMode::Normal,
+        WorkspaceMode::Leader => InteractionMode::Leader,
+        WorkspaceMode::Command => InteractionMode::Command,
+        WorkspaceMode::Visual => InteractionMode::Visual,
+        WorkspaceMode::Copy => InteractionMode::Copy,
+        WorkspaceMode::Resize => InteractionMode::Resize,
+        WorkspaceMode::SessionSelect => InteractionMode::SessionSelect,
+        WorkspaceMode::WindowSelect => InteractionMode::WindowSelect,
+        WorkspaceMode::Prompt => InteractionMode::Prompt,
+        WorkspaceMode::Confirm => InteractionMode::Confirm,
+    }
+}
+
 /// Builds a rendered frame from a snapshot and manager state.
 pub fn build_frame(
     snapshot: &Snapshot,
@@ -63,7 +91,11 @@ pub fn build_frame(
     color_mode: ColorMode,
 ) -> RenderedFrame {
     let help = HelpOverlay::new();
-    build_frame_with_help(snapshot, manager, &help, cols, rows, connected, color_mode)
+    let workspace = WorkspaceUi::new();
+    let mode = effective_mode(&help, manager, &workspace);
+    build_frame_with_state(
+        snapshot, manager, &help, &workspace, mode, cols, rows, connected, color_mode,
+    )
 }
 
 /// Builds a rendered frame including an optional help overlay.
@@ -72,6 +104,26 @@ pub fn build_frame_with_help(
     snapshot: &Snapshot,
     manager: &Manager,
     help: &HelpOverlay,
+    cols: u16,
+    rows: u16,
+    connected: bool,
+    color_mode: ColorMode,
+) -> RenderedFrame {
+    let workspace = WorkspaceUi::new();
+    let mode = effective_mode(help, manager, &workspace);
+    build_frame_with_state(
+        snapshot, manager, help, &workspace, mode, cols, rows, connected, color_mode,
+    )
+}
+
+/// Builds a rendered frame including workspace/help/manager overlays and mode.
+#[allow(clippy::too_many_arguments)]
+pub fn build_frame_with_state(
+    snapshot: &Snapshot,
+    manager: &Manager,
+    help: &HelpOverlay,
+    workspace: &WorkspaceUi,
+    mode: InteractionMode,
     cols: u16,
     rows: u16,
     connected: bool,
@@ -90,6 +142,7 @@ pub fn build_frame_with_help(
         0
     };
     let content_rows = rows.saturating_sub(status_height);
+    let visual_selected = workspace.visual().map(|visual| visual.selected.as_str());
 
     draw_workspace(
         &mut canvas,
@@ -99,9 +152,11 @@ pub fn build_frame_with_help(
         cols,
         content_rows,
         content_offset_y,
+        visual_selected,
     );
 
     let mut cursor = None;
+    let mut input_bar_visible = false;
     if help.is_open() {
         draw_help(&mut canvas, snapshot, help, ui, &theme, cols, rows);
     } else if manager.is_open() {
@@ -116,10 +171,67 @@ pub fn build_frame_with_help(
             content_offset_y,
             &mut cursor,
         );
-    } else if let Some(active) = snapshot.panes.iter().find(|pane| pane.active)
-        && active.cursor_visible
-    {
-        cursor = pane_cursor(active, content_offset_y, cols, content_rows);
+    } else if mode != InteractionMode::Manager {
+        if let Some(copy) = workspace.copy() {
+            draw_copy_overlay(
+                &mut canvas,
+                copy,
+                ui,
+                &theme,
+                cols,
+                rows,
+                content_rows,
+                content_offset_y,
+            );
+        } else if let Some(selector) = workspace.selector() {
+            draw_selector_overlay(
+                &mut canvas,
+                snapshot,
+                selector.kind,
+                selector.selected,
+                ui,
+                &theme,
+                cols,
+                rows,
+                content_rows,
+                content_offset_y,
+            );
+        }
+        if workspace.prompt().is_some()
+            || workspace.confirm().is_some()
+            || workspace.command().is_some()
+        {
+            input_bar_visible = draw_input_bar(
+                &mut canvas,
+                workspace,
+                ui,
+                &theme,
+                cols,
+                content_rows,
+                content_offset_y,
+                &mut cursor,
+            );
+        }
+        if visual_selected.is_none()
+            && !workspace.has_modal()
+            && mode == InteractionMode::Normal
+            && let Some(active) = snapshot.panes.iter().find(|pane| pane.active)
+            && active.cursor_visible
+        {
+            cursor = pane_cursor(active, content_offset_y, cols, content_rows);
+        }
+        if let Some(flash) = workspace.flash() {
+            draw_flash(
+                &mut canvas,
+                flash,
+                ui,
+                &theme,
+                cols,
+                content_rows,
+                content_offset_y,
+                input_bar_visible,
+            );
+        }
     }
 
     if show_status {
@@ -127,11 +239,6 @@ pub fn build_frame_with_help(
             0
         } else {
             rows.saturating_sub(1)
-        };
-        let mode = if help.is_open() {
-            InteractionMode::Help
-        } else {
-            manager.mode()
         };
         draw_status_bar(
             &mut canvas,
@@ -164,6 +271,33 @@ pub fn render_plain(
         .to_plain_trimmed()
 }
 
+/// Builds plain text including workspace/help/manager states.
+#[allow(clippy::too_many_arguments)]
+pub fn render_plain_with_state(
+    snapshot: &Snapshot,
+    manager: &Manager,
+    help: &HelpOverlay,
+    workspace: &WorkspaceUi,
+    mode: InteractionMode,
+    cols: u16,
+    rows: u16,
+    connected: bool,
+) -> String {
+    build_frame_with_state(
+        snapshot,
+        manager,
+        help,
+        workspace,
+        mode,
+        cols,
+        rows,
+        connected,
+        ColorMode::Mono,
+    )
+    .canvas
+    .to_plain_trimmed()
+}
+
 /// Builds plain text including the help overlay without ANSI styling.
 pub fn render_plain_with_help(
     snapshot: &Snapshot,
@@ -188,7 +322,12 @@ pub fn render_plain_with_help(
 
 /// Number of help content rows visible at the given terminal dimensions.
 pub fn help_visible_rows(cols: u16, rows: u16, ui: &UiConfig) -> usize {
-    usize::from(help_metrics(cols, rows, ui).content_rows)
+    usize::from(overlay_metrics(cols, rows, ui).content_rows)
+}
+
+/// Number of copy-mode content rows visible at the given dimensions.
+pub fn copy_visible_rows(cols: u16, rows: u16, ui: &UiConfig) -> usize {
+    usize::from(overlay_metrics(cols, rows, ui).content_rows)
 }
 
 struct HelpMetrics {
@@ -202,7 +341,7 @@ struct HelpMetrics {
     content_rows: u16,
 }
 
-fn help_metrics(cols: u16, rows: u16, ui: &UiConfig) -> HelpMetrics {
+fn overlay_metrics(cols: u16, rows: u16, ui: &UiConfig) -> HelpMetrics {
     let cols = cols.max(1);
     let rows = rows.max(1);
     let show_status = status_visible(ui, cols, rows);
@@ -265,7 +404,7 @@ fn draw_help(
     cols: u16,
     rows: u16,
 ) {
-    let metrics = help_metrics(cols, rows, ui);
+    let metrics = overlay_metrics(cols, rows, ui);
     let panel = metrics.panel;
     if panel.width == 0 || panel.height == 0 {
         return;
@@ -311,7 +450,8 @@ fn draw_help(
         );
         row = row.saturating_add(1);
     }
-    let entries = help_entries(&snapshot.leader);
+    let keymap = Keymap::from_ui(ui);
+    let entries = help_entries(&snapshot.leader, &keymap);
     let visible = usize::from(metrics.content_rows);
     if visible > 0 {
         let total = entries.len();
@@ -397,6 +537,523 @@ fn draw_help(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_copy_overlay(
+    canvas: &mut Canvas,
+    copy: &CopyState,
+    ui: &UiConfig,
+    theme: &Theme,
+    cols: u16,
+    rows: u16,
+    _content_rows: u16,
+    _content_offset_y: u16,
+) {
+    let metrics = overlay_metrics(cols, rows, ui);
+    let panel = metrics.panel;
+    if panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    if ui.manager.backdrop {
+        canvas.dim_outside(panel.x, panel.y, panel.width, panel.height);
+    }
+    let panel_style = Style::new(theme.panel_fg, theme.panel_bg);
+    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, panel_style);
+    let _ = draw_manager_border(canvas, panel, ui.manager.border, theme);
+    if metrics.inner_w == 0 || metrics.inner_h == 0 {
+        return;
+    }
+    let x = metrics.inner_x;
+    let width = metrics.inner_w;
+    let title = if copy.title.is_empty() {
+        ui.modes.copy.clone()
+    } else {
+        format!("{} · {}", ui.modes.copy, copy.title)
+    };
+    let title_style = Style::new(theme.panel_fg, theme.panel_bg).bold();
+    let used = canvas.draw_fitted(x, metrics.inner_y, width, &title, title_style);
+    let esc = "ESC";
+    let esc_w = text_width(esc) as u16;
+    if width > used + esc_w + 1 {
+        canvas.draw_fitted(
+            x.saturating_add(width.saturating_sub(esc_w)),
+            metrics.inner_y,
+            esc_w,
+            esc,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+    }
+    let mut row = metrics.inner_y.saturating_add(1);
+    let total = copy.lines.len().max(1);
+    let cursor = copy.cursor.min(total - 1);
+    if metrics.show_subtitle {
+        let subtitle = if copy.loading {
+            "Loading scrollback…".to_owned()
+        } else {
+            let range = copy.anchor.map(|anchor| {
+                let anchor = anchor.min(total - 1);
+                let (start, end) = if anchor <= cursor {
+                    (anchor, cursor)
+                } else {
+                    (cursor, anchor)
+                };
+                format!("  ·  selection {}-{}", start + 1, end + 1)
+            });
+            format!("Line {}/{}{}", cursor + 1, total, range.unwrap_or_default())
+        };
+        canvas.draw_fitted(
+            x,
+            row,
+            width,
+            &subtitle,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+        row = row.saturating_add(1);
+    }
+    let visible = usize::from(metrics.content_rows);
+    if visible > 0 {
+        if copy.loading {
+            canvas.draw_fitted(
+                x,
+                row,
+                width,
+                "Loading scrollback…",
+                Style::new(theme.muted, theme.panel_bg),
+            );
+        } else {
+            let top = if cursor < visible {
+                0
+            } else {
+                (cursor + 1 - visible).min(total.saturating_sub(visible))
+            };
+            let selection = copy.anchor.map(|anchor| {
+                let anchor = anchor.min(total - 1);
+                if anchor <= cursor {
+                    (anchor, cursor)
+                } else {
+                    (cursor, anchor)
+                }
+            });
+            let selected_style = Style::new(theme.selection_fg, theme.selection_bg);
+            let normal_style = Style::new(theme.panel_fg, theme.panel_bg);
+            let cursor_style = Style::new(theme.primary, theme.panel_bg).bold();
+            let marker = ui.symbols.selected.as_str();
+            for offset in 0..visible {
+                let line_index = top + offset;
+                let Some(line) = copy.lines.get(line_index) else {
+                    break;
+                };
+                let line_row = row.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+                if line_row >= metrics.inner_y.saturating_add(metrics.inner_h) {
+                    break;
+                }
+                let is_selected =
+                    selection.is_some_and(|(start, end)| line_index >= start && line_index <= end);
+                let base = if is_selected {
+                    selected_style
+                } else {
+                    normal_style
+                };
+                canvas.fill_rect(x, line_row, width, 1, base);
+                let marker_style = if is_selected {
+                    selected_style
+                } else if line_index == cursor {
+                    cursor_style
+                } else {
+                    Style::new(theme.muted, theme.panel_bg)
+                };
+                let marker_text = if line_index == cursor {
+                    format!("{marker} ")
+                } else {
+                    "  ".to_owned()
+                };
+                let marker_width = canvas.draw_text(x, line_row, width, &marker_text, marker_style);
+                let text_x = x.saturating_add(marker_width);
+                let text_width = width.saturating_sub(marker_width);
+                let text_style = if is_selected {
+                    selected_style
+                } else if line_index == cursor {
+                    Style::new(theme.panel_fg, theme.panel_bg).bold()
+                } else {
+                    normal_style
+                };
+                canvas.draw_fitted(text_x, line_row, text_width, line, text_style);
+            }
+        }
+    }
+    if metrics.show_footer {
+        let footer_row = metrics
+            .inner_y
+            .saturating_add(metrics.inner_h.saturating_sub(1));
+        let hint = if metrics.inner_w < 46 {
+            "↑↓ Move  Space Select  y Copy  Esc"
+        } else {
+            "↑↓ Move  PgUp/PgDn  Space Select  y/Enter Copy  Esc Exit"
+        };
+        let hint_style = Style::new(theme.muted, theme.panel_bg);
+        let visible = usize::from(metrics.content_rows).max(1);
+        let top = if cursor < visible {
+            0
+        } else {
+            (cursor + 1 - visible).min(total.saturating_sub(visible))
+        };
+        let end = (top + visible).min(total);
+        let counter = format!("{}-{}/{}", top + 1, end, total);
+        let counter_width = text_width(&counter) as u16;
+        if metrics.inner_w > counter_width + 2 {
+            canvas.draw_fitted(
+                x.saturating_add(metrics.inner_w.saturating_sub(counter_width)),
+                footer_row,
+                counter_width,
+                &counter,
+                hint_style,
+            );
+            let hint_width = metrics.inner_w.saturating_sub(counter_width + 2);
+            canvas.draw_fitted(x, footer_row, hint_width, hint, hint_style);
+        } else {
+            canvas.draw_fitted(x, footer_row, metrics.inner_w, &counter, hint_style);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_selector_overlay(
+    canvas: &mut Canvas,
+    snapshot: &Snapshot,
+    kind: SelectorKind,
+    selected: usize,
+    ui: &UiConfig,
+    theme: &Theme,
+    cols: u16,
+    rows: u16,
+    _content_rows: u16,
+    _content_offset_y: u16,
+) {
+    let metrics = overlay_metrics(cols, rows, ui);
+    let panel = metrics.panel;
+    if panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    if ui.manager.backdrop {
+        canvas.dim_outside(panel.x, panel.y, panel.width, panel.height);
+    }
+    let panel_style = Style::new(theme.panel_fg, theme.panel_bg);
+    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, panel_style);
+    let _ = draw_manager_border(canvas, panel, ui.manager.border, theme);
+    if metrics.inner_w == 0 || metrics.inner_h == 0 {
+        return;
+    }
+    let x = metrics.inner_x;
+    let width = metrics.inner_w;
+    let title = match kind {
+        SelectorKind::Sessions => ui.modes.session_select.clone(),
+        SelectorKind::Windows => ui.modes.window_select.clone(),
+    };
+    let title_style = Style::new(theme.panel_fg, theme.panel_bg).bold();
+    let used = canvas.draw_fitted(x, metrics.inner_y, width, &title, title_style);
+    let esc = "ESC";
+    let esc_w = text_width(esc) as u16;
+    if width > used + esc_w + 1 {
+        canvas.draw_fitted(
+            x.saturating_add(width.saturating_sub(esc_w)),
+            metrics.inner_y,
+            esc_w,
+            esc,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+    }
+    let mut row = metrics.inner_y.saturating_add(1);
+    if metrics.show_subtitle {
+        let subtitle = match kind {
+            SelectorKind::Sessions => "Select a session to switch to".to_owned(),
+            SelectorKind::Windows => {
+                format!("Select a window in {}", snapshot.session)
+            }
+        };
+        canvas.draw_fitted(
+            x,
+            row,
+            width,
+            &subtitle,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+        row = row.saturating_add(1);
+    }
+    let visible = usize::from(metrics.content_rows);
+    let count = match kind {
+        SelectorKind::Sessions => snapshot.sessions.len(),
+        SelectorKind::Windows => snapshot.windows.len(),
+    };
+    if visible > 0 {
+        if count == 0 {
+            let message = match kind {
+                SelectorKind::Sessions => "No sessions available",
+                SelectorKind::Windows => "No windows in this session",
+            };
+            canvas.draw_fitted(
+                x,
+                row,
+                width,
+                message,
+                Style::new(theme.muted, theme.panel_bg),
+            );
+        } else {
+            let selected = selected.min(count - 1);
+            let top = if selected < visible {
+                0
+            } else {
+                (selected + 1 - visible).min(count.saturating_sub(visible))
+            };
+            let selected_style = Style::new(theme.selection_fg, theme.selection_bg);
+            let normal_style = Style::new(theme.panel_fg, theme.panel_bg);
+            let muted_style = Style::new(theme.muted, theme.panel_bg);
+            let marker = ui.symbols.selected.as_str();
+            let item_style_selected = selected_style;
+            for offset in 0..visible {
+                let item_index = top + offset;
+                if item_index >= count {
+                    break;
+                }
+                let line_row = row.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+                if line_row >= metrics.inner_y.saturating_add(metrics.inner_h) {
+                    break;
+                }
+                let is_selected = item_index == selected;
+                let base = if is_selected {
+                    selected_style
+                } else {
+                    normal_style
+                };
+                canvas.fill_rect(x, line_row, width, 1, base);
+                let marker_text = if is_selected {
+                    format!("{marker} ")
+                } else {
+                    "  ".to_owned()
+                };
+                let marker_style = if is_selected {
+                    selected_style
+                } else {
+                    muted_style
+                };
+                let used = canvas.draw_text(x, line_row, width, &marker_text, marker_style);
+                let mut cx = x.saturating_add(used);
+                let limit = x.saturating_add(width);
+                let mut draw = |text: &str, style: Style, cx: &mut u16| {
+                    if *cx >= limit {
+                        return;
+                    }
+                    let drew =
+                        canvas.draw_text(*cx, line_row, limit.saturating_sub(*cx), text, style);
+                    *cx = cx.saturating_add(drew);
+                };
+                match kind {
+                    SelectorKind::Sessions => {
+                        let Some(session) = snapshot.sessions.get(item_index) else {
+                            continue;
+                        };
+                        let current = session.id == snapshot.session_id;
+                        let symbol = if current {
+                            ui.symbols.active.as_str()
+                        } else {
+                            ui.symbols.inactive.as_str()
+                        };
+                        let style = if is_selected {
+                            item_style_selected
+                        } else if current {
+                            Style::new(theme.primary, theme.panel_bg).bold()
+                        } else {
+                            normal_style
+                        };
+                        draw(&format!("{symbol} {}", session.name), style, &mut cx);
+                        let details_style = if is_selected {
+                            selected_style
+                        } else {
+                            muted_style
+                        };
+                        let pane_text = if session.windows == 1 {
+                            "window"
+                        } else {
+                            "windows"
+                        };
+                        let mut details = format!("  {} {pane_text}", session.windows);
+                        if session.attached_clients > 0 {
+                            details.push_str(&format!(" · {} attached", session.attached_clients));
+                        }
+                        if let Some(group) = &session.group {
+                            details.push_str(&format!(" · {group}"));
+                        }
+                        draw(&details, details_style, &mut cx);
+                    }
+                    SelectorKind::Windows => {
+                        let Some(window) = snapshot.windows.get(item_index) else {
+                            continue;
+                        };
+                        let symbol = if window.active {
+                            ui.symbols.active.as_str()
+                        } else {
+                            ui.symbols.inactive.as_str()
+                        };
+                        let style = if is_selected {
+                            item_style_selected
+                        } else if window.active {
+                            Style::new(theme.primary, theme.panel_bg).bold()
+                        } else {
+                            normal_style
+                        };
+                        draw(
+                            &format!("{symbol} {}: {}", window.index, window.name),
+                            style,
+                            &mut cx,
+                        );
+                        let details_style = if is_selected {
+                            selected_style
+                        } else {
+                            muted_style
+                        };
+                        let pane_label = if window.panes == 1 { "pane" } else { "panes" };
+                        let mut details = format!("  {} {pane_label}", window.panes);
+                        if window.running > 0 {
+                            details.push_str(&format!(" · {} running", window.running));
+                        }
+                        draw(&details, details_style, &mut cx);
+                    }
+                }
+            }
+        }
+    }
+    if metrics.show_footer {
+        let footer_row = metrics
+            .inner_y
+            .saturating_add(metrics.inner_h.saturating_sub(1));
+        let compact = metrics.inner_w < 56;
+        let hint = match (kind, compact) {
+            (SelectorKind::Sessions, true) => "↑↓ n New r Rename x Close Esc",
+            (SelectorKind::Sessions, false) => {
+                "↑↓ Select  Enter Switch  n New  r Rename  x Close  Esc Cancel"
+            }
+            (SelectorKind::Windows, true) => "↑↓ n r x [ ] m Esc",
+            (SelectorKind::Windows, false) => {
+                "↑↓ Select  Enter Switch  n/r/x  [ ] Reorder  m Move  Esc"
+            }
+        };
+        canvas.draw_fitted(
+            x,
+            footer_row,
+            metrics.inner_w,
+            hint,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_input_bar(
+    canvas: &mut Canvas,
+    workspace: &WorkspaceUi,
+    ui: &UiConfig,
+    theme: &Theme,
+    cols: u16,
+    content_rows: u16,
+    content_offset_y: u16,
+    cursor: &mut Option<(u16, u16)>,
+) -> bool {
+    if content_rows == 0 || cols == 0 {
+        return false;
+    }
+    let row = content_offset_y.saturating_add(content_rows.saturating_sub(1));
+    let bar_style = Style::new(theme.panel_fg, theme.panel_bg);
+    canvas.fill_rect(0, row, cols, 1, bar_style);
+    if let Some(prompt) = workspace.prompt() {
+        let label = format!("{}: ", prompt.label);
+        let label_style = Style::new(theme.mode_prompt, theme.panel_bg).bold();
+        let used = canvas.draw_fitted(0, row, cols, &label, label_style);
+        let input_x = used.min(cols.saturating_sub(1));
+        let available = cols.saturating_sub(input_x);
+        let value = prompt.input.value();
+        let fitted = fit_text(&value, usize::from(available));
+        canvas.draw_text(input_x, row, available, &fitted, bar_style);
+        let cursor_col = prompt.input.cursor_column();
+        let x = input_x
+            .saturating_add(u16::try_from(cursor_col).unwrap_or(u16::MAX))
+            .min(cols.saturating_sub(1));
+        *cursor = Some((x, row));
+        return true;
+    }
+    if let Some(command) = workspace.command() {
+        let label = ":";
+        let label_style = Style::new(theme.mode_prompt, theme.panel_bg).bold();
+        let used = canvas.draw_fitted(0, row, cols, label, label_style);
+        let input_x = used.min(cols.saturating_sub(1));
+        let available = cols.saturating_sub(input_x);
+        let value = command.input.value();
+        let fitted = fit_text(&value, usize::from(available));
+        canvas.draw_text(input_x, row, available, &fitted, bar_style);
+        if let Some(error) = &command.error {
+            let error_x = input_x
+                .saturating_add(u16::try_from(text_width(&fitted) + 2).unwrap_or(u16::MAX))
+                .min(cols);
+            if error_x < cols {
+                canvas.draw_fitted(
+                    error_x,
+                    row,
+                    cols.saturating_sub(error_x),
+                    error,
+                    Style::new(theme.error, theme.panel_bg).bold(),
+                );
+            }
+        }
+        let cursor_col = command.input.cursor_column();
+        let x = input_x
+            .saturating_add(u16::try_from(cursor_col).unwrap_or(u16::MAX))
+            .min(cols.saturating_sub(1));
+        *cursor = Some((x, row));
+        return true;
+    }
+    if let Some(confirm) = workspace.confirm() {
+        let text = format!("{}  (y/n)", confirm.message);
+        let style = Style::new(theme.mode_confirm, theme.panel_bg).bold();
+        canvas.draw_fitted(0, row, cols, &text, style);
+        return true;
+    }
+    let _ = ui;
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flash(
+    canvas: &mut Canvas,
+    flash: &FlashMessage,
+    ui: &UiConfig,
+    theme: &Theme,
+    cols: u16,
+    content_rows: u16,
+    content_offset_y: u16,
+    input_bar_visible: bool,
+) {
+    if content_rows == 0 || cols == 0 || (input_bar_visible && content_rows < 2) {
+        return;
+    }
+    let row = if input_bar_visible || content_rows < 2 {
+        content_offset_y.saturating_add(content_rows.saturating_sub(1))
+    } else {
+        content_offset_y.saturating_add(content_rows.saturating_sub(2))
+    };
+    let text = format!(" {} ", flash.text);
+    let fitted = fit_text(&text, usize::from(cols.saturating_sub(2).max(1)));
+    let width = u16::try_from(text_width(&fitted)).unwrap_or(cols);
+    let width = width.min(cols);
+    let x = cols.saturating_sub(width.saturating_add(1));
+    let bg = theme.panel_bg;
+    let (fg, attrs) = match flash.kind {
+        NoticeKind::Error => (theme.error, ATTR_BOLD),
+        NoticeKind::Info => (theme.primary, ATTR_BOLD),
+    };
+    let style = Style { fg, bg, attrs };
+    canvas.fill_rect(x, row, width, 1, Style::new(theme.panel_fg, bg));
+    canvas.draw_fitted(x, row, width, &fitted, style);
+    let _ = ui;
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_workspace(
     canvas: &mut Canvas,
     snapshot: &Snapshot,
@@ -405,12 +1062,23 @@ fn draw_workspace(
     clip_width: u16,
     content_rows: u16,
     offset_y: u16,
+    visual_selected: Option<&str>,
 ) {
     for pane in &snapshot.panes {
-        draw_pane(canvas, pane, ui, theme, clip_width, content_rows, offset_y);
+        draw_pane(
+            canvas,
+            pane,
+            ui,
+            theme,
+            clip_width,
+            content_rows,
+            offset_y,
+            visual_selected == Some(pane.id.as_str()),
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pane(
     canvas: &mut Canvas,
     pane: &PaneView,
@@ -419,6 +1087,7 @@ fn draw_pane(
     clip_width: u16,
     content_rows: u16,
     offset_y: u16,
+    visual_selected: bool,
 ) {
     let card_x = pane.x;
     let card_y = pane.y.saturating_add(offset_y);
@@ -461,6 +1130,7 @@ fn draw_pane(
             card_w,
             card_h,
             border_style,
+            visual_selected,
         );
     }
 
@@ -482,9 +1152,12 @@ fn draw_pane_chrome(
     width: u16,
     height: u16,
     border_style: BorderStyle,
+    visual_selected: bool,
 ) {
     let focused = pane.active;
-    let border_color = if focused {
+    let border_color = if visual_selected {
+        theme.secondary
+    } else if focused {
         theme.border_focused
     } else {
         theme.border_unfocused
@@ -494,7 +1167,7 @@ fn draw_pane_chrome(
         bg: theme.background,
         attrs: 0,
     };
-    if focused {
+    if focused || visual_selected {
         border_style_ui = border_style_ui.bold();
     }
     let header_text = if ui.pane.header && border_style != BorderStyle::Hidden {
@@ -503,9 +1176,19 @@ fn draw_pane_chrome(
         String::new()
     };
     let header_style = Style {
-        fg: if focused { theme.primary } else { theme.muted },
+        fg: if visual_selected {
+            theme.secondary
+        } else if focused {
+            theme.primary
+        } else {
+            theme.muted
+        },
         bg: theme.background,
-        attrs: if focused { ATTR_BOLD } else { 0 },
+        attrs: if focused || visual_selected {
+            ATTR_BOLD
+        } else {
+            0
+        },
     };
 
     match border_style {
@@ -969,21 +1652,7 @@ fn build_status_component(
                 Vec::new()
             }
         }
-        StatusComponent::WindowList => {
-            let mut spans = Vec::new();
-            for window in &snapshot.windows {
-                if !spans.is_empty() {
-                    spans.push(span(" ", fg));
-                }
-                let text = format!("{}:{}", window.index, window.name);
-                if window.active {
-                    spans.push(span(text, Style::new(theme.primary, bg).bold()));
-                } else {
-                    spans.push(span(text, Style::new(theme.muted, bg)));
-                }
-            }
-            spans
-        }
+        StatusComponent::WindowList => window_list_spans(snapshot, ui, theme, bg, fg, fg),
         StatusComponent::Pane => {
             let active = snapshot
                 .active_pane
@@ -1057,6 +1726,67 @@ fn build_status_component(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn window_list_spans(
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    bg: UiColor,
+    fg: Style,
+    muted: Style,
+) -> Vec<Span> {
+    let windows = &snapshot.windows;
+    if windows.is_empty() {
+        return Vec::new();
+    }
+    let limit = ui.status.max_windows.max(1).min(windows.len());
+    let active_pos = windows.iter().position(|window| window.active).unwrap_or(0);
+    let start = if windows.len() <= limit || active_pos < limit {
+        0
+    } else if active_pos + limit / 2 >= windows.len() {
+        windows.len() - limit
+    } else {
+        active_pos - limit / 2
+    };
+    let end = (start + limit).min(windows.len());
+    let hidden_before = start;
+    let hidden_after = windows.len().saturating_sub(end);
+    let active_style = Style::new(theme.primary, bg).bold();
+    let running_style = Style::new(theme.running, bg).bold();
+    let mut spans = Vec::new();
+    if hidden_before > 0 {
+        spans.push(span(format!("+{hidden_before}"), muted));
+    }
+    for (offset, window) in windows[start..end].iter().enumerate() {
+        if !spans.is_empty() && (offset > 0 || hidden_before > 0) {
+            spans.push(span(" ", fg));
+        }
+        let label = if ui.status.compact {
+            window.index.to_string()
+        } else {
+            format!("{}:{}", window.index, window.name)
+        };
+        if window.active {
+            spans.push(span("[", active_style));
+            spans.push(span(label, active_style));
+            if window.running > 0 {
+                spans.push(span(ui.status.labels.window_running.clone(), running_style));
+            }
+            spans.push(span("]", active_style));
+        } else {
+            spans.push(span(label, fg));
+            if window.running > 0 {
+                spans.push(span(ui.status.labels.window_running.clone(), running_style));
+            }
+        }
+    }
+    if hidden_after > 0 {
+        spans.push(span(" ", fg));
+        spans.push(span(format!("+{hidden_after}"), muted));
+    }
+    spans
+}
+
 fn style_span(text: impl Into<String>, style: Style) -> Span {
     span(text, style)
 }
@@ -1069,6 +1799,13 @@ fn mode_label(ui: &UiConfig, theme: &Theme, mode: InteractionMode) -> (String, U
         InteractionMode::Prompt => (ui.modes.prompt.clone(), theme.mode_prompt),
         InteractionMode::Confirm => (ui.modes.confirm.clone(), theme.mode_confirm),
         InteractionMode::Help => (ui.modes.help.clone(), theme.primary),
+        InteractionMode::Leader => (ui.modes.leader.clone(), theme.warning),
+        InteractionMode::Command => (ui.modes.command.clone(), theme.mode_prompt),
+        InteractionMode::Visual => (ui.modes.visual.clone(), theme.secondary),
+        InteractionMode::Copy => (ui.modes.copy.clone(), theme.primary),
+        InteractionMode::Resize => (ui.modes.resize.clone(), theme.mode_search),
+        InteractionMode::SessionSelect => (ui.modes.session_select.clone(), theme.mode_manager),
+        InteractionMode::WindowSelect => (ui.modes.window_select.clone(), theme.mode_manager),
     }
 }
 
@@ -1781,7 +2518,14 @@ fn footer_hint(manager: &Manager, compact: bool) -> String {
                 "Type filter  ↑↓ Move  Enter Apply  Esc Clear  Tab Tabs".to_owned()
             }
         }
-        InteractionMode::Help => String::new(),
+        InteractionMode::Help
+        | InteractionMode::Leader
+        | InteractionMode::Command
+        | InteractionMode::Visual
+        | InteractionMode::Copy
+        | InteractionMode::Resize
+        | InteractionMode::SessionSelect
+        | InteractionMode::WindowSelect => String::new(),
         InteractionMode::Normal | InteractionMode::Manager => {
             if compact {
                 match manager.section() {
@@ -1907,16 +2651,40 @@ pub(crate) fn test_snapshot(panes: Vec<PaneView>) -> Snapshot {
     let ui = UiConfig::default();
     let windows = vec![
         crate::protocol::WindowSummary {
+            id: "w1".to_owned(),
             index: 1,
             name: "editor".to_owned(),
             active: true,
             panes: panes.len(),
+            running: 1,
         },
         crate::protocol::WindowSummary {
+            id: "w2".to_owned(),
             index: 2,
             name: "logs".to_owned(),
             active: false,
             panes: 1,
+            running: 0,
+        },
+    ];
+    let sessions = vec![
+        crate::protocol::SessionInfo {
+            id: "s1".to_owned(),
+            name: "development".to_owned(),
+            windows: 2,
+            attached_clients: 1,
+            active: true,
+            group: None,
+            created_seq: 1,
+        },
+        crate::protocol::SessionInfo {
+            id: "s2".to_owned(),
+            name: "production".to_owned(),
+            windows: 1,
+            attached_clients: 0,
+            active: false,
+            group: None,
+            created_seq: 2,
         },
     ];
     Snapshot {
@@ -1924,6 +2692,7 @@ pub(crate) fn test_snapshot(panes: Vec<PaneView>) -> Snapshot {
         session: "development".to_owned(),
         width: 80,
         height: 23,
+        sessions,
         windows,
         active_window: Some("editor".to_owned()),
         active_window_index: Some(1),
@@ -2079,7 +2848,8 @@ mod tests {
         assert!(plain.contains("╰"));
         assert!(plain.contains("NORMAL"));
         assert!(plain.contains("development"));
-        assert!(plain.contains("[1:editor]") || plain.contains("1:editor"));
+        assert!(plain.contains("[1:editor*]"), "{plain}");
+        assert!(plain.contains("2:logs"), "{plain}");
         assert!(plain.contains("2 panes"));
         assert!(plain.contains("connected"));
         assert_eq!(frame.cursor, Some((2, 1)));
@@ -2131,7 +2901,7 @@ mod tests {
         let status_line = plain.lines().last().unwrap_or_default();
         assert!(status_line.contains("leader M-space"));
         assert!(status_line.contains("|"));
-        assert!(status_line.contains("1:editor 2:logs"));
+        assert!(status_line.contains("[1:editor*] 2:logs"), "{status_line}");
         assert!(status_line.contains("2 split panes"));
         assert!(status_line.contains("online"));
     }
@@ -2149,8 +2919,51 @@ mod tests {
     }
 
     #[test]
+    fn default_theme_does_not_paint_terminal_background() {
+        let mut snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::TrueColor);
+        for y in 0..24 {
+            for x in 0..80 {
+                let cell = frame.canvas.cell(x, y).expect("cell");
+                assert_eq!(
+                    cell.style.bg,
+                    UiColor::Default,
+                    "non-default background at {x},{y}"
+                );
+            }
+        }
+        let ansi = frame.to_ansi(ColorMode::TrueColor);
+        assert!(!ansi.contains(";48;2;"));
+        assert!(!ansi.contains(";40") && !ansi.contains(";41"));
+        let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
+        assert_eq!(theme.background, UiColor::Default);
+        assert_eq!(theme.foreground, UiColor::Default);
+        assert_eq!(theme.status_bg, UiColor::Default);
+        assert_eq!(theme.panel_bg, UiColor::Default);
+        // Manager panel also clears with terminal-default background (selected row
+        // may explicitly use the selection background).
+        let mut manager = Manager::new();
+        manager.set_context(Some("s1".to_owned()), Some("p1".to_owned()));
+        manager.set_state(manager_state());
+        manager.open();
+        let manager_frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::TrueColor);
+        let panel_cell = manager_frame.canvas.cell(20, 10).expect("panel cell");
+        assert!(
+            panel_cell.style.bg == UiColor::Default || panel_cell.style.bg == theme.selection_bg
+        );
+        // Explicit configured backgrounds still work.
+        snapshot.ui.theme.background = Some(crate::config::ColorSpec::Rgb(1, 2, 3));
+        let explicit = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::TrueColor);
+        let corner = explicit.canvas.cell(79, 0).expect("corner");
+        assert_eq!(corner.style.bg, UiColor::Rgb(1, 2, 3));
+    }
+
+    #[test]
     fn colors_fall_back_in_ansi16_and_mono_modes() {
-        let snapshot = sample_snapshot();
+        let mut snapshot = sample_snapshot();
+        snapshot.ui.theme =
+            crate::config::ThemeConfig::from_preset(crate::config::ThemePreset::Dark);
         let manager = Manager::new();
         let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::TrueColor);
         let truecolor = frame.to_ansi(ColorMode::TrueColor);
@@ -2268,7 +3081,7 @@ mod tests {
         assert_eq!(frame.cursor, None);
         let visible = help_visible_rows(90, 28, &snapshot.ui);
         assert!(visible > 0);
-        let total = help_entries(&snapshot.leader).len();
+        let total = help_entries(&snapshot.leader, &Keymap::default()).len();
         assert!(visible < total, "help should require scrolling at 90x28");
         help.handle_key(&key(KeyCode::End), visible, total);
         let scrolled =
@@ -2299,6 +3112,240 @@ mod tests {
                 );
             }
             assert!(plain.lines().count() <= usize::from(rows).max(1));
+        }
+    }
+
+    #[test]
+    fn status_window_list_handles_overflow_active_and_compact() {
+        let mut snapshot = sample_snapshot();
+        snapshot.windows = (1..=6)
+            .map(|index| crate::protocol::WindowSummary {
+                id: format!("w{index}"),
+                index,
+                name: format!("win{index}"),
+                active: index == 4,
+                panes: 1,
+                running: usize::from(index == 4 || index == 2),
+            })
+            .collect();
+        snapshot.ui.status.left = vec![StatusComponent::WindowList];
+        snapshot.ui.status.center = Vec::new();
+        snapshot.ui.status.right = Vec::new();
+        snapshot.ui.status.max_windows = 3;
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let status = frame
+            .canvas
+            .to_plain_trimmed()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(status.contains("+2"), "{status}");
+        assert!(status.contains("+1"), "{status}");
+        assert!(status.contains("[4:win4*]"), "{status}");
+        assert!(!status.contains("win6"), "{status}");
+        snapshot.ui.status.max_windows = 6;
+        let full = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono)
+            .canvas
+            .to_plain_trimmed();
+        let full_status = full.lines().last().unwrap_or_default();
+        assert!(full_status.contains("2:win2*"), "{full_status}");
+        assert!(full_status.contains("6:win6"), "{full_status}");
+        assert!(!full_status.contains('+'), "{full_status}");
+
+        snapshot.ui.status.compact = true;
+        snapshot.ui.status.max_windows = 3;
+        let compact = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono)
+            .canvas
+            .to_plain_trimmed();
+        let compact_status = compact.lines().last().unwrap_or_default();
+        assert!(compact_status.contains("[4*]"), "{compact_status}");
+        assert!(!compact_status.contains("win4"), "{compact_status}");
+    }
+
+    #[test]
+    fn visual_selection_highlights_selected_pane_in_secondary_color() {
+        let snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let help = HelpOverlay::new();
+        let now = std::time::Instant::now();
+        let mut workspace = WorkspaceUi::new();
+        workspace.begin_leader(now, std::time::Duration::from_millis(1500));
+        let keymap = Keymap::default();
+        let outcome =
+            workspace.handle_leader_key(&key(KeyCode::Char('v')), Some(&snapshot), &keymap, now);
+        assert_eq!(outcome, crate::tui::workspace::WorkspaceOutcome::None);
+        workspace.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        assert_eq!(
+            workspace.visual().map(|visual| visual.selected.as_str()),
+            Some("p2")
+        );
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::Visual);
+        let frame = build_frame_with_state(
+            &snapshot,
+            &manager,
+            &help,
+            &workspace,
+            mode,
+            80,
+            24,
+            true,
+            ColorMode::TrueColor,
+        );
+        let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
+        let selected_border = frame.canvas.cell(40, 0).expect("p2 border");
+        assert_eq!(selected_border.style.fg, theme.secondary);
+        assert!(selected_border.style.attrs & ATTR_BOLD != 0);
+        let status = frame.canvas.to_plain_trimmed();
+        assert!(status.contains("VISUAL"), "{status}");
+        assert!(status.contains("h/j/k/l"), "{status}");
+    }
+
+    #[test]
+    fn workspace_overlays_render_selectors_inputs_copy_and_flash() {
+        let snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let help = HelpOverlay::new();
+        let now = std::time::Instant::now();
+        let keymap = Keymap::default();
+
+        // Session selector.
+        let mut workspace = WorkspaceUi::new();
+        workspace.open_session_selector(Some(&snapshot));
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::SessionSelect);
+        let plain =
+            render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true);
+        assert!(plain.contains("SESSION SELECT"), "{plain}");
+        assert!(plain.contains("Select a session"), "{plain}");
+        assert!(plain.contains("development"), "{plain}");
+        assert!(plain.contains("production"), "{plain}");
+        assert!(
+            plain.contains("SESSION SELECT") || plain.contains("SELECT"),
+            "{plain}"
+        );
+
+        // Prompt bar with cursor.
+        workspace.handle_modal_key(&key(KeyCode::Char('n')), Some(&snapshot), now, 10);
+        for ch in "fresh".chars() {
+            workspace.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::Prompt);
+        let frame = build_frame_with_state(
+            &snapshot,
+            &manager,
+            &help,
+            &workspace,
+            mode,
+            90,
+            28,
+            true,
+            ColorMode::Mono,
+        );
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("PROMPT"), "{plain}");
+        assert!(plain.contains("New session name: fresh"), "{plain}");
+        assert!(frame.cursor.is_some());
+
+        // Confirmation bar.
+        let mut workspace = WorkspaceUi::new();
+        workspace.open_session_selector(Some(&snapshot));
+        workspace.handle_modal_key(&key(KeyCode::Char('x')), Some(&snapshot), now, 10);
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::Confirm);
+        let plain =
+            render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true);
+        assert!(plain.contains("CONFIRM"), "{plain}");
+        assert!(plain.contains("Close session 'development'"), "{plain}");
+        assert!(plain.contains("(y/n)"), "{plain}");
+
+        // Command bar and error feedback.
+        let mut workspace = WorkspaceUi::new();
+        workspace.begin_leader(now, keymap.timeout);
+        workspace.handle_leader_key(&key(KeyCode::Char(':')), Some(&snapshot), &keymap, now);
+        for ch in "bogus".chars() {
+            workspace.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        workspace.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::Command);
+        let frame = build_frame_with_state(
+            &snapshot,
+            &manager,
+            &help,
+            &workspace,
+            mode,
+            90,
+            28,
+            true,
+            ColorMode::Mono,
+        );
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("COMMAND"), "{plain}");
+        assert!(plain.contains(":bogus"), "{plain}");
+        assert!(plain.contains("unknown command"), "{plain}");
+        assert!(frame.cursor.is_some());
+
+        // Copy/scrollback overlay.
+        let mut workspace = WorkspaceUi::new();
+        workspace.begin_leader(now, keymap.timeout);
+        let outcome =
+            workspace.handle_leader_key(&key(KeyCode::Char('[')), Some(&snapshot), &keymap, now);
+        assert!(matches!(
+            outcome,
+            crate::tui::workspace::WorkspaceOutcome::CapturePane { .. }
+        ));
+        workspace.set_copy_content("p1", "alpha\nbeta\ngamma");
+        workspace.handle_modal_key(&key(KeyCode::Char(' ')), Some(&snapshot), now, 10);
+        workspace.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 10);
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::Copy);
+        let plain =
+            render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true);
+        assert!(plain.contains("COPY"), "{plain}");
+        assert!(plain.contains("alpha"), "{plain}");
+        assert!(plain.contains("gamma"), "{plain}");
+        assert!(plain.contains("selection"), "{plain}");
+
+        // Flash toast and leader mode.
+        let mut workspace = WorkspaceUi::new();
+        workspace.begin_leader(now, keymap.timeout);
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::Leader);
+        let plain =
+            render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 80, 24, true);
+        assert!(plain.contains("LEADER"), "{plain}");
+        assert!(plain.contains("waiting for key"), "{plain}");
+        workspace.show_flash(NoticeKind::Error, "bad leader key", now);
+        let mode = effective_mode(&help, &manager, &workspace);
+        let plain =
+            render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 80, 24, true);
+        assert!(plain.contains("bad leader key"), "{plain}");
+    }
+
+    #[test]
+    fn all_mode_labels_are_mapped() {
+        let ui = UiConfig::default();
+        let theme = Theme::with_color_mode(&ui, ColorMode::Mono);
+        for (mode, expected) in [
+            (InteractionMode::Normal, "NORMAL"),
+            (InteractionMode::Leader, "LEADER"),
+            (InteractionMode::Command, "COMMAND"),
+            (InteractionMode::Visual, "VISUAL"),
+            (InteractionMode::Search, "SEARCH"),
+            (InteractionMode::Copy, "COPY"),
+            (InteractionMode::Resize, "RESIZE"),
+            (InteractionMode::SessionSelect, "SESSION SELECT"),
+            (InteractionMode::WindowSelect, "WINDOW SELECT"),
+            (InteractionMode::Confirm, "CONFIRM"),
+            (InteractionMode::Prompt, "PROMPT"),
+            (InteractionMode::Manager, "MANAGER"),
+            (InteractionMode::Help, "HELP"),
+        ] {
+            assert_eq!(mode_label(&ui, &theme, mode).0, expected);
         }
     }
 

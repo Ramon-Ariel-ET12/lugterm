@@ -12,7 +12,7 @@ use crate::layout::{Direction as WireDirection, FocusDirection as WireFocus, Pan
     name = "lugterm",
     version,
     about = "A modern, keyboard-first terminal multiplexer",
-    after_help = "EXAMPLES:\n  lugterm session new dev\n  lugterm session list\n  lugterm attach dev\n  lugterm new dev -d\n  lugterm pane split --direction down\n  lugterm split --direction right\n\nUse 'lugterm <COMMAND> --help' for more information."
+    after_help = "EXAMPLES:\n  lugterm connect dev\n  lugterm session new dev\n  lugterm session list\n  lugterm attach dev\n  lugterm new dev -d\n  lugterm pane split --direction down\n  lugterm split --direction right\n\nUse 'lugterm <COMMAND> --help' for more information."
 )]
 pub struct Cli {
     /// Global options accepted before or after subcommands.
@@ -116,6 +116,9 @@ pub enum Command {
     New(SessionNewArgs),
     /// List sessions (shortcut for `session list`)
     Ls,
+    /// Connect to a session: attach if it exists, create it otherwise
+    #[command(visible_alias = "c")]
+    Connect(ConnectArgs),
     /// Attach to a session (shortcut for `session attach`)
     #[command(visible_alias = "a")]
     Attach(SessionAttachArgs),
@@ -207,6 +210,21 @@ pub struct SessionNewArgs {
     #[arg(long, value_name = "PATH")]
     pub cwd: Option<PathBuf>,
     /// Command to run instead of the default shell
+    #[arg(long = "cmd", value_name = "COMMAND")]
+    pub command: Option<String>,
+}
+
+/// Arguments for connecting to (or creating) a session.
+#[derive(Debug, Clone, Args)]
+pub struct ConnectArgs {
+    /// Session name (existing session to attach to, or new session to create;
+    /// defaults to the active session, or a new session when none exist)
+    #[arg(value_name = "SESSION")]
+    pub session: Option<String>,
+    /// Working directory when creating a new session
+    #[arg(long, value_name = "PATH")]
+    pub cwd: Option<PathBuf>,
+    /// Command to run when creating a new session
     #[arg(long = "cmd", value_name = "COMMAND")]
     pub command: Option<String>,
 }
@@ -669,6 +687,7 @@ impl Command {
     /// Canonical command path used in tracing and error messages.
     pub fn canonical_name(&self) -> &'static str {
         match self {
+            Self::Connect(_) => "connect",
             Self::Session { .. }
             | Self::New(_)
             | Self::Ls

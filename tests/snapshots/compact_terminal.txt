@@ -9,4 +9,4 @@
 │                                  │
 │↑↓ Enter n r x / Tab Esc          │
 ╰──────────────────────────────────╯
- MANAGER │ development │ 1:editor
+ MANAGER │ development

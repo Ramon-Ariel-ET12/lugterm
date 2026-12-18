@@ -2,6 +2,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::tui::keymap::{Keymap, PrefixAction};
+
 /// Result of handling a key while the help overlay owns focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpOutcome {
@@ -52,24 +54,86 @@ pub fn format_leader(raw: &str) -> String {
 }
 
 /// Returns the shortcut entries shown by the help overlay.
-pub fn help_entries(leader: &str) -> Vec<HelpEntry> {
+pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
     let prefix = format_leader(leader);
-    let p = |keys: &str| format!("{prefix}  {keys}");
+    let p = |action: PrefixAction| format!("{prefix}  {}", keymap.key_for(action));
     let row = |keys: String, description: &str| HelpEntry::Shortcut {
         keys,
         description: description.to_owned(),
     };
     vec![
         HelpEntry::Section("Workspace shortcuts".to_owned()),
-        row(p("?"), "Show this help"),
-        row(p("m"), "Open the Lugterm Manager"),
-        row(p("d"), "Detach from the session"),
-        row(p("c"), "Create a new window"),
-        row(p("n / p"), "Select next / previous window"),
-        row(p("% / \""), "Split pane right / down"),
-        row(p("h j k l / arrows"), "Focus pane in a direction"),
-        row(p("o / ;"), "Focus next / last pane"),
-        row(p("x / z"), "Close pane / toggle zoom"),
+        row(p(PrefixAction::Help), "Show this help"),
+        row(p(PrefixAction::Manager), "Open the Lugterm Manager"),
+        row(p(PrefixAction::Command), "Enter command mode"),
+        row(p(PrefixAction::Search), "Search sessions in the manager"),
+        row(p(PrefixAction::SessionSelect), "Select / manage sessions"),
+        row(p(PrefixAction::WindowSelect), "Select / manage windows"),
+        row(p(PrefixAction::Detach), "Detach from the session"),
+        row(p(PrefixAction::NewWindow), "Create a new window"),
+        row(p(PrefixAction::NextWindow), "Select next window"),
+        row(p(PrefixAction::PreviousWindow), "Select previous window"),
+        row(format!("{prefix}  1-9"), "Select window by index"),
+        row(p(PrefixAction::SplitRight), "Split pane right"),
+        row(p(PrefixAction::SplitDown), "Split pane down"),
+        row(
+            format!(
+                "{prefix}  {} {} {} {} / arrows",
+                keymap.key_for(PrefixAction::FocusLeft),
+                keymap.key_for(PrefixAction::FocusDown),
+                keymap.key_for(PrefixAction::FocusUp),
+                keymap.key_for(PrefixAction::FocusRight)
+            ),
+            "Focus pane in a direction",
+        ),
+        row(
+            format!(
+                "{prefix}  {} / {}",
+                keymap.key_for(PrefixAction::NextPane),
+                keymap.key_for(PrefixAction::LastPane)
+            ),
+            "Focus next / previous focused pane",
+        ),
+        row(p(PrefixAction::ClosePane), "Close active pane"),
+        row(p(PrefixAction::ZoomPane), "Toggle pane zoom"),
+        row(
+            p(PrefixAction::ResizePane),
+            "Enter resize mode (+/- boundary)",
+        ),
+        row(p(PrefixAction::Visual), "Enter visual pane selection"),
+        row(p(PrefixAction::Copy), "Enter copy / scrollback mode"),
+        HelpEntry::Section("Mode keys".to_owned()),
+        row("VISUAL: h j k l / arrows".to_owned(), "Move pane selection"),
+        row(
+            "VISUAL: Enter / s / Esc".to_owned(),
+            "Focus / swap / cancel",
+        ),
+        row(
+            "RESIZE: arrows h j k l".to_owned(),
+            "Grow active pane by 5%",
+        ),
+        row(
+            "RESIZE: Shift+arrows / H J K L".to_owned(),
+            "Shrink active pane by 5%",
+        ),
+        row("RESIZE: Enter / Esc".to_owned(), "Leave resize mode"),
+        row("COPY: ↑ ↓ / PgUp PgDn".to_owned(), "Scroll captured lines"),
+        row(
+            "COPY: Space / y / Enter / Esc".to_owned(),
+            "Select / copy to 'copy' / exit",
+        ),
+        row(
+            "COMMAND: :".to_owned(),
+            "Commands: split, close-pane, zoom, resize, focus, new-window, rename-window, move-window, session, detach, help",
+        ),
+        row(
+            "PROMPT: Enter / Esc / Ctrl-U".to_owned(),
+            "Submit / cancel / clear input",
+        ),
+        row(
+            "CONFIRM: y or Enter  ·  n or Esc".to_owned(),
+            "Confirm / cancel action",
+        ),
         HelpEntry::Section("Lugterm Manager".to_owned()),
         row("Tab / Shift-Tab / ← →".to_owned(), "Switch section"),
         row("↑ ↓ / PgUp PgDn".to_owned(), "Move or page selection"),
@@ -192,7 +256,7 @@ mod tests {
 
     #[test]
     fn entries_include_prefix_manager_and_help_shortcuts() {
-        let entries = help_entries("M-space");
+        let entries = help_entries("M-space", &Keymap::default());
         let shortcuts = entries
             .iter()
             .filter_map(|entry| match entry {
@@ -227,7 +291,7 @@ mod tests {
                 .iter()
                 .filter(|entry| matches!(entry, HelpEntry::Section(_)))
                 .count(),
-            2
+            3
         );
     }
 
@@ -238,7 +302,7 @@ mod tests {
         help.open();
         assert!(help.is_open());
         assert_eq!(help.scroll(), 0);
-        let total = help_entries("M-space").len();
+        let total = help_entries("M-space", &Keymap::default()).len();
         for _ in 0..100 {
             assert_eq!(
                 help.handle_key(&key(KeyCode::Down), 5, total),
@@ -268,7 +332,7 @@ mod tests {
     fn q_and_question_mark_close_but_release_is_ignored() {
         let mut help = HelpOverlay::new();
         help.open();
-        let total = help_entries("M-space").len();
+        let total = help_entries("M-space", &Keymap::default()).len();
         let release = KeyEvent::new_with_kind(
             KeyCode::Char('q'),
             KeyModifiers::NONE,
@@ -291,7 +355,7 @@ mod tests {
     fn ctrl_and_alt_modified_keys_do_not_scroll_or_close() {
         let mut help = HelpOverlay::new();
         help.open();
-        let total = help_entries("M-space").len();
+        let total = help_entries("M-space", &Keymap::default()).len();
         let alt_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
         assert_eq!(help.handle_key(&alt_q, 5, total), HelpOutcome::None);
         assert!(help.is_open());

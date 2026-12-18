@@ -1,8 +1,10 @@
 //! KDL configuration loading, validation, and effective values.
 
+mod keymap;
 pub mod paths;
 pub mod ui;
 
+pub use keymap::KeybindingsConfig;
 pub use ui::{
     ActivityConfig, AgentRule, BorderStyle, ColorSpec, HeaderField, ManagerConfig, ModeLabels,
     PaneUiConfig, StatusComponent, StatusConfig, StatusLabels, StatusPosition, SymbolsConfig,
@@ -601,6 +603,89 @@ mod tests {
         assert!(parse("ui { bogus 1 }").is_err());
         assert!(parse("ui { theme \"minimal\" }").is_ok());
         assert!(parse("ui { theme \"high-contrast\" }").is_ok());
+    }
+
+    #[test]
+    fn parses_keybindings_status_window_options_and_modes() {
+        let config = parse(
+            r#"
+            ui {
+                status {
+                    position "bottom"
+                    max-windows 6
+                    compact #true
+                    labels { window-running "!" }
+                }
+                modes {
+                    leader "LEAD"
+                    command "CMD"
+                    visual "VIS"
+                    copy "CPY"
+                    resize "RSZ"
+                    session-select "SESS"
+                    window-select "WIN"
+                }
+                keybindings {
+                    manager "M"
+                    timeout-ms 600
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.ui.status.max_windows, 6);
+        assert!(config.ui.status.compact);
+        assert_eq!(config.ui.status.labels.window_running, "!");
+        assert_eq!(config.ui.modes.leader, "LEAD");
+        assert_eq!(config.ui.modes.command, "CMD");
+        assert_eq!(config.ui.modes.visual, "VIS");
+        assert_eq!(config.ui.modes.copy, "CPY");
+        assert_eq!(config.ui.modes.resize, "RSZ");
+        assert_eq!(config.ui.modes.session_select, "SESS");
+        assert_eq!(config.ui.modes.window_select, "WIN");
+        assert_eq!(config.ui.keybindings.manager, 'M');
+        assert_eq!(config.ui.keybindings.timeout_ms, 600);
+        assert_eq!(
+            config.ui.get_value("keybindings.manager"),
+            Some("M".to_owned())
+        );
+        assert_eq!(
+            config.ui.get_value("keybindings.timeout-ms"),
+            Some("600".to_owned())
+        );
+        assert_eq!(
+            config.ui.get_value("status.max-windows"),
+            Some("6".to_owned())
+        );
+
+        let shown = show_config(&config);
+        let reparsed = parse(&shown).expect("shown config parses");
+        assert_eq!(config, reparsed);
+    }
+
+    #[test]
+    fn rejects_invalid_keybindings() {
+        let duplicate = parse("ui { keybindings { manager \"x\" } }")
+            .unwrap_err()
+            .to_string();
+        assert!(duplicate.contains("duplicate key 'x'"), "{duplicate}");
+        assert!(parse("ui { keybindings { manager \"mm\" } }").is_err());
+        assert!(parse("ui { keybindings { manager \" \" } }").is_err());
+        assert!(parse("ui { keybindings { manager \"\" } }").is_err());
+        assert!(parse("ui { keybindings { timeout-ms 10 } }").is_err());
+        assert!(parse("ui { keybindings { bogus \"k\" } }").is_err());
+        assert!(parse("ui { status { max-windows 0 } }").is_err());
+        assert!(parse("ui { status { max-windows 99 } }").is_err());
+        assert!(parse("ui { status { compact #true } }").is_ok());
+    }
+
+    #[test]
+    fn default_theme_inherits_terminal_background() {
+        let palette = UiConfig::default().theme.resolve();
+        assert_eq!(palette.background, ColorSpec::Default);
+        assert_eq!(palette.foreground, ColorSpec::Default);
+        assert_eq!(palette.status_background, ColorSpec::Default);
+        assert_eq!(palette.panel_background, ColorSpec::Default);
     }
 
     #[test]
