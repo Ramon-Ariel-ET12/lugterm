@@ -603,6 +603,11 @@ impl ServerState {
                 let result = self.engine.pane_mark(target.as_deref());
                 self.finish(result)
             }
+            Request::PaneSelect { target } => {
+                let result = self.engine.pane_select(target.as_deref());
+                self.finish(result)
+            }
+            Request::ManagerState => RpcResult::Ok(self.engine.manager_state()),
             Request::BufferList => {
                 let result = self.engine.buffer_list();
                 self.finish_without_dirty(result)
@@ -642,7 +647,8 @@ impl ServerState {
             Request::HookTest { event } => self.handle_hook_test(&event).await,
             Request::ReloadConfig => match config::load(self.config_override.as_deref()) {
                 Ok((config, path)) => {
-                    let response = self.engine.reload_config(config, &path);
+                    let (response, effects) = self.engine.reload_config(config, &path);
+                    self.execute_effects(effects);
                     self.config_path = path;
                     self.mark_all_attached_dirty();
                     RpcResult::Ok(response)

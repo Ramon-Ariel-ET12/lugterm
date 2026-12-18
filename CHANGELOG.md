@@ -6,6 +6,8 @@ All notable changes to Lugterm are documented here.
 
 ### Changed
 
+- The default attach leader key is now `Alt+Space` (`leader "M-space"`).
+  `C-b` and other C-/M-letter or space leaders remain configurable.
 - Simplified the CLI to standard Clap help and a single command definition.
   Removed the custom `commands`, `help` registry, `man`, planned-command
   machinery, and redundant global flags. Commands are now fully operational
@@ -15,6 +17,34 @@ All notable changes to Lugterm are documented here.
   subcommand.
 
 ### Added
+
+- Modern TUI redesign and customizable visual system:
+  - Card-based panes with rounded/square/minimal/hidden borders, responsive
+    contextual headers (focus indicator, title priority, configurable fields,
+    ellipsis truncation), marked/zoom badges, and compact borderless fallback.
+  - Minimal bottom status bar (configurable top/hidden) with mode, session,
+    window, activity, pane-count, connection, and leader components; configurable
+    ordering, labels/icons, separator, colors, and narrow-terminal behavior.
+  - Theme presets (default/minimal/dark/light/high-contrast), per-property color
+    overrides, named/ANSI/hex colors, truecolor/256/16/mono fallbacks, and live
+    reload via `server reload`.
+  - OS-backed process activity (`IDLE`/`RUNNING`/`UNKNOWN` plus model support for
+    exit/error/waiting/busy) and configurable exact-name agent rules.
+  - Scrollable keyboard-shortcut help overlay opened with leader+`?`
+    (`LUGTERM HELP`), listing workspace and manager shortcuts with the
+    configured leader, scrollable on compact terminals, owning focus while open.
+  - Floating **Lugterm Manager** (`prefix m`): Sessions, Windows, Panes, Actions;
+    ranked fuzzy search; prompts with validation; close confirmations; session/
+    window switching; pane focus/split/zoom/resize/close; window reordering;
+    quick actions; authoritative polling and selection recovery; focus ownership
+    and restoration; compact/tiny terminal fallbacks; error feedback.
+  - Runtime protocol additions: `ManagerState`/`PaneSelect` requests, manager DTOs,
+    pane activity/content-frame metadata, active window index, and snapshot UI
+    configuration.
+  - Config/CLI support for `ui { ... }` plus `config get ui.*` and validation
+    diagnostics.
+  - PTY manager test suite (`tests/tui.rs`), deterministic plain-text snapshots
+    (`tests/snapshots.rs`), and seeded manager/render stress coverage.
 
 - Full multiplexer runtime:
   - Async Unix-socket server with versioned framed JSON IPC, handshake,
@@ -30,9 +60,10 @@ All notable changes to Lugterm are documented here.
     windows (new/list/select/rename/close/reorder/move), panes (split/close/
     focus/swap/move/zoom/resize/list/capture/send text/stdin/keys/hide/show/
     mark), buffers (list/show/set/paste/delete).
-  - Interactive attach client with pane rendering, status bar, configurable
-    leader key, prefix keybindings, resize handling, multi-client smallest-size
-    policy, detach/reconnect, and terminal raw-mode restoration.
+  - Interactive attach client with card-based pane rendering, responsive status
+    bar, configurable leader key, prefix keybindings including manager open,
+    resize handling, multi-client smallest-size policy, detach/reconnect, and
+    terminal raw-mode restoration.
   - KDL configuration (`leader`, `shell`, `scrollback`, hooks) with strict
     validation and line/column diagnostics, `config path/show/get/validate`,
     and `server reload`.

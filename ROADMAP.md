@@ -49,35 +49,57 @@ Planned:
 
 Done:
 
-- Interactive attach client renders pane snapshots, status bar, window list,
-  cursor state, raw-mode terminal with restore on exit.
-- Prefix keybindings: detach, new window, next/prev window, split right/down,
-  focus directions/next/last, close pane, zoom toggle; configurable leader key.
+- Modern minimal card-based visual system: bordered panes, responsive headers
+  (focus indicator/title priority, configurable fields, ellipsis truncation),
+  focused/unfocused styling, marked/zoom badges, minimal/square/hidden borders,
+  and compact borderless fallback for tiny panes.
+- Status bar (bottom default, configurable top/hidden): mode indicator,
+  session/window/pane context, activity/pane counts/connection state,
+  configurable components, ordering, icons/labels, separator, colors, and
+  narrow-terminal dropping.
+- Theme presets (default/minimal/dark/light/high-contrast) with per-property
+  overrides, truecolor/256/16/mono fallbacks, and live config reload.
+- OS-backed process/activity inspection and configurable agent name rules
+  independent of rendering.
+- Floating Lugterm Manager (leader `m`): Sessions, Windows, Panes, Actions;
+  ranked fuzzy search; create/rename/close with prompts and confirmations;
+  switch session/window/focus pane; split/zoom/resize/close; window reorder;
+  quick actions; authoritative polling/selection recovery; focus ownership and
+  restoration; resize/compact/fallback rendering; failure notices.
+- Prefix keybindings: detach, manager, new window, next/prev window, split
+  right/down, focus directions/next/last, close pane, zoom toggle; configurable
+  leader key.
 - Resize handling, multi-client smallest-size policy, reconnection.
 
 Planned:
 
-- Full Ratatui widget system, themes, pane frames/borders, mouse support.
-- Configurable modal keybinding tables, named tables, inheritance/overrides,
-  context conditions, conflict detection, command chaining, which-key,
-  command palette, copy-mode UI.
+- Mouse support, pane borders/theme beyond current cell renderer (for example a
+  full widget framework if needed), configurable manager/modal keybinding
+  tables, context conditions, conflict detection, command chaining, which-key,
+  command palette, copy/visual mode and clipboard, status format templates and
+  refresh intervals.
 
 ## Phase 4 — Layouts and configuration — Partial
 
 Done:
 
 - KDL configuration with strict validation and line/column diagnostics for
-  `leader`, `shell`, `scrollback`, and event hooks.
+  `leader`, `shell`, `scrollback`, event hooks, and `ui { ... }`.
+- Pane card/header fields, border styles, symbols, mode labels, status bar
+  position/components/labels/separator, manager geometry/border/backdrop,
+  activity rules, theme presets/colors, and config get/show/validate.
 - `config path/show/get/validate`, runtime `server reload` applying leader,
-  shell, hooks (scrollback for new panes).
+  shell, hooks (scrollback for new panes), UI theme/status/borders, and pane
+  content size recomputation without dropping sessions.
 
 Planned:
 
 - Declarative KDL layout files (tabs, nested splits, floating/stacked panes,
   initial commands, templates, parameters, project layouts, layout CLI load/
   replace/export).
-- Scoped options (project/session/window/pane), imports, variables, keybinding
-  and theme configuration, plugin declarations.
+- Scoped options (project/session/window/pane), imports, variables, configurable
+  keybinding tables, status format templates/refresh intervals, plugin
+  declarations.
 
 ## Phase 5 — CLI and automation — Partial
 
@@ -105,12 +127,16 @@ Done:
 - Session export/import round trip, session groups, multi-client attach and
   resize policy, hide/show, zoom, swap/move across windows, marked panes,
   reconnection after detach, process/group cleanup.
+- Process/agent activity inspection, floating manager control surface with
+  external state synchronization and failure recovery, responsive themes/status
+  customization.
 
 Planned:
 
-- Sync input across pane groups, activity/silence/content monitoring,
-  advanced status formats, search history and regex copy mode, automatic
-  session resurrection, advanced window grouping.
+- Sync input across pane groups, silence/content monitoring and explicit
+  agent waiting/busy integrations, advanced status formats/refresh intervals,
+  search history and regex copy mode, automatic session resurrection, advanced
+  window grouping.
 
 ## Phase 7 — Rust plugin ecosystem — Partial
 

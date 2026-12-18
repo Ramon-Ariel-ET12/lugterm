@@ -1,0 +1,24 @@
+─ ● 1 · editor · hx · RUNNING ─────────── ○ 2 · tests · IDLE ───────────────────
+ $ hx src/main.rs                        $ cargo test
+
+   fn main() {                           running 14 tests
+       println!("lugterm");              test result: ok.
+   }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ NORMAL │ development                                     2 panes │ ● connected

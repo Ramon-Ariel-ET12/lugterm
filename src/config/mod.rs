@@ -1,6 +1,13 @@
 //! KDL configuration loading, validation, and effective values.
 
 pub mod paths;
+pub mod ui;
+
+pub use ui::{
+    ActivityConfig, AgentRule, BorderStyle, ColorSpec, HeaderField, ManagerConfig, ModeLabels,
+    PaneUiConfig, StatusComponent, StatusConfig, StatusLabels, StatusPosition, SymbolsConfig,
+    ThemeConfig, ThemePalette, ThemePreset, UiConfig,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +29,7 @@ pub struct ConfigHook {
 /// Effective application configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
-    /// Leader key prefix (for example `C-b`).
+    /// Leader key prefix (for example `M-space` or `C-b`).
     pub leader: String,
     /// Shell used for new panes.
     pub shell: String,
@@ -30,15 +37,18 @@ pub struct Config {
     pub scrollback: usize,
     /// Configured hooks.
     pub hooks: Vec<ConfigHook>,
+    /// TUI appearance, status bar, manager, and activity configuration.
+    pub ui: UiConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            leader: "C-b".to_owned(),
+            leader: "M-space".to_owned(),
             shell: default_shell(),
             scrollback: 10_000,
             hooks: Vec::new(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -55,7 +65,7 @@ pub struct LeaderKey {
 }
 
 impl LeaderKey {
-    /// Parses a leader string such as `C-b`, `C-a`, or `M-x`.
+    /// Parses a leader string such as `M-space`, `C-b`, `C-a`, or `M-x`.
     pub fn parse(input: &str) -> Option<Self> {
         let mut rest = input.trim();
         let mut ctrl = false;
@@ -67,16 +77,17 @@ impl LeaderKey {
             alt = true;
             rest = value;
         }
-        let mut chars = rest.chars();
-        let ch = chars.next()?;
-        if chars.next().is_some() || !ch.is_ascii_alphanumeric() {
-            return None;
-        }
-        Some(Self {
-            ctrl,
-            alt,
-            ch: ch.to_ascii_lowercase(),
-        })
+        let ch = if rest.eq_ignore_ascii_case("space") {
+            ' '
+        } else {
+            let mut chars = rest.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() || !ch.is_ascii_alphanumeric() {
+                return None;
+            }
+            ch.to_ascii_lowercase()
+        };
+        Some(Self { ctrl, alt, ch })
     }
 }
 
@@ -167,7 +178,7 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, LugtermError> {
                         text,
                         path,
                         node,
-                        &format!("invalid leader '{value}' (expected e.g. \"C-b\")"),
+                        &format!("invalid leader '{value}' (expected e.g. \"M-space\")"),
                     )
                 })?;
                 config.leader = value;
@@ -289,6 +300,9 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, LugtermError> {
                     }
                 }
             }
+            "ui" => {
+                config.ui = ui::parse_ui(text, path, node)?;
+            }
             other => {
                 return Err(semantic_error(
                     text,
@@ -302,7 +316,7 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, LugtermError> {
     Ok(config)
 }
 
-fn positional_entries(node: &KdlNode) -> Vec<&kdl::KdlValue> {
+pub(crate) fn positional_entries(node: &KdlNode) -> Vec<&kdl::KdlValue> {
     node.entries()
         .iter()
         .filter(|entry| entry.name().is_none())
@@ -343,7 +357,12 @@ fn ensure_no_children(text: &str, path: &Path, node: &KdlNode) -> Result<(), Lug
     Ok(())
 }
 
-fn semantic_error(text: &str, path: &Path, node: &KdlNode, message: &str) -> LugtermError {
+pub(crate) fn semantic_error(
+    text: &str,
+    path: &Path,
+    node: &KdlNode,
+    message: &str,
+) -> LugtermError {
     let (line, column) = line_col(text, node.span().offset());
     LugtermError::Config(format!("{}:{line}:{column}: {message}", path.display()))
 }
@@ -372,8 +391,17 @@ pub fn get_value(config: &Config, key: &str) -> Result<String, LugtermError> {
         "shell" => Ok(config.shell.clone()),
         "scrollback" => Ok(config.scrollback.to_string()),
         "hooks" => Ok(serde_json::to_string(&config.hooks)?),
+        "ui" => Ok(serde_json::to_string(&config.ui)?),
+        key if key.starts_with("ui.") => {
+            let suffix = key.trim_start_matches("ui.");
+            config.ui.get_value(suffix).ok_or_else(|| {
+                LugtermError::InvalidInput(format!(
+                    "unknown configuration key '{key}' (run 'lugterm config show' for available keys)"
+                ))
+            })
+        }
         other => Err(LugtermError::InvalidInput(format!(
-            "unknown configuration key '{other}' (valid keys: leader, shell, scrollback, hooks)"
+            "unknown configuration key '{other}' (valid keys: leader, shell, scrollback, hooks, ui.*)"
         ))),
     }
 }
@@ -393,6 +421,7 @@ pub fn show_config(config: &Config) -> String {
         ));
     }
     out.push_str("}\n");
+    out.push_str(&config.ui.render_kdl());
     out
 }
 
@@ -407,7 +436,7 @@ mod tests {
     #[test]
     fn defaults_when_empty() {
         let config = parse("").unwrap();
-        assert_eq!(config.leader, "C-b");
+        assert_eq!(config.leader, "M-space");
         assert_eq!(config.scrollback, 10_000);
     }
 
@@ -457,7 +486,160 @@ mod tests {
     }
 
     #[test]
+    fn parses_full_ui_configuration_and_round_trips_show() {
+        let config = parse(
+            r##"
+            leader "C-a"
+            ui {
+                border "square"
+                header #true
+                header-fields "index" "title" "agent"
+                activity {
+                    enabled #true
+                    agents {
+                        agent "My Agent" "my-agent" "agent-bin"
+                    }
+                }
+                status {
+                    position "top"
+                    left "mode" "session"
+                    center "window-list"
+                    right "pane-count" "connection"
+                    separator "|"
+                    labels {
+                        connected "online"
+                        panes "panes"
+                    }
+                }
+                modes {
+                    normal "N"
+                    manager "M"
+                    search "S"
+                    prompt "P"
+                    confirm "C"
+                }
+                symbols {
+                    focused "*"
+                    unfocused "-"
+                    selected ">"
+                    header-separator " / "
+                    marked "!"
+                    zoomed "Z"
+                    active "+"
+                    inactive "~"
+                }
+                manager {
+                    width 80
+                    height 70
+                    border "minimal"
+                    backdrop #false
+                }
+                theme {
+                    preset "light"
+                    primary "#123456"
+                    border-focused "bright-blue"
+                }
+            }
+            "##,
+        )
+        .unwrap();
+        assert_eq!(config.ui.pane.border, BorderStyle::Square);
+        assert_eq!(
+            config.ui.pane.header_fields,
+            vec![HeaderField::Index, HeaderField::Title, HeaderField::Agent]
+        );
+        assert_eq!(config.ui.activity.agents.len(), 1);
+        assert_eq!(config.ui.activity.agents[0].name, "My Agent");
+        assert_eq!(config.ui.status.position, StatusPosition::Top);
+        assert_eq!(config.ui.status.separator, "|");
+        assert_eq!(config.ui.status.labels.connected, "online");
+        assert_eq!(config.ui.modes.normal, "N");
+        assert_eq!(config.ui.modes.help, "HELP");
+        assert_eq!(config.ui.symbols.focused, "*");
+        assert_eq!(config.ui.manager.width, 80);
+        assert_eq!(config.ui.manager.border, BorderStyle::Minimal);
+        assert!(!config.ui.manager.backdrop);
+        assert_eq!(config.ui.theme.preset, ThemePreset::Light);
+        assert_eq!(
+            config.ui.theme.primary,
+            Some(ColorSpec::Rgb(0x12, 0x34, 0x56))
+        );
+        assert_eq!(
+            config.ui.get_value("theme.border-focused"),
+            Some("ansi:12".to_owned())
+        );
+        assert_eq!(
+            config.ui.get_value("status.position"),
+            Some("top".to_owned())
+        );
+
+        let shown = show_config(&config);
+        assert!(shown.contains("ui {"), "{shown}");
+        assert!(shown.contains("preset \"light\""), "{shown}");
+        let reparsed = parse(&shown).expect("shown configuration should parse");
+        assert_eq!(config, reparsed);
+    }
+
+    #[test]
+    fn ui_configuration_is_backward_compatible_and_validated() {
+        let old = parse("leader \"C-a\"\nscrollback 100\n").unwrap();
+        assert_eq!(old.ui, UiConfig::default());
+        assert_eq!(
+            parse("ui { border \"diagonal\" }").unwrap_err().to_string(),
+            "test.kdl:1:6: unknown border style 'diagonal' (expected rounded, square, minimal, or hidden)"
+        );
+        let err = parse("ui {\n  status {\n    position \"sideways\"\n  }\n}")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("test.kdl:3:5"), "{err}");
+        assert!(err.contains("unknown status position"), "{err}");
+        assert!(parse("ui { theme { preset \"neon\" } }").is_err());
+        assert!(parse("ui { theme { primary \"#zzzzzz\" } }").is_err());
+        assert!(parse("ui { manager { width 10 } }").is_err());
+        assert!(parse("ui { header-fields \"title\" \"title\" }").is_err());
+        assert!(parse("ui { status { left \"mystery\" } }").is_err());
+        assert!(parse("ui { bogus 1 }").is_err());
+        assert!(parse("ui { theme \"minimal\" }").is_ok());
+        assert!(parse("ui { theme \"high-contrast\" }").is_ok());
+    }
+
+    #[test]
+    fn color_specs_parse_and_normalize() {
+        assert_eq!(ColorSpec::parse("default").unwrap(), ColorSpec::Default);
+        assert_eq!(ColorSpec::parse("Blue").unwrap(), ColorSpec::Ansi(4));
+        assert_eq!(
+            ColorSpec::parse("bright-white").unwrap(),
+            ColorSpec::Ansi(15)
+        );
+        assert_eq!(ColorSpec::parse("ansi:200").unwrap(), ColorSpec::Ansi(200));
+        assert_eq!(
+            ColorSpec::parse("#A1B2C3").unwrap(),
+            ColorSpec::Rgb(0xa1, 0xb2, 0xc3)
+        );
+        assert_eq!(ColorSpec::parse("#A1B2C3").unwrap().to_string(), "#a1b2c3");
+        assert!(ColorSpec::parse("ansi:256").is_err());
+        assert!(ColorSpec::parse("#123").is_err());
+        assert!(ColorSpec::parse("").is_err());
+    }
+
+    #[test]
     fn leader_parser_handles_modifiers() {
+        assert_eq!(
+            LeaderKey::parse("M-space"),
+            Some(LeaderKey {
+                ctrl: false,
+                alt: true,
+                ch: ' '
+            })
+        );
+        assert_eq!(
+            LeaderKey::parse("C-space"),
+            Some(LeaderKey {
+                ctrl: true,
+                alt: false,
+                ch: ' '
+            })
+        );
         assert_eq!(
             LeaderKey::parse("C-b"),
             Some(LeaderKey {

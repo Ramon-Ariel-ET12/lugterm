@@ -1,9 +1,10 @@
-//! Interactive attach client: renders pane snapshots and forwards input.
+//! Interactive attach client: modern TUI rendering, input forwarding, and manager.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -14,13 +15,21 @@ use crossterm::terminal::{
 use tokio::sync::mpsc;
 
 use crate::client::{self, ConnectionOptions};
-use crate::config::LeaderKey;
+use crate::config::{LeaderKey, UiConfig};
 use crate::error::LugtermError;
 use crate::ipc;
-use crate::layout::{Direction, FocusDirection};
-use crate::protocol::{ClientMessage, Request, ResponseData, RpcResult, ServerMessage, Snapshot};
+use crate::layout::{Direction, FocusDirection, PaneSize};
+use crate::protocol::{
+    ClientMessage, Request, ResponseData, RpcError, RpcResult, ServerMessage, Snapshot,
+};
+use crate::tui::help::{HelpOutcome, HelpOverlay, help_entries};
+use crate::tui::manager::{Manager, ManagerCommand, ManagerOutcome, NoticeKind};
+use crate::tui::render::{build_frame_with_help, help_visible_rows, status_visible};
+use crate::tui::theme::ColorMode;
 
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+const MANAGER_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const MANAGER_REQUEST_THROTTLE: Duration = Duration::from_millis(120);
 
 struct TerminalGuard;
 
@@ -43,6 +52,13 @@ impl Drop for TerminalGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+enum PendingKind {
+    ManagerState,
+    Action { label: String },
+    Silent,
+}
+
 /// Attaches to a Lugterm session interactively.
 pub async fn attach(
     socket_override: Option<&Path>,
@@ -52,10 +68,16 @@ pub async fn attach(
     let options = ConnectionOptions::new(socket_override, config_override, true)?;
     let mut stream = client::connect(&options).await?;
     let (cols, rows) = crossterm::terminal::size()?;
+    let default_visible = status_visible(&UiConfig::default(), cols, rows);
+    let initial_rows = if default_visible {
+        rows.max(1)
+    } else {
+        rows.saturating_add(1)
+    };
     let attach_request = Request::SessionAttach {
         target,
-        cols,
-        rows,
+        cols: cols.max(1),
+        rows: initial_rows,
         label: None,
     };
     ipc::write_frame(
@@ -68,10 +90,9 @@ pub async fn attach(
     .await?;
 
     let mut initial_snapshot = None;
-    let attached_session;
     loop {
         let message = tokio::time::timeout(
-            READ_TIMEOUT,
+            ATTACH_TIMEOUT,
             ipc::read_frame::<_, ServerMessage>(&mut stream),
         )
         .await
@@ -79,11 +100,8 @@ pub async fn attach(
         match message {
             Some(ServerMessage::Response {
                 id: 1,
-                result: RpcResult::Ok(ResponseData::Attached { session, .. }),
-            }) => {
-                attached_session = session;
-                break;
-            }
+                result: RpcResult::Ok(ResponseData::Attached { .. }),
+            }) => break,
             Some(ServerMessage::Response {
                 id: 1,
                 result: RpcResult::Error(err),
@@ -107,6 +125,29 @@ pub async fn attach(
     }
 
     let (mut reader, mut writer) = stream.into_split();
+    // Read frames in a dedicated task so UI events or the manager poll timer can
+    // never cancel a partially-read frame on the stream.
+    let (frame_tx, mut frame_rx) =
+        mpsc::unbounded_channel::<Result<Option<ServerMessage>, String>>();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match ipc::read_frame::<_, ServerMessage>(&mut reader).await {
+                Ok(Some(message)) => {
+                    if frame_tx.send(Ok(Some(message))).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = frame_tx.send(Ok(None));
+                    break;
+                }
+                Err(err) => {
+                    let _ = frame_tx.send(Err(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
     let guard = TerminalGuard::enter()?;
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let _event_thread = thread::Builder::new()
@@ -128,85 +169,375 @@ pub async fn attach(
             }
         });
 
+    let color_mode = ColorMode::detect();
     let mut next_id = 2u64;
     let mut snapshot = initial_snapshot;
-    let mut terminal_cols = cols;
-    let mut terminal_rows = rows;
-    let mut prefix_pending = false;
-    let mut should_detach = false;
-
+    let mut terminal_cols = cols.max(1);
+    let mut terminal_rows = rows.max(1);
+    let mut advertised = (terminal_cols, initial_rows);
+    let mut manager = Manager::new();
+    let mut help = HelpOverlay::new();
     if let Some(current) = &snapshot {
-        render(current, terminal_cols, terminal_rows)?;
-    } else {
-        let mut stdout = io::stdout();
-        queue!(
-            stdout,
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
-        )?;
-        stdout.flush()?;
+        manager.set_context(
+            Some(current.session_id.clone()),
+            current.active_pane.clone(),
+        );
     }
+    let mut pending: BTreeMap<u64, PendingKind> = BTreeMap::new();
+    let mut manager_state_in_flight: Option<u64> = None;
+    let mut last_manager_request = Instant::now() - MANAGER_POLL_INTERVAL;
+    let mut prefix_pending = false;
+    let mut manager_tick = tokio::time::interval(MANAGER_POLL_INTERVAL);
+    manager_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let initial_sync = sync_client_size(
+        &mut writer,
+        &mut next_id,
+        &mut pending,
+        snapshot.as_ref(),
+        terminal_cols,
+        terminal_rows,
+        &mut advertised,
+    )
+    .await;
+    if let Err(err) = initial_sync {
+        tracing::debug!(%err, "failed to sync initial client size");
+    }
+    render_frame(
+        snapshot.as_ref(),
+        &manager,
+        &help,
+        terminal_cols,
+        terminal_rows,
+        color_mode,
+        true,
+        true,
+    )?;
 
     loop {
         tokio::select! {
-            frame = tokio::time::timeout(READ_TIMEOUT, ipc::read_frame::<_, ServerMessage>(&mut reader)) => {
+            frame = frame_rx.recv() => {
                 match frame {
-                    Ok(Ok(Some(ServerMessage::Update { snapshot: next }))) => {
-                        render(&next, terminal_cols, terminal_rows)?;
+                    Some(Ok(Some(ServerMessage::Update { snapshot: next }))) => {
+                        manager.set_context(
+                            Some(next.session_id.clone()),
+                            next.active_pane.clone(),
+                        );
                         snapshot = Some(next);
+                        if let Err(err) = sync_client_size(
+                            &mut writer,
+                            &mut next_id,
+                            &mut pending,
+                            snapshot.as_ref(),
+                            terminal_cols,
+                            terminal_rows,
+                            &mut advertised,
+                        ).await {
+                            tracing::debug!(%err, "failed to send client resize");
+                            break;
+                        }
+                        if manager.is_open()
+                            && manager_state_in_flight.is_none()
+                            && last_manager_request.elapsed() >= MANAGER_REQUEST_THROTTLE
+                        {
+                            match request_manager_state(
+                                &mut writer,
+                                &mut next_id,
+                                &mut pending,
+                                &mut manager_state_in_flight,
+                            ).await {
+                                Ok(()) => last_manager_request = Instant::now(),
+                                Err(err) => {
+                                    tracing::debug!(%err, "manager refresh failed");
+                                    break;
+                                }
+                            }
+                        }
+                        if let Err(err) = render_frame(
+                            snapshot.as_ref(),
+                            &manager,
+                            &help,
+                            terminal_cols,
+                            terminal_rows,
+                            color_mode,
+                            false,
+                            true,
+                        ) {
+                            tracing::debug!(%err, "render failed");
+                            break;
+                        }
                     }
-                    Ok(Ok(Some(ServerMessage::Response { .. }))) => {}
-                    Ok(Ok(Some(ServerMessage::Closed { reason }))) => {
+                    Some(Ok(Some(ServerMessage::Response { id, result }))) => {
+                        handle_response(
+                            id,
+                            result,
+                            &mut manager,
+                            &mut pending,
+                            &mut manager_state_in_flight,
+                            &mut writer,
+                            &mut next_id,
+                            &mut last_manager_request,
+                        ).await;
+                        if let Err(err) = render_frame(
+                            snapshot.as_ref(),
+                            &manager,
+                            &help,
+                            terminal_cols,
+                            terminal_rows,
+                            color_mode,
+                            false,
+                            true,
+                        ) {
+                            tracing::debug!(%err, "render failed");
+                            break;
+                        }
+                    }
+                    Some(Ok(Some(ServerMessage::Closed { reason }))) => {
                         tracing::debug!(%reason, "detached by server");
                         break;
                     }
-                    Ok(Ok(Some(_))) => {}
-                    Ok(Ok(None)) => break,
-                    Ok(Err(_)) => break,
-                    Err(_) => continue,
+                    Some(Ok(Some(_))) => {}
+                    Some(Ok(None)) => break,
+                    Some(Err(err)) => {
+                        tracing::debug!(%err, "connection read failed");
+                        break;
+                    }
+                    None => break,
                 }
             }
             Some(event) = event_rx.recv() => {
                 match event {
                     Event::Resize(cols, rows) => {
-                        terminal_cols = cols;
-                        terminal_rows = rows;
-                        send_request(
+                        terminal_cols = cols.max(1);
+                        terminal_rows = rows.max(1);
+                        if sync_client_size(
                             &mut writer,
                             &mut next_id,
-                            Request::ClientResize { cols, rows },
-                        )
-                        .await?;
-                        if let Some(current) = &snapshot {
-                            render(current, terminal_cols, terminal_rows)?;
+                            &mut pending,
+                            snapshot.as_ref(),
+                            terminal_cols,
+                            terminal_rows,
+                            &mut advertised,
+                        ).await.is_err() {
+                            break;
+                        }
+                        if render_frame(
+                            snapshot.as_ref(),
+                            &manager,
+                            &help,
+                            terminal_cols,
+                            terminal_rows,
+                            color_mode,
+                            true,
+                            true,
+                        ).is_err() {
+                            break;
+                        }
+                    }
+                    Event::Paste(text) => {
+                        if help.is_open() {
+                            continue;
+                        }
+                        if manager.is_open() {
+                            manager.handle_paste(&text);
+                            if render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if send_request(
+                            &mut writer,
+                            &mut next_id,
+                            &mut pending,
+                            PendingKind::Silent,
+                            Request::ClientInput { data: text.into_bytes() },
+                        ).await.is_err() {
+                            break;
                         }
                     }
                     Event::Key(key) => {
                         if key.kind == KeyEventKind::Release {
                             continue;
                         }
+                        if help.is_open() {
+                            let leader = snapshot
+                                .as_ref()
+                                .and_then(|snap| LeaderKey::parse(&snap.leader))
+                                .unwrap_or(LeaderKey { ctrl: false, alt: true, ch: ' ' });
+                            if !prefix_pending && leader_matches(leader, &key) {
+                                prefix_pending = true;
+                                continue;
+                            }
+                            let leader_raw = snapshot
+                                .as_ref()
+                                .map(|snap| snap.leader.clone())
+                                .unwrap_or_else(|| "M-space".to_owned());
+                            if prefix_pending {
+                                prefix_pending = false;
+                                if matches!(key.code, KeyCode::Char('?')) {
+                                    help.close();
+                                }
+                                if render_frame(
+                                    snapshot.as_ref(),
+                                    &manager,
+                                    &help,
+                                    terminal_cols,
+                                    terminal_rows,
+                                    color_mode,
+                                    false,
+                                    true,
+                                ).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let default_ui = UiConfig::default();
+                            let ui = snapshot
+                                .as_ref()
+                                .map(|snap| snap.ui.as_ref())
+                                .unwrap_or(&default_ui);
+                            let visible = help_visible_rows(
+                                terminal_cols,
+                                terminal_rows,
+                                ui,
+                            );
+                            let total = help_entries(&leader_raw).len();
+                            if help.handle_key(&key, visible, total) == HelpOutcome::Close {
+                                help.close();
+                            }
+                            if render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if manager.is_open() {
+                            match manager.handle_key(&key) {
+                                ManagerOutcome::None => {}
+                                ManagerOutcome::Command(command) => {
+                                    if let Err(err) = execute_manager_command(
+                                        command,
+                                        &mut manager,
+                                        &mut writer,
+                                        &mut next_id,
+                                        &mut pending,
+                                        &mut manager_state_in_flight,
+                                        snapshot.as_ref(),
+                                        advertised,
+                                        &mut last_manager_request,
+                                    ).await {
+                                        tracing::debug!(%err, "manager command failed");
+                                        break;
+                                    }
+                                }
+                            }
+                            if render_frame(
+                                snapshot.as_ref(),
+                                &manager,
+                                &help,
+                                terminal_cols,
+                                terminal_rows,
+                                color_mode,
+                                false,
+                                true,
+                            ).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         let leader = snapshot
                             .as_ref()
                             .and_then(|snap| LeaderKey::parse(&snap.leader))
-                            .unwrap_or(LeaderKey { ctrl: true, alt: false, ch: 'b' });
+                            .unwrap_or(LeaderKey { ctrl: false, alt: true, ch: ' ' });
                         if !prefix_pending && leader_matches(leader, &key) {
                             prefix_pending = true;
                             continue;
                         }
                         if prefix_pending {
                             prefix_pending = false;
-                            if let Some(action) = prefix_action(&key, &attached_session) {
-                                match action {
-                                    AttachAction::Detach => {
-                                        send_request(&mut writer, &mut next_id, Request::ClientDetach).await?;
-                                        should_detach = true;
+                            match prefix_action(&key, snapshot.as_ref()) {
+                                Some(AttachAction::Detach) => {
+                                    if send_request(
+                                        &mut writer,
+                                        &mut next_id,
+                                        &mut pending,
+                                        PendingKind::Silent,
+                                        Request::ClientDetach,
+                                    ).await.is_err() {
+                                        break;
                                     }
-                                    AttachAction::Request(request) => {
-                                        send_request(&mut writer, &mut next_id, request).await?;
-                                    }
-                                }
-                                if should_detach {
                                     break;
                                 }
+                                Some(AttachAction::OpenManager) => {
+                                    manager.open();
+                                    manager_state_in_flight = None;
+                                    if let Err(err) = request_manager_state(
+                                        &mut writer,
+                                        &mut next_id,
+                                        &mut pending,
+                                        &mut manager_state_in_flight,
+                                    ).await {
+                                        tracing::debug!(%err, "manager open failed");
+                                        break;
+                                    }
+                                    last_manager_request = Instant::now();
+                                    if render_frame(
+                                        snapshot.as_ref(),
+                                        &manager,
+                                        &help,
+                                        terminal_cols,
+                                        terminal_rows,
+                                        color_mode,
+                                        false,
+                                        true,
+                                    ).is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(AttachAction::OpenHelp) => {
+                                    help.open();
+                                    if render_frame(
+                                        snapshot.as_ref(),
+                                        &manager,
+                                        &help,
+                                        terminal_cols,
+                                        terminal_rows,
+                                        color_mode,
+                                        false,
+                                        true,
+                                    ).is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(AttachAction::Request(request)) => {
+                                    if send_request(
+                                        &mut writer,
+                                        &mut next_id,
+                                        &mut pending,
+                                        PendingKind::Silent,
+                                        request,
+                                    ).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => {}
                             }
                             continue;
                         }
@@ -220,51 +551,629 @@ pub async fn attach(
                             })
                             .unwrap_or(false);
                         let bytes = encode_key(&key, app_cursor);
-                        if !bytes.is_empty() {
-                            send_request(
+                        if !bytes.is_empty()
+                            && send_request(
                                 &mut writer,
                                 &mut next_id,
+                                &mut pending,
+                                PendingKind::Silent,
                                 Request::ClientInput { data: bytes },
-                            )
-                            .await?;
+                            ).await.is_err()
+                        {
+                            break;
                         }
-                    }
-                    Event::Paste(text) => {
-                        send_request(
-                            &mut writer,
-                            &mut next_id,
-                            Request::ClientInput { data: text.into_bytes() },
-                        )
-                        .await?;
                     }
                     _ => {}
                 }
             }
+            _ = manager_tick.tick() => {
+                if manager.is_open()
+                    && manager_state_in_flight.is_none()
+                    && last_manager_request.elapsed() >= MANAGER_REQUEST_THROTTLE
+                {
+                    match request_manager_state(
+                        &mut writer,
+                        &mut next_id,
+                        &mut pending,
+                        &mut manager_state_in_flight,
+                    ).await {
+                        Ok(()) => last_manager_request = Instant::now(),
+                        Err(err) => {
+                            tracing::debug!(%err, "manager refresh failed");
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
+    reader_task.abort();
     drop(guard);
     Ok(0)
+}
+
+async fn request_manager_state(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    next_id: &mut u64,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    in_flight: &mut Option<u64>,
+) -> Result<(), LugtermError> {
+    if in_flight.is_some() {
+        return Ok(());
+    }
+    let id = send_request(
+        writer,
+        next_id,
+        pending,
+        PendingKind::ManagerState,
+        Request::ManagerState,
+    )
+    .await?;
+    *in_flight = Some(id);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_response(
+    id: u64,
+    result: RpcResult,
+    manager: &mut Manager,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    manager_state_in_flight: &mut Option<u64>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    next_id: &mut u64,
+    last_manager_request: &mut Instant,
+) {
+    let Some(kind) = pending.remove(&id) else {
+        return;
+    };
+    let mut should_refresh = false;
+    match kind {
+        PendingKind::ManagerState => {
+            if *manager_state_in_flight == Some(id) {
+                *manager_state_in_flight = None;
+            }
+            match result {
+                RpcResult::Ok(ResponseData::ManagerState { sessions }) => {
+                    manager.set_state(sessions);
+                }
+                RpcResult::Ok(_) => {}
+                RpcResult::Error(err) => {
+                    if manager.is_open() {
+                        manager.set_notice(NoticeKind::Error, err.message);
+                    }
+                }
+            }
+        }
+        PendingKind::Action { label } => {
+            should_refresh = true;
+            match result {
+                RpcResult::Ok(_) => {
+                    if manager.is_open() {
+                        manager.set_notice(NoticeKind::Info, label);
+                    }
+                }
+                RpcResult::Error(err) => {
+                    if manager.is_open() {
+                        manager.set_notice(NoticeKind::Error, error_text(&err));
+                    }
+                }
+            }
+        }
+        PendingKind::Silent => {
+            if let RpcResult::Error(err) = result {
+                tracing::debug!(message = %err.message, "request failed");
+            }
+        }
+    }
+    if should_refresh
+        && manager.is_open()
+        && manager_state_in_flight.is_none()
+        && request_manager_state(writer, next_id, pending, manager_state_in_flight)
+            .await
+            .is_ok()
+    {
+        *last_manager_request = Instant::now();
+    }
+}
+
+fn error_text(err: &RpcError) -> String {
+    match &err.hint {
+        Some(hint) => format!("{} ({hint})", err.message),
+        None => err.message.clone(),
+    }
 }
 
 async fn send_request(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     next_id: &mut u64,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    kind: PendingKind,
     request: Request,
-) -> Result<(), LugtermError> {
+) -> Result<u64, LugtermError> {
     let id = *next_id;
     *next_id += 1;
-    ipc::write_frame(writer, &ClientMessage::Request { id, request }).await
+    pending.insert(id, kind);
+    ipc::write_frame(writer, &ClientMessage::Request { id, request }).await?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_manager_command(
+    command: ManagerCommand,
+    manager: &mut Manager,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    next_id: &mut u64,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    manager_state_in_flight: &mut Option<u64>,
+    snapshot: Option<&Snapshot>,
+    advertised: (u16, u16),
+    last_manager_request: &mut Instant,
+) -> Result<(), LugtermError> {
+    let label = command_label(&command);
+    let current_session = snapshot.map(|snap| snap.session_id.clone());
+    match command {
+        ManagerCommand::CloseManager => {
+            manager.close();
+            return Ok(());
+        }
+        ManagerCommand::Refresh => {
+            manager.set_notice(NoticeKind::Info, label);
+            *manager_state_in_flight = None;
+            request_manager_state(writer, next_id, pending, manager_state_in_flight).await?;
+            *last_manager_request = Instant::now();
+            return Ok(());
+        }
+        ManagerCommand::NewSession { name } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::SessionNew {
+                    name: Some(name),
+                    cwd: None,
+                    command: None,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::NewWindow { session, name } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::WindowNew {
+                    target: Some(session_target(&session)),
+                    name,
+                    cwd: None,
+                    command: None,
+                    index: None,
+                    no_focus: false,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::SwitchSession { target } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::SessionAttach {
+                    target: Some(session_target(&target)),
+                    cols: advertised.0,
+                    rows: advertised.1,
+                    label: None,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::RenameSession { target, name } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::SessionRename {
+                    target: Some(session_target(&target)),
+                    name,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::CloseSession { target } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::SessionClose {
+                    targets: vec![session_target(&target)],
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::SelectWindow { session, window } => {
+            if current_session.as_deref() != Some(session.as_str()) {
+                send_action(
+                    writer,
+                    next_id,
+                    pending,
+                    &label,
+                    Request::SessionAttach {
+                        target: Some(session_target(&session)),
+                        cols: advertised.0,
+                        rows: advertised.1,
+                        label: None,
+                    },
+                )
+                .await?;
+            }
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::WindowSelect {
+                    session: Some(session_target(&session)),
+                    selection: window_target(&window),
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::RenameWindow { target, name } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::WindowRename {
+                    target: Some(window_target(&target)),
+                    name,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::CloseWindow { target } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::WindowClose {
+                    target: None,
+                    targets: vec![window_target(&target)],
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::ReorderWindowBefore { target, before } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::WindowReorder {
+                    target: Some(window_target(&target)),
+                    index: None,
+                    before: Some(window_target(&before)),
+                    after: None,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::ReorderWindowAfter { target, after } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::WindowReorder {
+                    target: Some(window_target(&target)),
+                    index: None,
+                    before: None,
+                    after: Some(window_target(&after)),
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::SplitPane { target, direction } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::PaneSplit {
+                    target: Some(pane_target(&target)),
+                    direction,
+                    size: None,
+                    cwd: None,
+                    command: None,
+                    no_focus: false,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::FocusPane {
+            session,
+            window,
+            target,
+        } => {
+            if current_session.as_deref() != Some(session.as_str()) {
+                send_action(
+                    writer,
+                    next_id,
+                    pending,
+                    &label,
+                    Request::SessionAttach {
+                        target: Some(session_target(&session)),
+                        cols: advertised.0,
+                        rows: advertised.1,
+                        label: None,
+                    },
+                )
+                .await?;
+            }
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::WindowSelect {
+                    session: Some(session_target(&session)),
+                    selection: window_target(&window),
+                },
+            )
+            .await?;
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::PaneSelect {
+                    target: Some(pane_target(&target)),
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::FocusRelative { target, direction } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::PaneFocus {
+                    target: target.as_deref().map(pane_target),
+                    direction,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::ClosePane { target } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::PaneClose {
+                    target: None,
+                    targets: vec![pane_target(&target)],
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::ZoomPane { target, mode } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::PaneZoom {
+                    target: Some(pane_target(&target)),
+                    mode,
+                },
+            )
+            .await?;
+        }
+        ManagerCommand::ResizePane { target, grow } => {
+            send_action(
+                writer,
+                next_id,
+                pending,
+                &label,
+                Request::PaneResize {
+                    target: Some(pane_target(&target)),
+                    grow,
+                    direction: Direction::Right,
+                    amount: PaneSize::Percent(5),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_action(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    next_id: &mut u64,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    label: &str,
+    request: Request,
+) -> Result<(), LugtermError> {
+    send_request(
+        writer,
+        next_id,
+        pending,
+        PendingKind::Action {
+            label: label.to_owned(),
+        },
+        request,
+    )
+    .await?;
+    Ok(())
+}
+
+fn command_label(command: &ManagerCommand) -> String {
+    match command {
+        ManagerCommand::NewSession { .. } => "Session created".to_owned(),
+        ManagerCommand::NewWindow { .. } => "Window created".to_owned(),
+        ManagerCommand::SwitchSession { .. } => "Switched session".to_owned(),
+        ManagerCommand::RenameSession { .. } => "Session renamed".to_owned(),
+        ManagerCommand::CloseSession { .. } => "Session closed".to_owned(),
+        ManagerCommand::SelectWindow { .. } => "Window selected".to_owned(),
+        ManagerCommand::RenameWindow { .. } => "Window renamed".to_owned(),
+        ManagerCommand::CloseWindow { .. } => "Window closed".to_owned(),
+        ManagerCommand::ReorderWindowBefore { .. } | ManagerCommand::ReorderWindowAfter { .. } => {
+            "Window reordered".to_owned()
+        }
+        ManagerCommand::SplitPane { direction, .. } => match direction {
+            Direction::Down | Direction::Up => "Pane split down".to_owned(),
+            Direction::Left | Direction::Right => "Pane split right".to_owned(),
+        },
+        ManagerCommand::FocusPane { .. } => "Pane focused".to_owned(),
+        ManagerCommand::FocusRelative { .. } => "Pane focus moved".to_owned(),
+        ManagerCommand::ClosePane { .. } => "Pane closed".to_owned(),
+        ManagerCommand::ZoomPane { .. } => "Pane zoom toggled".to_owned(),
+        ManagerCommand::ResizePane { grow, .. } => {
+            if *grow {
+                "Pane grown".to_owned()
+            } else {
+                "Pane shrunk".to_owned()
+            }
+        }
+        ManagerCommand::Refresh => "State refreshed".to_owned(),
+        ManagerCommand::CloseManager => "Manager closed".to_owned(),
+    }
+}
+
+fn session_target(id: &str) -> String {
+    id.to_owned()
+}
+
+fn window_target(id: &str) -> String {
+    if id.starts_with('@') {
+        return id.to_owned();
+    }
+    let raw = id.strip_prefix('w').unwrap_or(id);
+    format!("@{raw}")
+}
+
+fn pane_target(id: &str) -> String {
+    if id.starts_with('%') {
+        return id.to_owned();
+    }
+    let raw = id.strip_prefix('p').unwrap_or(id);
+    format!("%{raw}")
+}
+
+async fn sync_client_size(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    next_id: &mut u64,
+    pending: &mut BTreeMap<u64, PendingKind>,
+    snapshot: Option<&Snapshot>,
+    cols: u16,
+    rows: u16,
+    advertised: &mut (u16, u16),
+) -> Result<(), LugtermError> {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let visible = match snapshot {
+        Some(snapshot) => status_visible(&snapshot.ui, cols, rows),
+        None => status_visible(&UiConfig::default(), cols, rows),
+    };
+    let send_rows = if visible {
+        rows
+    } else {
+        rows.saturating_add(1)
+    };
+    let desired = (cols, send_rows);
+    if *advertised == desired {
+        return Ok(());
+    }
+    *advertised = desired;
+    send_request(
+        writer,
+        next_id,
+        pending,
+        PendingKind::Silent,
+        Request::ClientResize {
+            cols,
+            rows: send_rows,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+fn empty_snapshot(cols: u16, rows: u16) -> Snapshot {
+    let ui = UiConfig::default();
+    let visible = status_visible(&ui, cols, rows);
+    Snapshot {
+        session_id: String::new(),
+        session: String::new(),
+        width: cols,
+        height: rows.saturating_sub(u16::from(visible)),
+        windows: Vec::new(),
+        active_window: None,
+        active_window_index: None,
+        panes: Vec::new(),
+        active_pane: None,
+        leader: "M-space".to_owned(),
+        marked: Vec::new(),
+        ui: Box::new(ui),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame(
+    snapshot: Option<&Snapshot>,
+    manager: &Manager,
+    help: &HelpOverlay,
+    cols: u16,
+    rows: u16,
+    color_mode: ColorMode,
+    force_clear: bool,
+    connected: bool,
+) -> Result<(), LugtermError> {
+    let fallback;
+    let snapshot = match snapshot {
+        Some(snapshot) => snapshot,
+        None => {
+            fallback = empty_snapshot(cols, rows);
+            &fallback
+        }
+    };
+    let frame = build_frame_with_help(snapshot, manager, help, cols, rows, connected, color_mode);
+    let mut out = String::new();
+    if force_clear {
+        out.push_str("\x1b[2J");
+    }
+    out.push_str(&frame.to_ansi(color_mode));
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(out.as_bytes())?;
+    stdout.flush()?;
+    Ok(())
 }
 
 enum AttachAction {
     Detach,
+    OpenManager,
+    OpenHelp,
     Request(Request),
 }
 
-fn prefix_action(key: &KeyEvent, session: &str) -> Option<AttachAction> {
-    let target = Some(session.to_owned());
+fn prefix_action(key: &KeyEvent, snapshot: Option<&Snapshot>) -> Option<AttachAction> {
+    let session = snapshot
+        .map(|snapshot| snapshot.session_id.clone())
+        .unwrap_or_default();
+    let target = Some(session.clone());
     match key.code {
         KeyCode::Char('d') => Some(AttachAction::Detach),
+        KeyCode::Char('m') => Some(AttachAction::OpenManager),
+        KeyCode::Char('?') => Some(AttachAction::OpenHelp),
         KeyCode::Char('c') => Some(AttachAction::Request(Request::WindowNew {
             target,
             name: None,
@@ -274,11 +1183,11 @@ fn prefix_action(key: &KeyEvent, session: &str) -> Option<AttachAction> {
             no_focus: false,
         })),
         KeyCode::Char('n') => Some(AttachAction::Request(Request::WindowSelect {
-            session: Some(session.to_owned()),
+            session: Some(session),
             selection: "next".to_owned(),
         })),
         KeyCode::Char('p') => Some(AttachAction::Request(Request::WindowSelect {
-            session: Some(session.to_owned()),
+            session: Some(session),
             selection: "prev".to_owned(),
         })),
         KeyCode::Char('%') => Some(AttachAction::Request(Request::PaneSplit {
@@ -415,48 +1324,43 @@ fn encode_key(key: &KeyEvent, app_cursor: bool) -> Vec<u8> {
     bytes
 }
 
-fn render(snapshot: &Snapshot, terminal_cols: u16, terminal_rows: u16) -> Result<(), LugtermError> {
-    let mut out = String::new();
-    out.push_str("\x1b[?25l\x1b[H\x1b[2J");
-    for pane in &snapshot.panes {
-        for (row_index, line) in pane.lines.iter().enumerate() {
-            if row_index >= pane.height as usize {
-                break;
-            }
-            let y = pane.y.saturating_add(row_index as u16) + 1;
-            let x = pane.x + 1;
-            out.push_str(&format!("\x1b[{y};{x}H{line}"));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_targets_map_to_cli_target_syntax() {
+        assert_eq!(session_target("s2"), "s2");
+        assert_eq!(window_target("w3"), "@3");
+        assert_eq!(window_target("@3"), "@3");
+        assert_eq!(pane_target("p9"), "%9");
+        assert_eq!(pane_target("%9"), "%9");
     }
-    let status_row = terminal_rows.max(1);
-    let window_list = snapshot
-        .windows
-        .iter()
-        .map(|window| {
-            if window.active {
-                format!("[{}:{}]", window.index, window.name)
-            } else {
-                format!("{}:{}", window.index, window.name)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let status = format!(
-        " {} | {} | ^b: d detach c window n/p window %/\" split h/j/k/l focus o next x close z zoom",
-        snapshot.session, window_list
-    );
-    let truncated: String = status.chars().take(terminal_cols as usize).collect();
-    let padded = format!("{truncated:<width$}", width = terminal_cols as usize);
-    out.push_str(&format!("\x1b[{status_row};1H\x1b[7m{padded}\x1b[0m"));
-    if let Some(active) = snapshot.panes.iter().find(|pane| pane.active)
-        && active.cursor_visible
-    {
-        let x = active.x + active.cursor_x.min(active.width.saturating_sub(1)) + 1;
-        let y = active.y + active.cursor_y.min(active.height.saturating_sub(1)) + 1;
-        out.push_str(&format!("\x1b[{y};{x}H\x1b[?25h"));
+
+    #[test]
+    fn alt_space_leader_matches_space_with_alt_only() {
+        let leader = LeaderKey::parse("M-space").expect("leader");
+        let alt_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT);
+        assert!(leader_matches(leader, &alt_space));
+        let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+        assert!(!leader_matches(leader, &ctrl_space));
+        let plain_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(!leader_matches(leader, &plain_space));
     }
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(out.as_bytes())?;
-    stdout.flush()?;
-    Ok(())
+
+    #[test]
+    fn manager_command_labels_are_stable() {
+        assert_eq!(
+            command_label(&ManagerCommand::NewSession {
+                name: "x".to_owned()
+            }),
+            "Session created"
+        );
+        assert_eq!(
+            command_label(&ManagerCommand::ClosePane {
+                target: "p1".to_owned()
+            }),
+            "Pane closed"
+        );
+    }
 }

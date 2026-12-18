@@ -40,23 +40,43 @@ tested, formatted/linted, documented, and reviewed.
 
 ## Phase 3 — TUI — Partial
 
-- [x] Attach client renders pane content, status bar, window list, cursor.
-- [x] Raw mode/alternate screen with restoration on detach/error.
-- [x] Prefix keybindings (detach/window/split/focus/close/zoom), configurable
-  leader key.
-- [x] Terminal resize events propagate; multi-client smallest-size policy.
-- [ ] Ratatui widgets/themes/borders/mouse/keybinding tables/which-key/command
-  palette/copy-mode UI.
+- [x] Card-based pane borders (rounded/square/minimal/hidden), responsive
+  headers with focus/title priority, truncation, marked/zoom badges.
+- [x] Focused vs unfocused pane distinction via color, weight, and non-color
+  symbols; compact borderless fallback for tiny panes.
+- [x] Minimal bottom status bar (configurable top/hidden) with mode, session,
+  window, pane count, activity, connection; configurable components/order/
+  labels/icons/separator/colors; narrow-terminal drop behavior.
+- [x] Mode indicators for actual modes (NORMAL/MANAGER/SEARCH/PROMPT/CONFIRM)
+  with configurable labels and theme colors.
+- [x] Theme presets (default/minimal/dark/light/high-contrast) and property
+  overrides; truecolor/256/16/mono fallbacks; live config reload.
+- [x] OS-backed process activity (idle/running/unknown) and configurable agent
+  process rules, independent of rendering.
+- [x] Floating Lugterm Manager: Sessions/Windows/Panes/Actions, fuzzy ranked
+  search, keyboard navigation, prompts with validation, destructive
+  confirmations, create/rename/close/switch/focus/split/zoom/resize/reorder,
+  quick actions, empty/error states, compact fallback.
+- [x] Manager authoritative state sync, stable selection recovery, focus
+  ownership/restoration, no input forwarding while open, duplicate-key event
+  protection, graceful server shutdown/process exit/stale-target failures.
+- [x] Attach client raw-mode/alternate-screen restoration, resize propagation,
+  multi-client smallest-size policy, prefix keybindings, configurable leader.
+- [ ] Full widget framework/mouse support, configurable manager/modal
+  keybinding tables, which-key/command palette, copy/visual mode/clipboard,
+  status format templates/refresh intervals.
 
 ## Phase 4 — Layouts and configuration — Partial
 
 - [x] KDL config parsing/validation with `file:line:column` diagnostics for
-  `leader`, `shell`, `scrollback`, `hooks`.
-- [x] `config path/show/get/validate`, `server reload` of config hooks/leader/
-  shell.
+  `leader`, `shell`, `scrollback`, `hooks`, and `ui { ... }`.
+- [x] `config path/show/get/validate`, `server reload` of hooks/leader/shell/
+  scrollback and live UI settings (theme/status/borders/manager/activity).
+- [x] Pane border/header customization, status components/labels/ordering,
+  mode labels, symbols, manager geometry/border/backdrop, theme colors/presets.
 - [ ] Declarative KDL layouts (tabs, floating/stacked panes, templates,
-  parameters, project layouts), scoped options/imports/variables, keybinding
-  and theme configuration.
+  parameters, project layouts), scoped options/imports/variables, configurable
+  keybinding tables, status format templates/refresh intervals.
 
 ## Phase 5 — CLI and automation — Partial
 
@@ -74,8 +94,11 @@ tested, formatted/linted, documented, and reviewed.
 
 - [x] Session export/import, session groups, multi-client attach with resize
   policy, reconnect after detach, marked panes, hide/show/zoom.
-- [ ] Synchronize input, activity/silence/content monitoring, advanced status
-  formats, copy-mode search history, automatic resurrection, window groups.
+- [x] Process/agent activity inspection and floating manager with external
+  state sync/failure handling.
+- [ ] Synchronize input, silence/content monitoring and explicit agent
+  waiting/busy integrations, advanced status formats, copy-mode search history,
+  automatic resurrection, window groups.
 
 ## Phase 7 — Plugin ecosystem — Partial
 
@@ -98,5 +121,6 @@ tested, formatted/linted, documented, and reviewed.
 - [x] `cargo check --workspace --all-targets`
 - [x] `cargo test --workspace --all-targets`
 - [x] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps`
-- [x] Native PTY/runtime integration tests.
+- [x] Native PTY/runtime integration tests, TUI manager PTY tests, deterministic
+  UI snapshots, and seeded stress tests.
 - [x] tmux black-box comparison tests (when tmux is installed).

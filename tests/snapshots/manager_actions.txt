@@ -1,0 +1,30 @@
+╭─ ● 1 · editor · hx · RUNNING ─────────────╮╭─ ○ 2 · tests · IDLE ──────────────────────╮
+│ $ hx src/main.rs                          ││ $ cargo test                              │
+│                                           ││                                           │
+│   fn main() {                             ││ running 14 tests                          │
+│       println!("lugterm");                ││ test result: ok.                          │
+│   }       ╭────────────────────────────────────────────────────────────────╮           │
+│           │LUGTERM MANAGER                                              ESC│           │
+│           │Manage your workspace                                           │           │
+│           │Sessions  Windows  Panes  [Actions]                             │           │
+│           │Search… (/ to filter)                                           │           │
+│           │▸ New Session  Create a detached session with a fresh shell     │           │
+│           │  New Window  Create a window in the selected session           │           │
+│           │  Split Pane Right  Split the active pane horizontally          │           │
+│           │  Split Pane Down  Split the active pane vertically             │           │
+│           │  Focus Next Pane  Move pane focus in the active window         │           │
+│           │  Toggle Pane Zoom  Zoom or restore the active pane             │           │
+│           │  Rename Session  Rename the selected session                   │           │
+│           │  Close Pane  Close the active pane with confirmation           │           │
+│           │  Refresh State  Reload sessions, windows, panes, and activity  │           │
+│           │  Close Manager  Return focus to the active pane                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │↑↓ Move  Enter Run  / Search  Tab  Esc Close                    │           │
+│           ╰────────────────────────────────────────────────────────────────╯           │
+│                                           ││                                           │
+│                                           ││                                           │
+│                                           ││                                           │
+╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
+ MANAGER │ development │ 1:editor                       1 running │ 2 panes │ ● connected

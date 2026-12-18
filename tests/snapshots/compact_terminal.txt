@@ -1,0 +1,12 @@
+╭──────────────────────────────────╮
+│LUGTERM MANAGER                ESC│
+│[Sessions] Windows Panes Actions  │
+│Search… (/ to filter)             │
+│▸ ● development                   │
+│  ○ production                    │
+│  ○ testing                       │
+│                                  │
+│                                  │
+│↑↓ Enter n r x / Tab Esc          │
+╰──────────────────────────────────╯
+ MANAGER │ development │ 1:editor

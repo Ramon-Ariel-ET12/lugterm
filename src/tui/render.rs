@@ -1,0 +1,2399 @@
+//! Renderer for pane cards, status bar, and the floating manager overlay.
+
+use unicode_width::UnicodeWidthChar;
+
+use crate::config::{BorderStyle, HeaderField, StatusComponent, StatusPosition, UiConfig};
+use crate::layout::Rect;
+use crate::protocol::{PaneView, Snapshot};
+use crate::tui::ansi::parse_ansi_line;
+use crate::tui::canvas::{Canvas, center_offset, fit_text, text_width};
+use crate::tui::help::{HelpEntry, HelpOverlay, format_leader, help_entries};
+use crate::tui::manager::{InteractionMode, Manager, ManagerSection, NoticeKind};
+use crate::tui::theme::{ATTR_BOLD, ColorMode, Style, Theme, UiColor};
+
+/// A fully composed frame ready to render.
+#[derive(Debug, Clone)]
+pub struct RenderedFrame {
+    /// Off-screen cell buffer.
+    pub canvas: Canvas,
+    /// Optional cursor position (column, row).
+    pub cursor: Option<(u16, u16)>,
+    /// Whether a status bar was rendered.
+    pub status_visible: bool,
+}
+
+impl RenderedFrame {
+    /// Converts the frame into an ANSI update string.
+    pub fn to_ansi(&self, color_mode: ColorMode) -> String {
+        self.canvas.to_ansi(color_mode, self.cursor)
+    }
+}
+
+/// Whether the status bar fits and is configured visible.
+pub fn status_visible(ui: &UiConfig, cols: u16, rows: u16) -> bool {
+    ui.status.position != StatusPosition::Hidden && cols >= 20 && rows >= 3
+}
+
+/// Layout rectangle for the floating manager panel.
+pub fn manager_panel(cols: u16, rows: u16, ui: &UiConfig) -> (Rect, bool) {
+    let compact = cols < 48 || rows < 14;
+    if compact {
+        return (Rect::new(0, 0, cols.max(1), rows.max(1)), true);
+    }
+    let max_w = cols.saturating_sub(4).max(1);
+    let max_h = rows.saturating_sub(2).max(1);
+    let desired_w = u32::from(cols) * u32::from(ui.manager.width) / 100;
+    let desired_h = u32::from(rows) * u32::from(ui.manager.height) / 100;
+    let desired_w = u16::try_from(desired_w).unwrap_or(cols);
+    let desired_h = u16::try_from(desired_h).unwrap_or(rows);
+    let width = desired_w.clamp(46.min(max_w), max_w);
+    let height = desired_h.clamp(14.min(max_h), max_h);
+    let x = cols.saturating_sub(width) / 2;
+    let y = rows.saturating_sub(height) / 2;
+    (Rect::new(x, y, width, height), false)
+}
+
+/// Builds a rendered frame from a snapshot and manager state.
+pub fn build_frame(
+    snapshot: &Snapshot,
+    manager: &Manager,
+    cols: u16,
+    rows: u16,
+    connected: bool,
+    color_mode: ColorMode,
+) -> RenderedFrame {
+    let help = HelpOverlay::new();
+    build_frame_with_help(snapshot, manager, &help, cols, rows, connected, color_mode)
+}
+
+/// Builds a rendered frame including an optional help overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn build_frame_with_help(
+    snapshot: &Snapshot,
+    manager: &Manager,
+    help: &HelpOverlay,
+    cols: u16,
+    rows: u16,
+    connected: bool,
+    color_mode: ColorMode,
+) -> RenderedFrame {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let ui = &snapshot.ui;
+    let theme = Theme::with_color_mode(ui, color_mode);
+    let mut canvas = Canvas::new(cols, rows, theme.base());
+    let show_status = status_visible(ui, cols, rows);
+    let status_height = if show_status { 1 } else { 0 };
+    let content_offset_y = if show_status && ui.status.position == StatusPosition::Top {
+        1
+    } else {
+        0
+    };
+    let content_rows = rows.saturating_sub(status_height);
+
+    draw_workspace(
+        &mut canvas,
+        snapshot,
+        ui,
+        &theme,
+        cols,
+        content_rows,
+        content_offset_y,
+    );
+
+    let mut cursor = None;
+    if help.is_open() {
+        draw_help(&mut canvas, snapshot, help, ui, &theme, cols, rows);
+    } else if manager.is_open() {
+        draw_manager(
+            &mut canvas,
+            manager,
+            ui,
+            &theme,
+            cols,
+            rows,
+            content_rows,
+            content_offset_y,
+            &mut cursor,
+        );
+    } else if let Some(active) = snapshot.panes.iter().find(|pane| pane.active)
+        && active.cursor_visible
+    {
+        cursor = pane_cursor(active, content_offset_y, cols, content_rows);
+    }
+
+    if show_status {
+        let status_row = if ui.status.position == StatusPosition::Top {
+            0
+        } else {
+            rows.saturating_sub(1)
+        };
+        let mode = if help.is_open() {
+            InteractionMode::Help
+        } else {
+            manager.mode()
+        };
+        draw_status_bar(
+            &mut canvas,
+            snapshot,
+            ui,
+            &theme,
+            mode,
+            connected,
+            status_row,
+        );
+    }
+
+    RenderedFrame {
+        canvas,
+        cursor,
+        status_visible: show_status,
+    }
+}
+
+/// Builds plain text for a frame without ANSI styling.
+pub fn render_plain(
+    snapshot: &Snapshot,
+    manager: &Manager,
+    cols: u16,
+    rows: u16,
+    connected: bool,
+) -> String {
+    build_frame(snapshot, manager, cols, rows, connected, ColorMode::Mono)
+        .canvas
+        .to_plain_trimmed()
+}
+
+/// Builds plain text including the help overlay without ANSI styling.
+pub fn render_plain_with_help(
+    snapshot: &Snapshot,
+    manager: &Manager,
+    help: &HelpOverlay,
+    cols: u16,
+    rows: u16,
+    connected: bool,
+) -> String {
+    build_frame_with_help(
+        snapshot,
+        manager,
+        help,
+        cols,
+        rows,
+        connected,
+        ColorMode::Mono,
+    )
+    .canvas
+    .to_plain_trimmed()
+}
+
+/// Number of help content rows visible at the given terminal dimensions.
+pub fn help_visible_rows(cols: u16, rows: u16, ui: &UiConfig) -> usize {
+    usize::from(help_metrics(cols, rows, ui).content_rows)
+}
+
+struct HelpMetrics {
+    panel: Rect,
+    inner_x: u16,
+    inner_y: u16,
+    inner_w: u16,
+    inner_h: u16,
+    show_subtitle: bool,
+    show_footer: bool,
+    content_rows: u16,
+}
+
+fn help_metrics(cols: u16, rows: u16, ui: &UiConfig) -> HelpMetrics {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let show_status = status_visible(ui, cols, rows);
+    let status_height = if show_status { 1 } else { 0 };
+    let content_offset_y = if show_status && ui.status.position == StatusPosition::Top {
+        1
+    } else {
+        0
+    };
+    let content_height = rows.saturating_sub(status_height);
+    let (mut panel, compact) = manager_panel(cols, rows, ui);
+    if compact {
+        panel = Rect::new(0, content_offset_y, cols, content_height.max(1));
+    }
+    let border = ui.manager.border;
+    let bordered = match border {
+        BorderStyle::Hidden => false,
+        BorderStyle::Minimal => panel.width > 0 && panel.height > 0 && panel.height >= 3,
+        BorderStyle::Rounded | BorderStyle::Square => panel.width >= 2 && panel.height >= 2,
+    };
+    let (inner_x, inner_y, inner_w, inner_h) = if bordered {
+        (
+            panel.x.saturating_add(1),
+            panel.y.saturating_add(1),
+            panel.width.saturating_sub(2),
+            panel.height.saturating_sub(2),
+        )
+    } else if panel.width > 2 && panel.height > 1 {
+        (
+            panel.x.saturating_add(1),
+            panel.y,
+            panel.width.saturating_sub(2),
+            panel.height,
+        )
+    } else {
+        (panel.x, panel.y, panel.width, panel.height)
+    };
+    let show_subtitle = inner_h >= 4;
+    let show_footer = inner_h >= 3;
+    let reserved = 1u16 + u16::from(show_subtitle) + u16::from(show_footer);
+    let content_rows = inner_h.saturating_sub(reserved);
+    HelpMetrics {
+        panel,
+        inner_x,
+        inner_y,
+        inner_w,
+        inner_h,
+        show_subtitle,
+        show_footer,
+        content_rows,
+    }
+}
+
+fn draw_help(
+    canvas: &mut Canvas,
+    snapshot: &Snapshot,
+    help: &HelpOverlay,
+    ui: &UiConfig,
+    theme: &Theme,
+    cols: u16,
+    rows: u16,
+) {
+    let metrics = help_metrics(cols, rows, ui);
+    let panel = metrics.panel;
+    if panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    if ui.manager.backdrop {
+        canvas.dim_outside(panel.x, panel.y, panel.width, panel.height);
+    }
+    let panel_style = Style::new(theme.panel_fg, theme.panel_bg);
+    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, panel_style);
+    let _ = draw_manager_border(canvas, panel, ui.manager.border, theme);
+    if metrics.inner_w == 0 || metrics.inner_h == 0 {
+        return;
+    }
+    let x = metrics.inner_x;
+    let width = metrics.inner_w;
+    let right = x.saturating_add(width);
+    let mut row = metrics.inner_y;
+    let title_style = Style::new(theme.panel_fg, theme.panel_bg).bold();
+    let used = canvas.draw_fitted(x, row, width, "LUGTERM HELP", title_style);
+    let esc = "ESC";
+    let esc_w = text_width(esc) as u16;
+    if width > used + esc_w + 1 {
+        canvas.draw_fitted(
+            x.saturating_add(width.saturating_sub(esc_w)),
+            row,
+            esc_w,
+            esc,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+    }
+    row = row.saturating_add(1);
+    if metrics.show_subtitle {
+        let subtitle = format!(
+            "Prefix: {}  ·  Esc to close",
+            format_leader(&snapshot.leader)
+        );
+        canvas.draw_fitted(
+            x,
+            row,
+            width,
+            &subtitle,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+        row = row.saturating_add(1);
+    }
+    let entries = help_entries(&snapshot.leader);
+    let visible = usize::from(metrics.content_rows);
+    if visible > 0 {
+        let total = entries.len();
+        let max_scroll = total.saturating_sub(visible);
+        let scroll = help.scroll().min(max_scroll);
+        let max_key_width = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                HelpEntry::Shortcut { keys, .. } => Some(text_width(keys)),
+                HelpEntry::Section(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let width_usize = usize::from(width);
+        let key_col = if width_usize < 44 {
+            max_key_width.min(width_usize.saturating_sub(10)).max(4)
+        } else {
+            max_key_width.min(28)
+        };
+        let key_style = Style::new(theme.primary, theme.panel_bg).bold();
+        let desc_style = Style::new(theme.panel_fg, theme.panel_bg);
+        let section_style = Style::new(theme.secondary, theme.panel_bg).bold();
+        for offset in 0..visible {
+            let Some(entry) = entries.get(scroll + offset) else {
+                break;
+            };
+            let line_row = row.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+            if line_row >= metrics.inner_y.saturating_add(metrics.inner_h) {
+                break;
+            }
+            canvas.fill_rect(x, line_row, width, 1, panel_style);
+            match entry {
+                HelpEntry::Section(title) => {
+                    canvas.draw_fitted(x, line_row, width, title, section_style);
+                }
+                HelpEntry::Shortcut { keys, description } => {
+                    let key_width = u16::try_from(key_col).unwrap_or(width).min(width);
+                    canvas.draw_fitted(x, line_row, key_width, keys, key_style);
+                    let gap = if width > key_width + 2 { 2u16 } else { 0 };
+                    let desc_x = x.saturating_add(key_width).saturating_add(gap);
+                    let desc_width = right.saturating_sub(desc_x);
+                    if desc_width > 0 && gap > 0 {
+                        canvas.draw_fitted(desc_x, line_row, desc_width, description, desc_style);
+                    }
+                }
+            }
+        }
+    }
+    if metrics.show_footer {
+        let footer_row = metrics
+            .inner_y
+            .saturating_add(metrics.inner_h.saturating_sub(1));
+        let hint = if metrics.inner_w < 40 {
+            "↑↓ Scroll  Esc Close"
+        } else {
+            "↑↓ Scroll  PgUp/PgDn  Home/End  Esc Close"
+        };
+        let hint_style = Style::new(theme.muted, theme.panel_bg);
+        let total = entries.len();
+        let visible = usize::from(metrics.content_rows).max(1);
+        let max_scroll = total.saturating_sub(visible);
+        if max_scroll > 0 {
+            let scroll = help.scroll().min(max_scroll);
+            let end = (scroll + visible).min(total);
+            let counter = format!("{}-{}/{}", scroll + 1, end, total);
+            let counter_width = text_width(&counter) as u16;
+            if metrics.inner_w > counter_width + 2 {
+                canvas.draw_fitted(
+                    x.saturating_add(metrics.inner_w.saturating_sub(counter_width)),
+                    footer_row,
+                    counter_width,
+                    &counter,
+                    hint_style,
+                );
+                let hint_width = metrics.inner_w.saturating_sub(counter_width + 2);
+                canvas.draw_fitted(x, footer_row, hint_width, hint, hint_style);
+            } else {
+                canvas.draw_fitted(x, footer_row, metrics.inner_w, &counter, hint_style);
+            }
+        } else {
+            canvas.draw_fitted(x, footer_row, metrics.inner_w, hint, hint_style);
+        }
+    }
+}
+
+fn draw_workspace(
+    canvas: &mut Canvas,
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    clip_width: u16,
+    content_rows: u16,
+    offset_y: u16,
+) {
+    for pane in &snapshot.panes {
+        draw_pane(canvas, pane, ui, theme, clip_width, content_rows, offset_y);
+    }
+}
+
+fn draw_pane(
+    canvas: &mut Canvas,
+    pane: &PaneView,
+    ui: &UiConfig,
+    theme: &Theme,
+    clip_width: u16,
+    content_rows: u16,
+    offset_y: u16,
+) {
+    let card_x = pane.x;
+    let card_y = pane.y.saturating_add(offset_y);
+    let card_w = pane.width.min(clip_width.saturating_sub(card_x));
+    let card_h = pane.height.min(content_rows.saturating_sub(pane.y));
+    if card_w == 0 || card_h == 0 {
+        return;
+    }
+    let base_bg = theme.background;
+    canvas.fill_rect(
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        Style::new(theme.foreground, base_bg),
+    );
+    let content_x = pane.content_x;
+    let content_y = pane.content_y.saturating_add(offset_y);
+    let content_w = pane
+        .content_width
+        .min(card_x.saturating_add(card_w).saturating_sub(content_x));
+    let content_h = pane
+        .content_height
+        .min(card_y.saturating_add(card_h).saturating_sub(content_y));
+    let compact = pane.content_x == pane.x
+        && pane.content_y == pane.y
+        && pane.content_width == pane.width
+        && pane.content_height == pane.height;
+    let border_style = ui.pane.border;
+    let has_chrome = !compact && border_style != BorderStyle::Hidden;
+
+    if has_chrome {
+        draw_pane_chrome(
+            canvas,
+            pane,
+            ui,
+            theme,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            border_style,
+        );
+    }
+
+    if content_w > 0 && content_h > 0 {
+        draw_pane_content(
+            canvas, pane, theme, content_x, content_y, content_w, content_h,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pane_chrome(
+    canvas: &mut Canvas,
+    pane: &PaneView,
+    ui: &UiConfig,
+    theme: &Theme,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    border_style: BorderStyle,
+) {
+    let focused = pane.active;
+    let border_color = if focused {
+        theme.border_focused
+    } else {
+        theme.border_unfocused
+    };
+    let mut border_style_ui = Style {
+        fg: border_color,
+        bg: theme.background,
+        attrs: 0,
+    };
+    if focused {
+        border_style_ui = border_style_ui.bold();
+    }
+    let header_text = if ui.pane.header && border_style != BorderStyle::Hidden {
+        pane_header_text(pane, ui, width.saturating_sub(4) as usize)
+    } else {
+        String::new()
+    };
+    let header_style = Style {
+        fg: if focused { theme.primary } else { theme.muted },
+        bg: theme.background,
+        attrs: if focused { ATTR_BOLD } else { 0 },
+    };
+
+    match border_style {
+        BorderStyle::Minimal => {
+            if width >= 2 && height >= 1 {
+                for dx in 0..width {
+                    canvas.set_cell(x.saturating_add(dx), y, '─', border_style_ui.dim());
+                }
+                if !header_text.is_empty() && width > 4 {
+                    let text = format!(" {header_text} ");
+                    let max_width = width.saturating_sub(2);
+                    canvas.draw_fitted(x.saturating_add(1), y, max_width, &text, header_style);
+                }
+            }
+        }
+        BorderStyle::Rounded | BorderStyle::Square => {
+            if width < 2 || height < 2 {
+                return;
+            }
+            let (tl, tr, bl, br, horizontal, vertical) = if border_style == BorderStyle::Rounded {
+                ('╭', '╮', '╰', '╯', '─', '│')
+            } else {
+                ('┌', '┐', '└', '┘', '─', '│')
+            };
+            canvas.set_cell(x, y, tl, border_style_ui);
+            canvas.set_cell(x.saturating_add(width - 1), y, tr, border_style_ui);
+            canvas.set_cell(x, y.saturating_add(height - 1), bl, border_style_ui);
+            canvas.set_cell(
+                x.saturating_add(width - 1),
+                y.saturating_add(height - 1),
+                br,
+                border_style_ui,
+            );
+            for dx in 1..width.saturating_sub(1) {
+                canvas.set_cell(x.saturating_add(dx), y, horizontal, border_style_ui);
+                canvas.set_cell(
+                    x.saturating_add(dx),
+                    y.saturating_add(height - 1),
+                    horizontal,
+                    border_style_ui,
+                );
+            }
+            for dy in 1..height.saturating_sub(1) {
+                canvas.set_cell(x, y.saturating_add(dy), vertical, border_style_ui);
+                canvas.set_cell(
+                    x.saturating_add(width - 1),
+                    y.saturating_add(dy),
+                    vertical,
+                    border_style_ui,
+                );
+            }
+            if !header_text.is_empty() && width > 6 {
+                let max_width = width.saturating_sub(4);
+                let text = format!(" {header_text} ");
+                canvas.draw_fitted(x.saturating_add(2), y, max_width, &text, header_style);
+            }
+        }
+        BorderStyle::Hidden => {}
+    }
+}
+
+fn draw_pane_content(
+    canvas: &mut Canvas,
+    pane: &PaneView,
+    theme: &Theme,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+) {
+    canvas.fill_rect(
+        x,
+        y,
+        width,
+        height,
+        Style::new(theme.foreground, theme.background),
+    );
+    let x_end = x.saturating_add(width).min(canvas.width());
+    let y_end = y.saturating_add(height).min(canvas.height());
+    for (row_index, line) in pane.lines.iter().enumerate() {
+        let row = y.saturating_add(u16::try_from(row_index).unwrap_or(u16::MAX));
+        if row >= y_end {
+            break;
+        }
+        let cells = parse_ansi_line(line);
+        let mut cursor_x = x;
+        for parsed in cells {
+            if cursor_x >= x_end {
+                break;
+            }
+            let ch = if parsed.ch.is_control() {
+                ' '
+            } else {
+                parsed.ch
+            };
+            let cell_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cell_width == 0 {
+                continue;
+            }
+            let cell_width_u16 = u16::try_from(cell_width).unwrap_or(1);
+            if cursor_x.saturating_add(cell_width_u16) > x_end {
+                break;
+            }
+            canvas.set_cell(cursor_x, row, ch, parsed.style.resolve(theme));
+            cursor_x = cursor_x.saturating_add(cell_width_u16);
+        }
+    }
+}
+
+fn pane_cursor(pane: &PaneView, offset_y: u16, cols: u16, content_rows: u16) -> Option<(u16, u16)> {
+    if pane.content_width == 0 || pane.content_height == 0 {
+        return None;
+    }
+    let max_x = pane
+        .content_x
+        .saturating_add(pane.content_width.saturating_sub(1));
+    let max_y = pane
+        .content_y
+        .saturating_add(pane.content_height.saturating_sub(1));
+    let x = pane.content_x.saturating_add(pane.cursor_x).min(max_x);
+    let y = pane
+        .content_y
+        .saturating_add(pane.cursor_y)
+        .min(max_y)
+        .saturating_add(offset_y);
+    if x >= cols || y >= content_rows {
+        return None;
+    }
+    Some((x, y))
+}
+
+/// Composes the pane header with responsive field priority, clipped to width.
+pub fn pane_header_text(pane: &PaneView, ui: &UiConfig, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let symbols = &ui.symbols;
+    let focus_symbol = if pane.active {
+        &symbols.focused
+    } else {
+        &symbols.unfocused
+    };
+    if width <= text_width(focus_symbol) {
+        return fit_text(focus_symbol, width);
+    }
+    let separator = symbols.header_separator.as_str();
+
+    let field_value = |field: HeaderField| -> Option<String> {
+        match field {
+            HeaderField::Index => Some(pane.index.to_string()),
+            HeaderField::Title => Some(if pane.title.trim().is_empty() {
+                "shell".to_owned()
+            } else {
+                pane.title.clone()
+            }),
+            HeaderField::Process => {
+                if !ui.activity.enabled {
+                    return None;
+                }
+                pane.activity.foreground.clone().or_else(|| {
+                    if pane.activity.state == crate::activity::ActivityState::Idle {
+                        None
+                    } else {
+                        pane.activity.process.clone()
+                    }
+                })
+            }
+            HeaderField::State => {
+                if !ui.activity.enabled {
+                    return None;
+                }
+                Some(pane.activity.state.label().to_owned())
+            }
+            HeaderField::Agent => {
+                if !ui.activity.enabled {
+                    return None;
+                }
+                pane.activity.agent.clone()
+            }
+            HeaderField::Cwd => pane.cwd.clone(),
+            HeaderField::Marked => pane.marked.then(|| symbols.marked.clone()),
+        }
+    };
+
+    let fields = &ui.pane.header_fields;
+    let compose = |order: &[HeaderField], allow_process_fit: bool| -> String {
+        let mut out = focus_symbol.clone();
+        for field in order {
+            if *field == HeaderField::Marked && pane.marked {
+                // Marked badge is appended below unless already a field.
+            }
+            let Some(value) = field_value(*field) else {
+                continue;
+            };
+            if value.is_empty() {
+                continue;
+            }
+            let joiner = if out == *focus_symbol { " " } else { separator };
+            let remaining = width.saturating_sub(text_width(&out));
+            let joiner_width = text_width(joiner);
+            let value_width = text_width(&value);
+            if joiner_width + value_width <= remaining {
+                out.push_str(joiner);
+                out.push_str(&value);
+            } else if allow_process_fit
+                && matches!(
+                    field,
+                    HeaderField::Title | HeaderField::Process | HeaderField::Cwd
+                )
+            {
+                let min_width = if *field == HeaderField::Title { 1 } else { 3 };
+                if remaining > joiner_width + min_width {
+                    let budget = remaining.saturating_sub(joiner_width);
+                    let fitted = fit_text(&value, budget);
+                    if !fitted.is_empty() {
+                        out.push_str(joiner);
+                        out.push_str(&fitted);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let values: Vec<String> = fields
+        .iter()
+        .filter_map(|field| field_value(*field))
+        .filter(|value| !value.is_empty())
+        .collect();
+    let desired = if values.is_empty() {
+        focus_symbol.clone()
+    } else {
+        format!("{focus_symbol} {}", values.join(separator))
+    };
+    let mut out = if text_width(&desired) <= width {
+        desired
+    } else if fields.contains(&HeaderField::Title) {
+        let mut priority = vec![HeaderField::Title];
+        for field in fields {
+            if *field != HeaderField::Title {
+                priority.push(*field);
+            }
+        }
+        compose(&priority, true)
+    } else {
+        compose(fields, true)
+    };
+    if text_width(&out) > width {
+        out = fit_text(&out, width);
+    }
+
+    if pane.marked && !out.contains(&symbols.marked) {
+        let badge = symbols.marked.as_str();
+        let joiner = if out == *focus_symbol { " " } else { separator };
+        let needed = text_width(joiner) + text_width(badge);
+        if text_width(&out) + needed <= width {
+            out.push_str(joiner);
+            out.push_str(badge);
+        }
+    }
+    if pane.zoomed && !out.contains(&symbols.zoomed) {
+        let badge = symbols.zoomed.as_str();
+        let joiner = if out == *focus_symbol { " " } else { separator };
+        let needed = text_width(joiner) + text_width(badge);
+        if text_width(&out) + needed <= width {
+            out.push_str(joiner);
+            out.push_str(badge);
+        }
+    }
+    fit_text(&out, width)
+}
+
+#[derive(Debug, Clone)]
+struct Span {
+    text: String,
+    style: Style,
+}
+
+fn span(text: impl Into<String>, style: Style) -> Span {
+    Span {
+        text: text.into(),
+        style,
+    }
+}
+
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|item| text_width(&item.text)).sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_status_bar(
+    canvas: &mut Canvas,
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    mode: InteractionMode,
+    connected: bool,
+    row: u16,
+) {
+    let width = canvas.width();
+    if row >= canvas.height() || width == 0 {
+        return;
+    }
+    let base_bg = theme.status_bg;
+    let base_fg = theme.status_fg;
+    canvas.fill_rect(0, row, width, 1, Style::new(base_fg, base_bg));
+    let separator_style = Style::new(theme.muted, base_bg);
+    let status = &ui.status;
+    let mut left =
+        build_status_section(&status.left, snapshot, ui, theme, mode, connected, base_bg);
+    let mut center = build_status_section(
+        &status.center,
+        snapshot,
+        ui,
+        theme,
+        mode,
+        connected,
+        base_bg,
+    );
+    let mut right =
+        build_status_section(&status.right, snapshot, ui, theme, mode, connected, base_bg);
+    let sep_width = {
+        let trimmed = status.separator.trim();
+        if trimmed.is_empty() {
+            0
+        } else {
+            text_width(trimmed) + 2
+        }
+    };
+    loop {
+        let left_width = section_width(&left, sep_width);
+        let center_width = section_width(&center, sep_width);
+        let right_width = section_width(&right, sep_width);
+        let padding = usize::from(!left.is_empty()) + usize::from(!right.is_empty());
+        let total = left_width
+            .saturating_add(center_width)
+            .saturating_add(right_width)
+            .saturating_add(padding)
+            .saturating_add(if center_width > 0 { 2 } else { 0 });
+        if total <= usize::from(width) {
+            break;
+        }
+        if !right.is_empty() {
+            right.pop();
+        } else if !center.is_empty() {
+            center.pop();
+        } else if left.len() > 1 {
+            left.pop();
+        } else {
+            break;
+        }
+    }
+    let left_spans = join_components(&left, &status.separator, separator_style);
+    let right_spans = join_components(&right, &status.separator, separator_style);
+    let center_spans = join_components(&center, &status.separator, separator_style);
+    let left_w = spans_width(&left_spans);
+    let right_w = spans_width(&right_spans);
+    let center_w = spans_width(&center_spans);
+
+    let start_x = if width > 1 { 1u16 } else { 0u16 };
+    let x = draw_spans(canvas, start_x, row, width, &left_spans);
+    let right_x = u16::try_from(usize::from(width).saturating_sub(right_w + 1)).unwrap_or(0);
+    if !right_spans.is_empty() && usize::from(right_x) >= usize::from(x) {
+        draw_spans(canvas, right_x, row, width, &right_spans);
+    }
+    if !center_spans.is_empty() {
+        let gap_start = usize::from(start_x) + left_w + 1;
+        let gap_end = if right_spans.is_empty() {
+            usize::from(width)
+        } else {
+            usize::from(right_x)
+        };
+        if gap_end > gap_start && center_w < gap_end.saturating_sub(gap_start) {
+            let center_x = gap_start + center_offset(gap_end - gap_start, center_w);
+            if let Ok(center_x) = u16::try_from(center_x) {
+                draw_spans(canvas, center_x, row, width, &center_spans);
+            }
+        }
+    }
+}
+
+fn section_width(components: &[Vec<Span>], sep_width: usize) -> usize {
+    if components.is_empty() {
+        return 0;
+    }
+    let content: usize = components.iter().map(|group| spans_width(group)).sum();
+    content + sep_width * components.len().saturating_sub(1)
+}
+
+fn join_components(components: &[Vec<Span>], separator: &str, separator_style: Style) -> Vec<Span> {
+    let mut out = Vec::new();
+    let trimmed = separator.trim();
+    let display = if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(" {trimmed} ")
+    };
+    for (index, group) in components.iter().enumerate() {
+        if index > 0 && !display.is_empty() {
+            out.push(span(display.clone(), separator_style));
+        }
+        out.extend(group.iter().cloned());
+    }
+    out
+}
+
+fn draw_spans(canvas: &mut Canvas, mut x: u16, y: u16, clip_width: u16, spans: &[Span]) -> u16 {
+    let limit = clip_width.min(canvas.width());
+    for item in spans {
+        if x >= limit {
+            break;
+        }
+        let used = canvas.draw_text(x, y, limit.saturating_sub(x), &item.text, item.style);
+        x = x.saturating_add(used);
+    }
+    x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_status_section(
+    components: &[StatusComponent],
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    mode: InteractionMode,
+    connected: bool,
+    bg: UiColor,
+) -> Vec<Vec<Span>> {
+    let mut out = Vec::new();
+    for component in components {
+        let group = build_status_component(*component, snapshot, ui, theme, mode, connected, bg);
+        if !group.is_empty() {
+            out.push(group);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_status_component(
+    component: StatusComponent,
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    mode: InteractionMode,
+    connected: bool,
+    bg: UiColor,
+) -> Vec<Span> {
+    let fg = Style::new(theme.status_fg, bg);
+    match component {
+        StatusComponent::Mode => {
+            let (label, color) = mode_label(ui, theme, mode);
+            vec![style_span(label, Style::new(color, bg).bold())]
+        }
+        StatusComponent::Session => vec![span(snapshot.session.clone(), fg.bold())],
+        StatusComponent::Window => {
+            if let Some(name) = &snapshot.active_window {
+                let index = snapshot.active_window_index.unwrap_or(1);
+                vec![span(format!("{index}:{name}"), fg)]
+            } else {
+                Vec::new()
+            }
+        }
+        StatusComponent::WindowList => {
+            let mut spans = Vec::new();
+            for window in &snapshot.windows {
+                if !spans.is_empty() {
+                    spans.push(span(" ", fg));
+                }
+                let text = format!("{}:{}", window.index, window.name);
+                if window.active {
+                    spans.push(span(text, Style::new(theme.primary, bg).bold()));
+                } else {
+                    spans.push(span(text, Style::new(theme.muted, bg)));
+                }
+            }
+            spans
+        }
+        StatusComponent::Pane => {
+            let active = snapshot
+                .active_pane
+                .as_deref()
+                .and_then(|id| snapshot.panes.iter().find(|pane| pane.id == id))
+                .or_else(|| snapshot.panes.iter().find(|pane| pane.active));
+            active
+                .map(|pane| vec![span(format!("{}:{}", pane.index, pane.title), fg)])
+                .unwrap_or_default()
+        }
+        StatusComponent::PaneCount => {
+            let count = snapshot.panes.len();
+            let label = if count == 1 {
+                &ui.status.labels.pane
+            } else {
+                &ui.status.labels.panes
+            };
+            vec![span(format!("{count} {label}"), fg)]
+        }
+        StatusComponent::Activity => {
+            let running = snapshot
+                .panes
+                .iter()
+                .filter(|pane| pane.activity.state == crate::activity::ActivityState::Running)
+                .count();
+            let errors = snapshot
+                .panes
+                .iter()
+                .filter(|pane| pane.activity.state == crate::activity::ActivityState::Error)
+                .count();
+            let waiting = snapshot
+                .panes
+                .iter()
+                .filter(|pane| pane.activity.state == crate::activity::ActivityState::Waiting)
+                .count();
+            if running > 0 {
+                vec![span(
+                    format!("{running} {}", ui.status.labels.running),
+                    Style::new(theme.running, bg).bold(),
+                )]
+            } else if errors > 0 {
+                vec![span(
+                    format!("{errors} {}", ui.status.labels.error),
+                    Style::new(theme.error, bg).bold(),
+                )]
+            } else if waiting > 0 {
+                vec![span(
+                    format!("{waiting} {}", ui.status.labels.waiting),
+                    Style::new(theme.waiting, bg).bold(),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        StatusComponent::Connection => {
+            if connected {
+                vec![span(
+                    ui.status.labels.connected.clone(),
+                    Style::new(theme.running, bg),
+                )]
+            } else {
+                vec![span(
+                    ui.status.labels.disconnected.clone(),
+                    Style::new(theme.error, bg),
+                )]
+            }
+        }
+        StatusComponent::Leader => {
+            vec![span(format!("leader {}", snapshot.leader), fg)]
+        }
+    }
+}
+
+fn style_span(text: impl Into<String>, style: Style) -> Span {
+    span(text, style)
+}
+
+fn mode_label(ui: &UiConfig, theme: &Theme, mode: InteractionMode) -> (String, UiColor) {
+    match mode {
+        InteractionMode::Normal => (ui.modes.normal.clone(), theme.mode_normal),
+        InteractionMode::Manager => (ui.modes.manager.clone(), theme.mode_manager),
+        InteractionMode::Search => (ui.modes.search.clone(), theme.mode_search),
+        InteractionMode::Prompt => (ui.modes.prompt.clone(), theme.mode_prompt),
+        InteractionMode::Confirm => (ui.modes.confirm.clone(), theme.mode_confirm),
+        InteractionMode::Help => (ui.modes.help.clone(), theme.primary),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_manager(
+    canvas: &mut Canvas,
+    manager: &Manager,
+    ui: &UiConfig,
+    theme: &Theme,
+    cols: u16,
+    rows: u16,
+    content_rows: u16,
+    content_offset_y: u16,
+    cursor: &mut Option<(u16, u16)>,
+) {
+    let (mut panel, compact) = manager_panel(cols, rows, ui);
+    if compact {
+        panel = Rect::new(0, content_offset_y, cols.max(1), content_rows.max(1));
+    }
+    if panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    if ui.manager.backdrop {
+        canvas.dim_outside(panel.x, panel.y, panel.width, panel.height);
+    }
+    let panel_style = Style::new(theme.panel_fg, theme.panel_bg);
+    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, panel_style);
+    let border_style = ui.manager.border;
+    let bordered = draw_manager_border(canvas, panel, border_style, theme);
+    let (inner_x, inner_y, inner_w, inner_h) = if bordered {
+        (
+            panel.x.saturating_add(1),
+            panel.y.saturating_add(1),
+            panel.width.saturating_sub(2),
+            panel.height.saturating_sub(2),
+        )
+    } else if panel.width > 2 && panel.height > 1 {
+        (
+            panel.x.saturating_add(1),
+            panel.y,
+            panel.width.saturating_sub(2),
+            panel.height,
+        )
+    } else {
+        (panel.x, panel.y, panel.width, panel.height)
+    };
+    if inner_w == 0 || inner_h == 0 {
+        return;
+    }
+
+    if inner_h < 2 || inner_w < 12 {
+        draw_manager_fallback(
+            canvas, manager, ui, theme, inner_x, inner_y, inner_w, inner_h, cursor,
+        );
+        return;
+    }
+
+    let compact = compact || inner_w < 44 || inner_h < 12;
+    let mut show_subtitle = !compact && inner_h >= 14;
+    let mut show_footer = inner_h >= 5;
+    let mut show_notice = manager.notice().is_some() && inner_h >= 7;
+    let tabs_present = inner_h >= 3;
+    let input_present = inner_h >= 4;
+
+    let mut lead_rows =
+        usize::from(show_subtitle) + 1 + usize::from(tabs_present) + usize::from(input_present);
+    let mut bottom_rows = usize::from(show_footer) + usize::from(show_notice);
+    while inner_h as usize <= lead_rows + bottom_rows && inner_h as usize > 1 {
+        if show_notice {
+            show_notice = false;
+        } else if show_footer {
+            show_footer = false;
+        } else if show_subtitle {
+            show_subtitle = false;
+        } else {
+            break;
+        }
+        lead_rows =
+            usize::from(show_subtitle) + 1 + usize::from(tabs_present) + usize::from(input_present);
+        bottom_rows = usize::from(show_footer) + usize::from(show_notice);
+    }
+
+    let mut row = inner_y;
+    let right_edge = inner_x.saturating_add(inner_w);
+
+    // Header row.
+    draw_manager_header(canvas, manager, ui, theme, inner_x, row, inner_w, compact);
+    row = row.saturating_add(1);
+
+    if show_subtitle {
+        canvas.draw_fitted(
+            inner_x,
+            row,
+            inner_w,
+            "Manage your workspace",
+            Style::new(theme.muted, theme.panel_bg),
+        );
+        row = row.saturating_add(1);
+    }
+
+    if tabs_present {
+        draw_manager_tabs(canvas, manager, ui, theme, inner_x, row, inner_w, compact);
+        row = row.saturating_add(1);
+    }
+
+    if input_present {
+        draw_manager_input_row(canvas, manager, ui, theme, inner_x, row, inner_w, cursor);
+        row = row.saturating_add(1);
+    }
+
+    let list_top = row;
+    let list_height =
+        inner_h.saturating_sub(u16::try_from(lead_rows + bottom_rows).unwrap_or(u16::MAX));
+    if list_height > 0 {
+        draw_manager_list(
+            canvas,
+            manager,
+            ui,
+            theme,
+            inner_x,
+            list_top,
+            inner_w,
+            list_height,
+            compact,
+        );
+    }
+
+    let mut bottom_y = list_top.saturating_add(list_height);
+    if show_notice && let Some(notice) = manager.notice() {
+        let style = match notice.kind {
+            NoticeKind::Error => Style::new(theme.error, theme.panel_bg).bold(),
+            NoticeKind::Info => Style::new(theme.primary, theme.panel_bg),
+        };
+        let prefix = match notice.kind {
+            NoticeKind::Error => "Error: ",
+            NoticeKind::Info => "",
+        };
+        canvas.draw_fitted(
+            inner_x,
+            bottom_y,
+            inner_w,
+            &format!("{prefix}{}", notice.text),
+            style,
+        );
+        bottom_y = bottom_y.saturating_add(1);
+    }
+    if show_footer {
+        let hint = footer_hint(manager, compact);
+        canvas.draw_fitted(
+            inner_x,
+            bottom_y,
+            inner_w,
+            &hint,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+    }
+    let _ = right_edge;
+}
+
+fn draw_manager_border(
+    canvas: &mut Canvas,
+    panel: Rect,
+    border: BorderStyle,
+    theme: &Theme,
+) -> bool {
+    let style = Style::new(theme.panel_border, theme.panel_bg);
+    if panel.width == 0 || panel.height == 0 {
+        return false;
+    }
+    match border {
+        BorderStyle::Hidden => false,
+        BorderStyle::Minimal => {
+            for dx in 0..panel.width {
+                canvas.set_cell(panel.x.saturating_add(dx), panel.y, '─', style);
+            }
+            panel.height >= 3
+        }
+        BorderStyle::Rounded | BorderStyle::Square => {
+            if panel.width < 2 || panel.height < 2 {
+                return false;
+            }
+            let (tl, tr, bl, br, h, v) = if border == BorderStyle::Rounded {
+                ('╭', '╮', '╰', '╯', '─', '│')
+            } else {
+                ('┌', '┐', '└', '┘', '─', '│')
+            };
+            canvas.set_cell(panel.x, panel.y, tl, style);
+            canvas.set_cell(panel.x.saturating_add(panel.width - 1), panel.y, tr, style);
+            canvas.set_cell(panel.x, panel.y.saturating_add(panel.height - 1), bl, style);
+            canvas.set_cell(
+                panel.x.saturating_add(panel.width - 1),
+                panel.y.saturating_add(panel.height - 1),
+                br,
+                style,
+            );
+            for dx in 1..panel.width.saturating_sub(1) {
+                canvas.set_cell(panel.x.saturating_add(dx), panel.y, h, style);
+                canvas.set_cell(
+                    panel.x.saturating_add(dx),
+                    panel.y.saturating_add(panel.height - 1),
+                    h,
+                    style,
+                );
+            }
+            for dy in 1..panel.height.saturating_sub(1) {
+                canvas.set_cell(panel.x, panel.y.saturating_add(dy), v, style);
+                canvas.set_cell(
+                    panel.x.saturating_add(panel.width - 1),
+                    panel.y.saturating_add(dy),
+                    v,
+                    style,
+                );
+            }
+            true
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_manager_header(
+    canvas: &mut Canvas,
+    manager: &Manager,
+    ui: &UiConfig,
+    theme: &Theme,
+    x: u16,
+    y: u16,
+    width: u16,
+    compact: bool,
+) {
+    let _ = (manager, compact);
+    let title = "LUGTERM MANAGER";
+    let title_style = Style::new(theme.panel_fg, theme.panel_bg).bold();
+    let used = canvas.draw_fitted(x, y, width, title, title_style);
+    let esc = "ESC";
+    let esc_w = text_width(esc) as u16;
+    if width > used + esc_w + 1 {
+        canvas.draw_fitted(
+            x.saturating_add(width.saturating_sub(esc_w)),
+            y,
+            esc_w,
+            esc,
+            Style::new(theme.muted, theme.panel_bg),
+        );
+    }
+    let _ = ui;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_manager_tabs(
+    canvas: &mut Canvas,
+    manager: &Manager,
+    _ui: &UiConfig,
+    theme: &Theme,
+    x: u16,
+    y: u16,
+    width: u16,
+    compact: bool,
+) {
+    let active_style = Style::new(theme.primary, theme.panel_bg).bold();
+    let inactive_style = Style::new(theme.muted, theme.panel_bg);
+    let gap = if compact { " " } else { "  " };
+    let mut cursor_x = x;
+    for (index, section) in ManagerSection::ALL.iter().enumerate() {
+        if cursor_x >= x.saturating_add(width) {
+            break;
+        }
+        let active = manager.section() == *section;
+        let label = if active {
+            format!("[{}]", section.title())
+        } else {
+            section.title().to_owned()
+        };
+        let style = if active { active_style } else { inactive_style };
+        let used = canvas.draw_text(
+            cursor_x,
+            y,
+            x.saturating_add(width).saturating_sub(cursor_x),
+            &label,
+            style,
+        );
+        cursor_x = cursor_x.saturating_add(used);
+        if index + 1 < ManagerSection::ALL.len() && cursor_x < x.saturating_add(width) {
+            let extra = canvas.draw_text(
+                cursor_x,
+                y,
+                x.saturating_add(width).saturating_sub(cursor_x),
+                gap,
+                style,
+            );
+            cursor_x = cursor_x.saturating_add(extra);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_manager_input_row(
+    canvas: &mut Canvas,
+    manager: &Manager,
+    ui: &UiConfig,
+    theme: &Theme,
+    x: u16,
+    y: u16,
+    width: u16,
+    cursor: &mut Option<(u16, u16)>,
+) {
+    let right = x.saturating_add(width);
+    if let Some(prompt) = manager.prompt() {
+        let label_style = Style::new(theme.mode_prompt, theme.panel_bg).bold();
+        let label = format!("{}: ", prompt.label);
+        let used = canvas.draw_fitted(x, y, width, &label, label_style);
+        let input_x = x.saturating_add(used);
+        let available = right.saturating_sub(input_x);
+        if available > 0 {
+            let value = prompt.input.value();
+            let fitted = fit_text(&value, usize::from(available));
+            canvas.draw_text(
+                input_x,
+                y,
+                available,
+                &fitted,
+                Style::new(theme.panel_fg, theme.panel_bg),
+            );
+            let col = prompt.input.cursor_column();
+            let max_col = usize::from(available.saturating_sub(1));
+            let cx = usize::from(input_x) + col.min(max_col);
+            if let Ok(cx) = u16::try_from(cx) {
+                *cursor = Some((cx.min(right.saturating_sub(1)), y));
+            }
+        }
+        return;
+    }
+    if manager.confirm().is_some() {
+        if let Some(confirm) = manager.confirm() {
+            let style = Style::new(theme.mode_confirm, theme.panel_bg).bold();
+            canvas.draw_fitted(x, y, width, &confirm.message, style);
+        }
+        return;
+    }
+    if manager.search_active() {
+        let label_style = Style::new(theme.mode_search, theme.panel_bg).bold();
+        let label = "Search: ";
+        let used = canvas.draw_fitted(x, y, width, label, label_style);
+        let input_x = x.saturating_add(used);
+        let available = right.saturating_sub(input_x);
+        if available > 0 {
+            let query = manager.query();
+            let fitted = fit_text(query, usize::from(available));
+            canvas.draw_text(
+                input_x,
+                y,
+                available,
+                &fitted,
+                Style::new(theme.panel_fg, theme.panel_bg),
+            );
+            let col = text_width(query);
+            let max_col = usize::from(available.saturating_sub(1));
+            let cx = usize::from(input_x) + col.min(max_col);
+            if let Ok(cx) = u16::try_from(cx) {
+                *cursor = Some((cx.min(right.saturating_sub(1)), y));
+            }
+        }
+    } else if !manager.query().is_empty() {
+        let text = format!("Search: {}  (Esc clear)", manager.query());
+        canvas.draw_fitted(
+            x,
+            y,
+            width,
+            &text,
+            Style::new(theme.panel_fg, theme.panel_bg),
+        );
+    } else {
+        canvas.draw_fitted(
+            x,
+            y,
+            width,
+            "Search… (/ to filter)",
+            Style::new(theme.muted, theme.panel_bg).dim(),
+        );
+    }
+    let _ = ui;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_manager_list(
+    canvas: &mut Canvas,
+    manager: &Manager,
+    ui: &UiConfig,
+    theme: &Theme,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    compact: bool,
+) {
+    let section = manager.section();
+    let count = manager.filtered_count(section);
+    if count == 0 {
+        let message = empty_message(manager, section);
+        let style = Style::new(theme.muted, theme.panel_bg).dim();
+        canvas.draw_fitted(x, y, width, &message, style);
+        return;
+    }
+    let selected = manager.selected_index(section).min(count - 1);
+    let height_usize = usize::from(height);
+    let start = if selected >= height_usize {
+        selected + 1 - height_usize
+    } else {
+        0
+    };
+    let selected_style = Style::new(theme.selection_fg, theme.selection_bg);
+    let normal_style = Style::new(theme.panel_fg, theme.panel_bg);
+    let muted_style = Style::new(theme.muted, theme.panel_bg);
+    let marker = ui.symbols.selected.as_str();
+    let row_full_width = width;
+    let scroll_gutter = if count > height_usize { 2 } else { 0 };
+    let content_width = width.saturating_sub(scroll_gutter);
+
+    for visible_index in 0..height_usize {
+        let item_index = start + visible_index;
+        if item_index >= count {
+            break;
+        }
+        let row = y.saturating_add(u16::try_from(visible_index).unwrap_or(u16::MAX));
+        let is_selected = item_index == selected;
+        if is_selected {
+            canvas.fill_rect(x, row, row_full_width, 1, selected_style);
+        } else {
+            canvas.fill_rect(x, row, row_full_width, 1, normal_style);
+        }
+        let base_style = if is_selected {
+            selected_style
+        } else {
+            normal_style
+        };
+        let marker_style = if is_selected {
+            selected_style
+        } else {
+            muted_style
+        };
+        let marker_text = if is_selected {
+            format!("{marker} ")
+        } else {
+            "  ".to_owned()
+        };
+        let used = canvas.draw_text(x, row, content_width, &marker_text, marker_style);
+        let content_x = x.saturating_add(used);
+        let available = content_width.saturating_sub(used);
+        let spans = list_row_spans(
+            manager,
+            section,
+            item_index,
+            theme,
+            ui,
+            base_style,
+            muted_style,
+            compact,
+        );
+        let mut cx = content_x;
+        for item in spans {
+            if cx >= x.saturating_add(content_width) {
+                break;
+            }
+            let item_style = if is_selected {
+                selected_style
+            } else {
+                item.style
+            };
+            let drawn = canvas.draw_text(
+                cx,
+                row,
+                x.saturating_add(content_width).saturating_sub(cx),
+                &item.text,
+                item_style,
+            );
+            cx = cx.saturating_add(drawn);
+        }
+        let _ = available;
+        if scroll_gutter > 0 {
+            if visible_index == 0 && start > 0 {
+                canvas.draw_text(
+                    x.saturating_add(width.saturating_sub(1)),
+                    row,
+                    width.saturating_sub(width.saturating_sub(1)),
+                    "↑",
+                    muted_style,
+                );
+            } else if visible_index + 1 == height_usize && start + height_usize < count {
+                canvas.draw_text(
+                    x.saturating_add(width.saturating_sub(1)),
+                    row,
+                    width.saturating_sub(width.saturating_sub(1)),
+                    "↓",
+                    muted_style,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_row_spans(
+    manager: &Manager,
+    section: ManagerSection,
+    index: usize,
+    theme: &Theme,
+    ui: &UiConfig,
+    base_style: Style,
+    muted_style: Style,
+    compact: bool,
+) -> Vec<Span> {
+    let panel_bg = theme.panel_bg;
+    let active_marker = theme.primary;
+    let active_symbol = ui.symbols.active.as_str();
+    let inactive_symbol = ui.symbols.inactive.as_str();
+    match section {
+        ManagerSection::Sessions => {
+            let sessions = manager.filtered_sessions();
+            let Some(session) = sessions.get(index).copied() else {
+                return Vec::new();
+            };
+            let current = manager.current_session_id() == Some(session.id.as_str());
+            let marker = if current {
+                active_symbol
+            } else {
+                inactive_symbol
+            };
+            let marker_style = if base_style.bg == theme.selection_bg {
+                base_style
+            } else if current {
+                Style::new(active_marker, panel_bg).bold()
+            } else {
+                muted_style
+            };
+            let mut spans = vec![span(format!("{marker} {}", session.name), marker_style)];
+            if !compact {
+                let panes: usize = session.windows.iter().map(|w| w.panes.len()).sum();
+                let mut details = format!(
+                    "  {} {} · {panes} {}",
+                    session.windows.len(),
+                    if session.windows.len() == 1 {
+                        "window"
+                    } else {
+                        "windows"
+                    },
+                    if panes == 1 { "pane" } else { "panes" }
+                );
+                let running = session
+                    .windows
+                    .iter()
+                    .flat_map(|window| window.panes.iter())
+                    .filter(|pane| pane.activity.state == crate::activity::ActivityState::Running)
+                    .count();
+                if running > 0 {
+                    details.push_str(&format!(" · {running} {}", ui.status.labels.running));
+                }
+                if session.attached_clients > 0 {
+                    details.push_str(&format!(" · {} attached", session.attached_clients));
+                }
+                if let Some(group) = &session.group {
+                    details.push_str(&format!(" · {group}"));
+                }
+                spans.push(span(details, muted_style));
+            }
+            spans
+        }
+        ManagerSection::Windows => {
+            let windows = manager.filtered_windows();
+            let Some(window) = windows.get(index).copied() else {
+                return Vec::new();
+            };
+            let marker = if window.active {
+                active_symbol
+            } else {
+                inactive_symbol
+            };
+            let marker_style = if base_style.bg == theme.selection_bg {
+                base_style
+            } else if window.active {
+                Style::new(active_marker, panel_bg).bold()
+            } else {
+                muted_style
+            };
+            let mut spans = vec![span(
+                format!("{marker} {}: {}", window.index, window.name),
+                marker_style,
+            )];
+            if !compact {
+                let pane_label = if window.panes.len() == 1 {
+                    "pane"
+                } else {
+                    "panes"
+                };
+                let mut details = format!("  {} {pane_label}", window.panes.len());
+                if window.zoomed {
+                    details.push_str(" · zoom");
+                }
+                spans.push(span(details, muted_style));
+            }
+            spans
+        }
+        ManagerSection::Panes => {
+            let panes = manager.filtered_panes();
+            let Some(pane) = panes.get(index).copied() else {
+                return Vec::new();
+            };
+            let marker = if pane.active {
+                active_symbol
+            } else {
+                inactive_symbol
+            };
+            let marker_style = if base_style.bg == theme.selection_bg {
+                base_style
+            } else if pane.active {
+                Style::new(active_marker, panel_bg).bold()
+            } else {
+                muted_style
+            };
+            let mut spans = vec![span(
+                format!("{marker} {} · {}", pane.index, pane.title),
+                marker_style,
+            )];
+            if !compact {
+                let state_color = state_color(theme, pane.activity.state);
+                let state_style = if base_style.bg == theme.selection_bg {
+                    base_style
+                } else {
+                    Style::new(state_color, panel_bg)
+                };
+                spans.push(span(
+                    format!("  {}", pane.activity.state.label()),
+                    state_style,
+                ));
+                if let Some(agent) = &pane.activity.agent {
+                    spans.push(span(format!(" · {agent}"), muted_style));
+                } else if let Some(process) = pane
+                    .activity
+                    .foreground
+                    .as_ref()
+                    .or(pane.activity.process.as_ref())
+                {
+                    spans.push(span(format!(" · {process}"), muted_style));
+                }
+                let mut details = format!(" · {}x{}", pane.width, pane.height);
+                if pane.marked {
+                    details.push_str(" · marked");
+                }
+                if pane.zoomed {
+                    details.push_str(" · zoom");
+                }
+                if pane.hidden {
+                    details.push_str(" · hidden");
+                }
+                spans.push(span(details, muted_style));
+            }
+            spans
+        }
+        ManagerSection::Actions => {
+            let actions = manager.filtered_actions();
+            let Some(action) = actions.get(index).copied() else {
+                return Vec::new();
+            };
+            let label_style = Style::new(theme.panel_fg, panel_bg).bold();
+            let mut spans = vec![span(action.label.to_owned(), label_style)];
+            if !compact {
+                spans.push(span(format!("  {}", action.description), muted_style));
+            }
+            spans
+        }
+    }
+}
+
+fn state_color(theme: &Theme, state: crate::activity::ActivityState) -> UiColor {
+    use crate::activity::ActivityState;
+    match state {
+        ActivityState::Running => theme.running,
+        ActivityState::Idle => theme.idle,
+        ActivityState::Waiting => theme.waiting,
+        ActivityState::Busy => theme.primary,
+        ActivityState::Error => theme.error,
+        ActivityState::Exited | ActivityState::Unknown => theme.muted,
+    }
+}
+
+fn empty_message(manager: &Manager, section: ManagerSection) -> String {
+    let query = manager.query().trim();
+    if !query.is_empty() {
+        return match section {
+            ManagerSection::Sessions => format!("No sessions match \"{query}\""),
+            ManagerSection::Windows => format!("No windows match \"{query}\""),
+            ManagerSection::Panes => format!("No panes match \"{query}\""),
+            ManagerSection::Actions => format!("No actions match \"{query}\""),
+        };
+    }
+    match section {
+        ManagerSection::Sessions => "No sessions yet — press n to create one".to_owned(),
+        ManagerSection::Windows => "No windows in the selected session".to_owned(),
+        ManagerSection::Panes => "No panes in the selected window".to_owned(),
+        ManagerSection::Actions => "No actions match".to_owned(),
+    }
+}
+
+fn footer_hint(manager: &Manager, compact: bool) -> String {
+    match manager.mode() {
+        InteractionMode::Prompt => "Enter Submit  Esc Cancel  Ctrl-U Clear".to_owned(),
+        InteractionMode::Confirm => "y/Enter Confirm  n/Esc Cancel".to_owned(),
+        InteractionMode::Search => {
+            if compact {
+                "Type filter  ↑↓  Enter  Esc  Tab".to_owned()
+            } else {
+                "Type filter  ↑↓ Move  Enter Apply  Esc Clear  Tab Tabs".to_owned()
+            }
+        }
+        InteractionMode::Help => String::new(),
+        InteractionMode::Normal | InteractionMode::Manager => {
+            if compact {
+                match manager.section() {
+                    ManagerSection::Sessions => "↑↓ Enter n r x / Tab Esc".to_owned(),
+                    ManagerSection::Windows => "↑↓ Enter n r x [ ] / Esc".to_owned(),
+                    ManagerSection::Panes => "↑↓ Enter s d x z +- / Esc".to_owned(),
+                    ManagerSection::Actions => "↑↓ Enter / Tab Esc".to_owned(),
+                }
+            } else {
+                match manager.section() {
+                    ManagerSection::Sessions => {
+                        "↑↓ Move  Enter Switch  n/r/x  / Search  Tab  Esc Close".to_owned()
+                    }
+                    ManagerSection::Windows => {
+                        "↑↓ Move  Enter Select  n/r/x  [ ]  / Search  Tab  Esc Close".to_owned()
+                    }
+                    ManagerSection::Panes => {
+                        "↑↓ Move  Enter Focus  s/d Split  z/x  +/- Size  / Search  Esc".to_owned()
+                    }
+                    ManagerSection::Actions => {
+                        "↑↓ Move  Enter Run  / Search  Tab  Esc Close".to_owned()
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_manager_fallback(
+    canvas: &mut Canvas,
+    manager: &Manager,
+    ui: &UiConfig,
+    theme: &Theme,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    cursor: &mut Option<(u16, u16)>,
+) {
+    let title = format!("{}  Esc", ui.modes.manager);
+    canvas.draw_fitted(
+        x,
+        y,
+        width,
+        &title,
+        Style::new(theme.primary, theme.panel_bg).bold(),
+    );
+    if height >= 2 {
+        if let Some(prompt) = manager.prompt() {
+            let text = format!("{}: {}", prompt.label, prompt.input.value());
+            canvas.draw_fitted(
+                x,
+                y.saturating_add(1),
+                width,
+                &text,
+                Style::new(theme.panel_fg, theme.panel_bg),
+            );
+            let cx = x.saturating_add(u16::try_from(text_width(&text)).unwrap_or(width));
+            if width > 0 {
+                *cursor = Some((
+                    cx.min(x.saturating_add(width.saturating_sub(1))),
+                    y.saturating_add(1),
+                ));
+            }
+        } else if manager.search_active() {
+            let text = format!("Search: {}", manager.query());
+            canvas.draw_fitted(
+                x,
+                y.saturating_add(1),
+                width,
+                &text,
+                Style::new(theme.panel_fg, theme.panel_bg),
+            );
+            let cx = x.saturating_add(u16::try_from(text_width(&text)).unwrap_or(width));
+            if width > 0 {
+                *cursor = Some((
+                    cx.min(x.saturating_add(width.saturating_sub(1))),
+                    y.saturating_add(1),
+                ));
+            }
+        } else {
+            let selected = selected_label(manager);
+            canvas.draw_fitted(
+                x,
+                y.saturating_add(1),
+                width,
+                &selected,
+                Style::new(theme.panel_fg, theme.panel_bg),
+            );
+        }
+    }
+}
+
+fn selected_label(manager: &Manager) -> String {
+    match manager.section() {
+        ManagerSection::Sessions => manager
+            .filtered_sessions()
+            .get(manager.selected_index(ManagerSection::Sessions))
+            .map(|session| session.name.clone())
+            .unwrap_or_else(|| "No sessions".to_owned()),
+        ManagerSection::Windows => manager
+            .filtered_windows()
+            .get(manager.selected_index(ManagerSection::Windows))
+            .map(|window| format!("{}: {}", window.index, window.name))
+            .unwrap_or_else(|| "No windows".to_owned()),
+        ManagerSection::Panes => manager
+            .filtered_panes()
+            .get(manager.selected_index(ManagerSection::Panes))
+            .map(|pane| format!("{}: {}", pane.index, pane.title))
+            .unwrap_or_else(|| "No panes".to_owned()),
+        ManagerSection::Actions => manager
+            .filtered_actions()
+            .get(manager.selected_index(ManagerSection::Actions))
+            .map(|action| action.label.to_owned())
+            .unwrap_or_else(|| "No actions".to_owned()),
+    }
+}
+
+/// Creates a small deterministic snapshot for tests and snapshots.
+#[cfg(test)]
+pub(crate) fn test_snapshot(panes: Vec<PaneView>) -> Snapshot {
+    let ui = UiConfig::default();
+    let windows = vec![
+        crate::protocol::WindowSummary {
+            index: 1,
+            name: "editor".to_owned(),
+            active: true,
+            panes: panes.len(),
+        },
+        crate::protocol::WindowSummary {
+            index: 2,
+            name: "logs".to_owned(),
+            active: false,
+            panes: 1,
+        },
+    ];
+    Snapshot {
+        session_id: "s1".to_owned(),
+        session: "development".to_owned(),
+        width: 80,
+        height: 23,
+        windows,
+        active_window: Some("editor".to_owned()),
+        active_window_index: Some(1),
+        panes,
+        active_pane: Some("p1".to_owned()),
+        leader: "M-space".to_owned(),
+        marked: Vec::new(),
+        ui: Box::new(ui),
+    }
+}
+
+/// Creates a deterministic pane view for renderer tests.
+#[cfg(test)]
+pub(crate) fn test_pane(
+    id: &str,
+    index: u32,
+    title: &str,
+    active: bool,
+    rect: Rect,
+    content: Rect,
+    lines: Vec<&str>,
+) -> PaneView {
+    use crate::activity::{ActivityState, ProcessActivity};
+    PaneView {
+        id: id.to_owned(),
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        active,
+        zoomed: false,
+        lines: lines.into_iter().map(str::to_owned).collect(),
+        cursor_x: 0,
+        cursor_y: 0,
+        cursor_visible: active,
+        app_cursor: false,
+        index,
+        title: title.to_owned(),
+        cwd: None,
+        marked: false,
+        activity: ProcessActivity {
+            state: if active {
+                ActivityState::Running
+            } else {
+                ActivityState::Idle
+            },
+            process: Some("sh".to_owned()),
+            foreground: active.then(|| "hx".to_owned()),
+            agent: None,
+            exit_code: None,
+        },
+        content_x: content.x,
+        content_y: content.y,
+        content_width: content.width,
+        content_height: content.height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{HeaderField, ThemePreset};
+    use crate::layout::Rect;
+    use crate::tui::manager::{ACTIONS, Manager};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn sample_snapshot() -> Snapshot {
+        let left = Rect::new(0, 0, 40, 23);
+        let left_content = Rect::new(2, 1, 37, 21);
+        let right = Rect::new(40, 0, 40, 23);
+        let right_content = Rect::new(42, 1, 37, 21);
+        let panes = vec![
+            test_pane(
+                "p1",
+                1,
+                "editor",
+                true,
+                left,
+                left_content,
+                vec!["$ hx src/main.rs"],
+            ),
+            test_pane(
+                "p2",
+                2,
+                "tests",
+                false,
+                right,
+                right_content,
+                vec!["$ cargo test"],
+            ),
+        ];
+        test_snapshot(panes)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn status_bar_visibility_and_positions() {
+        let ui = UiConfig::default();
+        assert!(status_visible(&ui, 80, 24));
+        assert!(!status_visible(&ui, 80, 2));
+        assert!(!status_visible(&ui, 10, 24));
+        let mut hidden = ui.clone();
+        hidden.status.position = StatusPosition::Hidden;
+        assert!(!status_visible(&hidden, 80, 24));
+    }
+
+    #[test]
+    fn pane_header_is_responsive_and_preserves_title_and_focus() {
+        let ui = UiConfig::default();
+        let snapshot = sample_snapshot();
+        let pane = &snapshot.panes[0];
+        let full = pane_header_text(pane, &ui, 50);
+        assert!(full.starts_with('●'));
+        assert!(full.contains("editor"));
+        assert!(full.contains("hx"));
+        assert!(full.contains("RUNNING"));
+        let narrow = pane_header_text(pane, &ui, 12);
+        assert!(narrow.starts_with('●'));
+        assert!(narrow.contains("editor"));
+        assert!(!narrow.contains("RUNNING"));
+        let tiny = pane_header_text(pane, &ui, 4);
+        assert!(tiny.starts_with('●'));
+        assert!(text_width(&tiny) <= 4);
+        assert_eq!(pane_header_text(pane, &ui, 0), "");
+    }
+
+    #[test]
+    fn header_fields_are_configurable_and_process_truncates() {
+        let mut ui = UiConfig::default();
+        ui.pane.header_fields = vec![HeaderField::Title, HeaderField::Process];
+        let mut snapshot = sample_snapshot();
+        snapshot.panes[0].activity.foreground = Some("very-long-process-name".to_owned());
+        let text = pane_header_text(&snapshot.panes[0], &ui, 22);
+        assert!(text.contains("editor"));
+        assert!(text.contains("very"));
+        assert!(text_width(&text) <= 22);
+    }
+
+    #[test]
+    fn default_workspace_plain_render_has_cards_and_minimal_status() {
+        let snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(frame.status_visible);
+        assert!(
+            plain.contains("╭─ ● 1 · editor · hx · RUNNING"),
+            "plain:\n{plain}"
+        );
+        assert!(plain.contains("╰"));
+        assert!(plain.contains("NORMAL"));
+        assert!(plain.contains("development"));
+        assert!(plain.contains("[1:editor]") || plain.contains("1:editor"));
+        assert!(plain.contains("2 panes"));
+        assert!(plain.contains("connected"));
+        assert_eq!(frame.cursor, Some((2, 1)));
+    }
+
+    #[test]
+    fn focused_and_unfocused_panes_use_distinct_styles() {
+        let snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::TrueColor);
+        let focused = frame.canvas.cell(0, 0).expect("focused border");
+        let unfocused = frame.canvas.cell(40, 0).expect("unfocused border");
+        let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
+        assert_eq!(focused.style.fg, theme.border_focused);
+        assert_eq!(unfocused.style.fg, theme.border_unfocused);
+        assert!(focused.style.attrs & ATTR_BOLD != 0);
+    }
+
+    #[test]
+    fn status_bar_top_and_hidden_work() {
+        let mut snapshot = sample_snapshot();
+        snapshot.ui.status.position = StatusPosition::Top;
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.lines().next().unwrap_or_default().contains("NORMAL"));
+        assert!(plain.contains("╭─ ● 1 · editor"), "plain:\n{plain}");
+        let mut hidden = snapshot.clone();
+        hidden.ui.status.position = StatusPosition::Hidden;
+        let frame = build_frame(&hidden, &manager, 80, 24, true, ColorMode::Mono);
+        assert!(!frame.status_visible);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(!plain.contains("NORMAL"));
+        assert!(plain.contains("╭─ ● 1 · editor"), "plain:\n{plain}");
+    }
+
+    #[test]
+    fn status_bar_custom_components_and_labels() {
+        let mut snapshot = sample_snapshot();
+        snapshot.ui.status.left = vec![StatusComponent::Leader, StatusComponent::Session];
+        snapshot.ui.status.center = vec![StatusComponent::WindowList];
+        snapshot.ui.status.right = vec![StatusComponent::PaneCount, StatusComponent::Connection];
+        snapshot.ui.status.separator = "|".to_owned();
+        snapshot.ui.status.labels.connected = "online".to_owned();
+        snapshot.ui.status.labels.panes = "split panes".to_owned();
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        let status_line = plain.lines().last().unwrap_or_default();
+        assert!(status_line.contains("leader M-space"));
+        assert!(status_line.contains("|"));
+        assert!(status_line.contains("1:editor 2:logs"));
+        assert!(status_line.contains("2 split panes"));
+        assert!(status_line.contains("online"));
+    }
+
+    #[test]
+    fn status_bar_narrow_terminal_does_not_overflow_and_keeps_mode() {
+        let snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 24, 10, false, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("NORMAL"));
+        for line in plain.lines() {
+            assert!(text_width(line) <= 24);
+        }
+    }
+
+    #[test]
+    fn colors_fall_back_in_ansi16_and_mono_modes() {
+        let snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::TrueColor);
+        let truecolor = frame.to_ansi(ColorMode::TrueColor);
+        assert!(truecolor.contains("38;2;"));
+        let mono = frame.to_ansi(ColorMode::Mono);
+        assert!(!mono.contains("38;2;"));
+        let ansi16 = frame.to_ansi(ColorMode::Ansi16);
+        assert!(!ansi16.contains("38;2;"));
+    }
+
+    #[test]
+    fn manager_opens_centered_and_renders_sections() {
+        let snapshot = sample_snapshot();
+        let mut manager = Manager::new();
+        manager.set_context(Some("s1".to_owned()), Some("p1".to_owned()));
+        manager.set_state(manager_state());
+        manager.open();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("LUGTERM MANAGER"));
+        assert!(plain.contains("[Sessions]"));
+        assert!(plain.contains("development"));
+        assert!(plain.contains("Manage your workspace"));
+        let (panel, compact) = manager_panel(80, 24, &snapshot.ui);
+        assert!(!compact);
+        assert!(panel.x > 0 && panel.y > 0);
+        assert!((panel.width as u32) < 80 && (panel.height as u32) < 24);
+        assert!(plain.contains("NORMAL") || plain.contains("MANAGER"));
+    }
+
+    #[test]
+    fn manager_search_prompt_confirm_and_error_render() {
+        let snapshot = sample_snapshot();
+        let mut manager = Manager::new();
+        manager.set_context(Some("s1".to_owned()), Some("p1".to_owned()));
+        manager.set_state(manager_state());
+        manager.open();
+        manager.handle_key(&key(KeyCode::Char('/')));
+        manager.handle_key(&key(KeyCode::Char('d')));
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("SEARCH"));
+        assert!(plain.contains("Search: d"));
+        assert!(frame.cursor.is_some());
+
+        manager.handle_key(&key(KeyCode::Esc));
+        manager.handle_key(&key(KeyCode::Char('n')));
+        manager.handle_key(&key(KeyCode::Enter));
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("PROMPT"));
+        assert!(plain.contains("New session name"));
+        assert!(frame.cursor.is_some());
+
+        manager.handle_key(&key(KeyCode::Esc));
+        manager.handle_key(&key(KeyCode::Char('x')));
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("CONFIRM"));
+        assert!(plain.contains("Close session"));
+
+        manager.handle_key(&key(KeyCode::Char('n')));
+        manager.set_notice(NoticeKind::Error, "session 'bad' already exists");
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("Error:"));
+        assert!(plain.contains("already exists"));
+    }
+
+    #[test]
+    fn manager_sections_render_windows_panes_actions() {
+        let snapshot = sample_snapshot();
+        let mut manager = Manager::new();
+        manager.set_context(Some("s1".to_owned()), Some("p1".to_owned()));
+        manager.set_state(manager_state());
+        manager.open();
+        manager.handle_key(&key(KeyCode::Tab));
+        let windows = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono)
+            .canvas
+            .to_plain_trimmed();
+        assert!(windows.contains("1: editor"));
+        assert!(windows.contains("2: logs"));
+        manager.handle_key(&key(KeyCode::Tab));
+        let panes = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono)
+            .canvas
+            .to_plain_trimmed();
+        assert!(panes.contains("1 · editor"));
+        assert!(panes.contains("RUNNING"));
+        assert!(panes.contains("hx"));
+        manager.handle_key(&key(KeyCode::Tab));
+        for action in ACTIONS {
+            let actions = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono)
+                .canvas
+                .to_plain_trimmed();
+            assert!(actions.contains(action.label), "missing {}", action.label);
+            manager.handle_key(&key(KeyCode::Down));
+        }
+    }
+
+    #[test]
+    fn help_overlay_renders_shortcuts_modes_and_scrolls() {
+        let snapshot = sample_snapshot();
+        let manager = Manager::new();
+        let mut help = HelpOverlay::new();
+        help.open();
+        let frame =
+            build_frame_with_help(&snapshot, &manager, &help, 90, 28, true, ColorMode::Mono);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("LUGTERM HELP"), "{plain}");
+        assert!(plain.contains("Prefix: Alt+Space"), "{plain}");
+        assert!(plain.contains("Workspace shortcuts"), "{plain}");
+        assert!(plain.contains("Show this help"), "{plain}");
+        assert!(plain.contains("Open the Lugterm Manager"), "{plain}");
+        assert!(plain.contains("HELP"), "{plain}");
+        assert_eq!(frame.cursor, None);
+        let visible = help_visible_rows(90, 28, &snapshot.ui);
+        assert!(visible > 0);
+        let total = help_entries(&snapshot.leader).len();
+        assert!(visible < total, "help should require scrolling at 90x28");
+        help.handle_key(&key(KeyCode::End), visible, total);
+        let scrolled =
+            build_frame_with_help(&snapshot, &manager, &help, 90, 28, true, ColorMode::Mono)
+                .canvas
+                .to_plain_trimmed();
+        assert!(
+            scrolled.contains("Clear prompt or search input"),
+            "{scrolled}"
+        );
+        help.handle_key(&key(KeyCode::Home), visible, total);
+        assert_eq!(help.scroll(), 0);
+        for (cols, rows) in [(36, 12), (20, 6), (5, 3), (1, 1)] {
+            let frame = build_frame_with_help(
+                &snapshot,
+                &manager,
+                &help,
+                cols,
+                rows,
+                true,
+                ColorMode::Mono,
+            );
+            let plain = frame.canvas.to_plain_trimmed();
+            for line in plain.lines() {
+                assert!(
+                    text_width(line) <= usize::from(cols),
+                    "help overflow at {cols}x{rows}: '{line}'"
+                );
+            }
+            assert!(plain.lines().count() <= usize::from(rows).max(1));
+        }
+    }
+
+    #[test]
+    fn manager_compact_modes_fit_tiny_terminals() {
+        let snapshot = sample_snapshot();
+        let mut manager = Manager::new();
+        manager.set_context(Some("s1".to_owned()), Some("p1".to_owned()));
+        manager.set_state(manager_state());
+        manager.open();
+        for (cols, rows) in [(80, 24), (40, 10), (20, 6), (12, 4), (5, 3), (1, 1)] {
+            let frame = build_frame(&snapshot, &manager, cols, rows, true, ColorMode::Mono);
+            let plain = frame.canvas.to_plain_trimmed();
+            for line in plain.lines() {
+                assert!(
+                    text_width(line) <= usize::from(cols),
+                    "overflow at {cols}x{rows}: '{line}'"
+                );
+            }
+            assert!(plain.lines().count() <= usize::from(rows).max(1));
+        }
+    }
+
+    #[test]
+    fn planner_panel_fits_all_normal_sizes_without_overflow() {
+        let ui = UiConfig::default();
+        for cols in [48u16, 60, 80, 120, 200] {
+            for rows in [14u16, 20, 24, 40, 60] {
+                let (panel, compact) = manager_panel(cols, rows, &ui);
+                assert!(!compact);
+                assert!(panel.x + panel.width <= cols);
+                assert!(panel.y + panel.height <= rows);
+                assert!(panel.width > 0 && panel.height > 0);
+            }
+        }
+    }
+
+    fn manager_state() -> Vec<crate::protocol::ManagerSession> {
+        use crate::activity::ActivityState;
+        use crate::protocol::{ManagerPane, ManagerSession, ManagerWindow};
+        vec![ManagerSession {
+            id: "s1".to_owned(),
+            name: "development".to_owned(),
+            active: true,
+            group: None,
+            attached_clients: 1,
+            windows: vec![
+                ManagerWindow {
+                    id: "w1".to_owned(),
+                    index: 1,
+                    name: "editor".to_owned(),
+                    active: true,
+                    zoomed: false,
+                    panes: vec![ManagerPane {
+                        id: "p1".to_owned(),
+                        index: 1,
+                        title: "editor".to_owned(),
+                        active: true,
+                        zoomed: false,
+                        hidden: false,
+                        marked: false,
+                        command: None,
+                        cwd: None,
+                        pid: Some(100),
+                        width: 40,
+                        height: 23,
+                        activity: crate::activity::ProcessActivity {
+                            state: ActivityState::Running,
+                            process: Some("sh".to_owned()),
+                            foreground: Some("hx".to_owned()),
+                            agent: None,
+                            exit_code: None,
+                        },
+                    }],
+                },
+                ManagerWindow {
+                    id: "w2".to_owned(),
+                    index: 2,
+                    name: "logs".to_owned(),
+                    active: false,
+                    zoomed: false,
+                    panes: Vec::new(),
+                },
+            ],
+        }]
+    }
+
+    #[test]
+    fn theme_presets_change_rendered_colors() {
+        let mut snapshot = sample_snapshot();
+        snapshot.ui.theme = crate::config::ThemeConfig::from_preset(ThemePreset::Light);
+        let manager = Manager::new();
+        let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::TrueColor);
+        let cell = frame.canvas.cell(0, 0).expect("cell");
+        let light = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
+        assert_eq!(cell.style.bg, light.background);
+    }
+}

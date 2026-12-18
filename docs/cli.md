@@ -142,13 +142,14 @@ by normal input handling; they live for the server's lifetime.
 ```text
 lugterm config path
 lugterm config show [--effective]
-lugterm config get <leader|shell|scrollback|hooks>
+lugterm config get <leader|shell|scrollback|hooks|ui.*>
 lugterm config validate [FILE]
 ```
 
 `config validate` reports KDL syntax and semantic errors with `file:line:column`
-and exits with code `8`. See `docs/configuration.md` for the supported KDL
-schema.
+and exits with code `8`. `config get` accepts top-level keys and dotted UI keys
+such as `ui.status.position`, `ui.theme.preset`, and `ui.manager.width`. See
+[docs/configuration.md](configuration.md) and [docs/tui.md](tui.md).
 
 ### Server and status
 
@@ -166,8 +167,8 @@ Commands other than `server` auto-start a background server when none is
 running. `server status` and top-level `status` do not auto-start and exit `3`
 when unavailable. `server start` and `server restart` print the server status
 (JSON with `--json`). `server restart` terminates live sessions; `reload`
-applies leader, shell, scrollback limit for new panes, and config hooks to the
-running server.
+applies leader, shell, scrollback limit for new panes, config hooks, and live UI
+theme/status/border/manager settings to the running server.
 
 ### Hooks
 
@@ -191,21 +192,25 @@ and captured output.
 ### Attach client and keybindings
 
 `lugterm attach [SESSION]` (or `session attach`) opens an interactive client on
-the terminal. The leader key defaults to `Ctrl-b` and is configurable via
+the terminal. The leader key defaults to `Alt+Space` (`M-space`) and is configurable via
 `leader "C-a"` in `config.kdl`. Prefix actions:
 
 | Keys after leader | Action |
 |---|---|
+| `?` | Open/close the keyboard shortcuts help overlay |
+| `m` | Open the Lugterm Manager |
 | `d` | Detach (session keeps running) |
 | `c` | New window |
 | `n` / `p` | Next / previous window |
 | `%` / `"` | Split right / split down |
 | `h` `j` `k` `l` or arrows | Focus pane left/down/up/right |
-| `o` / `;` | Next panel / previous focused pane |
+| `o` / `;` | Next pane / previously focused pane |
 | `x` | Close active pane |
 | `z` | Toggle pane zoom |
 
-Normal input is forwarded to the active pane with terminal resize propagation.
+While the help overlay or Lugterm Manager is open it owns keyboard input; no
+keys are forwarded to a pane until it closes. Normal input is forwarded to the
+active pane with terminal resize propagation.
 The client uses the smallest attached client size for the session. Detaching or
 closing the connection leaves the session and processes running; reattaching
 resumes with the current screen and scrollback. Terminal raw mode and alternate

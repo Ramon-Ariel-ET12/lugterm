@@ -242,6 +242,81 @@ fn config_commands_validate_and_inspect_kdl() {
 }
 
 #[test]
+fn config_commands_validate_and_inspect_ui_settings() {
+    let env = TestEnv::new("config-ui");
+    let config = env.root.join("ui.kdl");
+    std::fs::write(
+        &config,
+        r##"
+        ui {
+            border "minimal"
+            header #true
+            header-fields "index" "title" "state"
+            status {
+                position "top"
+                left "mode" "session"
+                right "pane-count" "connection"
+                separator "|"
+                labels {
+                    connected "online"
+                }
+            }
+            manager {
+                width 80
+                height 70
+                backdrop #false
+            }
+            theme {
+                preset "light"
+                primary "#123456"
+            }
+        }
+        "##,
+    )
+    .unwrap();
+    let show = env.run_with_config(Some(&config), &["config", "show"]);
+    assert_success(&show, "config show ui");
+    let text = stdout(&show);
+    assert!(text.contains("ui {"), "{text}");
+    assert!(text.contains("border \"minimal\""), "{text}");
+    assert!(text.contains("preset \"light\""), "{text}");
+    assert!(text.contains("#true"), "{text}");
+
+    for (key, expected) in [
+        ("ui.status.position", "top"),
+        ("ui.theme.preset", "light"),
+        ("ui.theme.primary", "#123456"),
+        ("ui.manager.width", "80"),
+        ("ui.activity.enabled", "true"),
+        ("ui.status.labels.connected", "online"),
+        ("ui.modes.help", "HELP"),
+        ("ui.pane.header-fields", "index title state"),
+    ] {
+        let output = env.run_with_config(Some(&config), &["config", "get", key]);
+        assert_success(&output, &format!("config get {key}"));
+        assert_eq!(stdout(&output).trim(), expected, "key {key}");
+    }
+
+    let validate = env.run_with_config(Some(&config), &["config", "validate"]);
+    assert_success(&validate, "config validate ui");
+
+    let bad = env.root.join("bad-ui.kdl");
+    std::fs::write(&bad, "ui {\n  theme {\n    primary \"nope\"\n  }\n}\n").unwrap();
+    let invalid = env.run(&["config", "validate", bad.to_str().unwrap()]);
+    assert_eq!(invalid.status.code(), Some(8));
+    assert!(
+        stderr(&invalid).contains("bad-ui.kdl:3:5"),
+        "{}",
+        stderr(&invalid)
+    );
+    assert!(
+        stderr(&invalid).contains("invalid color"),
+        "{}",
+        stderr(&invalid)
+    );
+}
+
+#[test]
 fn completions_are_generated_for_all_shells() {
     for shell in ["bash", "zsh", "fish", "nushell"] {
         let output = Command::new(BIN)

@@ -21,8 +21,20 @@ IPC client (client.rs)  <--JSON frames-->  server (server.rs)
 - `src/cli/` (presentation) parses arguments with Clap and renders human/JSON
   responses. It contains no runtime business logic; commands call the server
   through `src/client.rs`.
-- `src/attach.rs` is the interactive TUI client. It renders snapshots pushed by
-  the server and forwards input/resize/prefix actions as IPC requests.
+- `src/attach.rs` is the interactive TUI client event loop. It renders snapshots
+  pushed by the server, owns the local manager/prompt/search/focus state,
+  requests authoritative manager state, and maps manager actions and prefix
+  keys onto the same IPC requests used by the CLI.
+- `src/tui/` is the presentation layer: `canvas.rs` (unicode cell buffer +
+  ANSI output with color-capability fallback), `ansi.rs` (server row SGR
+  parsing), `theme.rs` (preset/override resolution and truecolor/256/16/mono
+  detection), `manager.rs` (pure manager state machine: navigation, ranked
+  fuzzy filtering, selection recovery, text inputs, confirmations, quick-action
+  commands), and `render.rs` (pane cards/headers, responsive status bar, and
+  floating manager composition).
+- `src/activity.rs` inspects OS process state (Linux `/proc` foreground process
+  group/name) and configured agent rules into serializable `ProcessActivity`
+  data. It is independent of rendering and never lives in the TUI.
 - `src/engine.rs` is the authoritative application engine. It owns sessions,
   windows, panes, layout trees, terminal screens, buffers, groups, and hooks as
   pure state. Mutations return `Effect` values (spawn/write/resize/kill pane,
@@ -33,7 +45,9 @@ IPC client (client.rs)  <--JSON frames-->  server (server.rs)
   movement, erase/scroll regions, SGR/256/true color, alternate screen,
   scrollback, titles, bracketed-paste and cursor-key modes, status queries.
 - `src/config/` resolves XDG paths (`paths.rs`) and parses/validates KDL
-  configuration (`mod.rs`).
+  configuration (`mod.rs`, `ui.rs`): runtime settings, hooks, theme palette
+  presets/overrides, pane card/header fields, status components/labels, mode
+  labels, symbols, manager geometry/border/backdrop, and activity rules.
 - `src/server.rs` runs the accept loop, connection tasks, PTY threads, hook
   execution, attach snapshots, and graceful shutdown.
 - `src/pty.rs` wraps `portable-pty`: PTY allocation, child process spawning,
@@ -82,6 +96,12 @@ updated snapshots to attached clients.
   a terminal screen in `Engine::terminals`.
 - Window/pane indices resolve 1-based in layout order; stable ids use
   `sN`/`$N`, `wN`/`@N`, `pN`/`%N`.
+- Layout rectangles are card bounds; the engine computes inset content
+  rectangles from the configured border style (rounded/square reserve border +
+  left padding; minimal reserves a top header rule; hidden uses the full
+  rectangle; tiny panes fall back to borderless content). PTY/terminal sizes
+  match content rectangles while CLI pane dimensions continue to report outer
+  card geometry.
 
 Target resolution supports `SESSION:WINDOW.PANE`, names, 1-based indices,
 stable ids, and default session/window/pane contexts from CLI environment
@@ -102,28 +122,53 @@ threads forward output/exit to the server; `pty.rs` tracks the process group and
 sends `SIGTERM`/`SIGKILL` to the group plus the child killer on close or server
 shutdown.
 
-### Attach TUI
+### Attach TUI and Lugterm Manager
 
-Attached clients send `SessionAttach` with terminal dimensions. The server
-tracks each client's attachment and resizes the session to the smallest
-attached client's dimensions (rows exclude the client's status bar). Snapshots
-contain ANSI-rendered rows, cursor state, window summaries, and the leader key.
-The client renders panes and a status bar, handles terminal resize notifications
-and prefix actions, forwards raw input bytes (including key sequences, bracketed
-paste text, and application-cursor-mode arrows), and restores raw mode/alternate
-screen through a RAII guard on exit. Multiple clients receive the same snapshot
-stream; detaching keeps sessions and processes running; reattaching resumes the
-current screen.
+Attached clients send `SessionAttach` with advertised terminal dimensions. The
+client advertises rows so the server reserves one content row exactly when the
+configured status bar is visible at the current terminal size; the server
+resizes the session to the smallest attached client's content dimensions.
+Snapshots contain ANSI-rendered rows, cursor state, window summaries, leader
+key, the full serialized UI configuration, and per-pane content rectangles,
+titles, indices, marks, and `ProcessActivity`. Servers push updates only for
+dirty sessions.
+
+On each frame the client composes an off-screen cell canvas: pane cards,
+responsive headers, terminal rows parsed from SGR, cursor placement, and the
+responsive status bar (bottom/top/hidden). The floating manager overlays this
+canvas with a dimmed backdrop. Manager data is never inferred from stale local
+snapshots: the client requests an authoritative `ManagerState` overview on
+open, periodically (150 ms) while open, and after actions; snapshots update the
+attached session context. No manager state request is issued while closed and
+responses do not self-trigger, so background request loops cannot starve input.
+
+Focus ownership is local: while the manager is open, all keys/paste go to the
+manager state machine and are never forwarded to a pane. Closing the manager
+sends no focus mutation; input resumes at the server-authoritative active pane
+(including external CLI focus/session changes or deletion of the previously
+focused pane). Manager commands map to shared IPC requests (for example
+`PaneSelect`, `WindowReorder`, `SessionAttach` for switching the calling client,
+and buffer/window/session operations), preserving the single application layer.
+Key repeat/release events are ignored for manager actions.
+
+The client restores raw mode/alternate screen through a RAII guard on detach,
+server close, or error; multiple clients receive the same snapshot stream;
+detaching keeps sessions and processes running; reattaching resumes the current
+screen. Terminal resize events trigger a full-frame clear and re-layout.
 
 ### Configuration and hooks
 
-KDL configuration supports `leader`, `shell`, `scrollback`, and `hooks { event
-"<name>" { run "<command>" } }` with strict validation and `file:line:column`
-errors. Servers load configuration at start and on `server reload` without
-dropping sessions. Runtime hooks added via `hook add` persist in
-`<state_dir>/hooks.json`. Hook commands execute asynchronously with bounded
-timeout and event/environment context; `hook test` runs them synchronously and
-returns output/exit status.
+KDL configuration supports `leader`, `shell`, `scrollback`, `hooks { event
+"<name>" { run "<command>" } }`, and the `ui { ... }` tree (pane border/header
+fields, activity/agent rules, status position/components/labels/separator, mode
+labels, symbols, manager geometry/border/backdrop, and theme presets/overrides)
+with strict validation and `file:line:column` errors. Servers load
+configuration at start and on `server reload` without dropping sessions; reload
+also recomputes pane content sizes for changed border insets and pushes the new
+UI configuration in snapshots so attached clients recolor and re-layout live.
+Runtime hooks added via `hook add` persist in `<state_dir>/hooks.json`; hook
+commands execute asynchronously with bounded timeout and event/environment
+context, and `hook test` runs them synchronously.
 
 ### Persistence and export/import
 
@@ -189,6 +234,8 @@ terminal byte/keystroke path.
 
 Linux is the primary validated platform (native PTY tests use Unix PTYs and
 tmux comparison tests require Unix). Unix-socket IPC and PTY code build and run
-on macOS. Non-Unix builds currently compile with local CLI/config/doctor commands
-and return a clear `unavailable` error for runtime/server/attach operations;
+on macOS; the TUI renderer/manager modules are portable but activity detection
+falls back to `UNKNOWN` outside Linux. Non-Unix builds currently compile with
+local CLI/config/doctor commands and return a clear `unavailable` error for
+runtime/server/attach operations;
 Windows named-pipe IPC and ConPTY support remain planned for Phase 8.

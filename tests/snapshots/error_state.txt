@@ -1,0 +1,28 @@
+╭─ ● 1 · editor · hx · RUNNING ─────────────╮╭─ ○ 2 · tests · IDLE ──────────────────────╮
+│ $ hx src/main.rs                          ││ $ cargo test                              │
+│                                           ││                                           │
+│   fn main() {                             ││ running 14 tests                          │
+│       prin╭────────────────────────────────────────────────────────────────╮           │
+│   }       │LUGTERM MANAGER                                              ESC│           │
+│           │Manage your workspace                                           │           │
+│           │[Sessions]  Windows  Panes  Actions                             │           │
+│           │Search… (/ to filter)                                           │           │
+│           │▸ ● development  3 windows · 5 panes · 2 running · 1 attached · │           │
+│           │  ○ production  1 window · 1 pane                               │           │
+│           │  ○ testing  1 window · 1 pane · work                           │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │                                                                │           │
+│           │Error: session 'bad name' contains whitespace                   │           │
+│           │↑↓ Move  Enter Switch  n/r/x  / Search  Tab  Esc Close          │           │
+│           ╰────────────────────────────────────────────────────────────────╯           │
+│                                           ││                                           │
+│                                           ││                                           │
+│                                           ││                                           │
+╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
+ MANAGER │ development │ 1:editor                       1 running │ 2 panes │ ● connected

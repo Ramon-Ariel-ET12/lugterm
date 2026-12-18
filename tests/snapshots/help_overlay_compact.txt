@@ -1,0 +1,12 @@
+╭──────────────────────────────────╮
+│LUGTERM HELP                   ESC│
+│Prefix: Alt+Space  ·  Esc to close│
+│Workspace shortcuts               │
+│Alt+Space  ?              Show th…│
+│Alt+Space  m              Open th…│
+│Alt+Space  d              Detach …│
+│Alt+Space  c              Create …│
+│Alt+Space  n / p          Select …│
+│↑↓ Scroll  Esc Close        1-6/23│
+╰──────────────────────────────────╯
+ HELP │ development │ 1:editor

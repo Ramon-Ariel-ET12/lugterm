@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod activity;
 pub mod cli;
 pub mod config;
 pub mod diagnostics;
@@ -32,6 +33,7 @@ pub mod logging;
 pub mod protocol;
 pub mod pty;
 pub mod terminal;
+pub mod tui;
 
 #[cfg(unix)]
 pub mod attach;

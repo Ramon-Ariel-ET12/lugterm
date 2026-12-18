@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::activity::ProcessActivity;
+use crate::config::UiConfig;
 use crate::layout::{Direction, FocusDirection, PaneSize};
 
 /// Protocol major/minor version.
@@ -354,6 +356,13 @@ pub enum Request {
         /// Pane target.
         target: Option<String>,
     },
+    /// Focus a specific pane by target.
+    PaneSelect {
+        /// Pane target.
+        target: Option<String>,
+    },
+    /// Build a full manager view of sessions, windows, panes, and activity.
+    ManagerState,
     /// List buffers.
     BufferList,
     /// Show a buffer.
@@ -464,7 +473,7 @@ pub enum ResponseData {
     /// Pane information.
     Pane {
         /// Pane info.
-        pane: PaneInfo,
+        pane: Box<PaneInfo>,
     },
     /// Pane list.
     Panes {
@@ -475,6 +484,11 @@ pub enum ResponseData {
     Capture {
         /// Captured content.
         content: String,
+    },
+    /// Manager overview of all sessions, windows, and panes.
+    ManagerState {
+        /// Sessions with nested windows and panes.
+        sessions: Vec<ManagerSession>,
     },
     /// Buffer list.
     Buffers {
@@ -608,6 +622,74 @@ pub struct PaneInfo {
     pub height: u16,
     /// Process id when available.
     pub pid: Option<u32>,
+    /// Process and agent activity.
+    #[serde(default)]
+    pub activity: ProcessActivity,
+}
+
+/// Pane entry in a manager overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagerPane {
+    /// Stable pane id.
+    pub id: String,
+    /// 1-based index within the window layout.
+    pub index: u32,
+    /// Pane title.
+    pub title: String,
+    /// Whether active in its window.
+    pub active: bool,
+    /// Whether zoomed.
+    pub zoomed: bool,
+    /// Whether hidden.
+    pub hidden: bool,
+    /// Whether marked.
+    pub marked: bool,
+    /// Spawned command, when one was supplied.
+    pub command: Option<String>,
+    /// Working directory.
+    pub cwd: Option<String>,
+    /// Process id.
+    pub pid: Option<u32>,
+    /// Pane width.
+    pub width: u16,
+    /// Pane height.
+    pub height: u16,
+    /// Process activity.
+    pub activity: ProcessActivity,
+}
+
+/// Window entry in a manager overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagerWindow {
+    /// Stable window id.
+    pub id: String,
+    /// 1-based window index.
+    pub index: u32,
+    /// Window name.
+    pub name: String,
+    /// Whether active in its session.
+    pub active: bool,
+    /// Whether a pane is zoomed.
+    pub zoomed: bool,
+    /// Panes in layout order.
+    pub panes: Vec<ManagerPane>,
+}
+
+/// Session entry in a manager overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagerSession {
+    /// Stable session id.
+    pub id: String,
+    /// Session name.
+    pub name: String,
+    /// Whether this is the engine's active/default session.
+    pub active: bool,
+    /// Group name when assigned.
+    pub group: Option<String>,
+    /// Attached client count.
+    pub attached_clients: usize,
+    /// Windows in index order.
+    pub windows: Vec<ManagerWindow>,
 }
 
 /// Buffer metadata.
@@ -717,6 +799,33 @@ pub struct PaneView {
     pub cursor_visible: bool,
     /// Application cursor key mode.
     pub app_cursor: bool,
+    /// 1-based pane index in the window.
+    #[serde(default)]
+    pub index: u32,
+    /// Pane title.
+    #[serde(default)]
+    pub title: String,
+    /// Pane working directory when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Whether the pane is marked.
+    #[serde(default)]
+    pub marked: bool,
+    /// Process and agent activity.
+    #[serde(default)]
+    pub activity: ProcessActivity,
+    /// Inner content x offset.
+    #[serde(default)]
+    pub content_x: u16,
+    /// Inner content y offset.
+    #[serde(default)]
+    pub content_y: u16,
+    /// Inner content width (terminal columns).
+    #[serde(default)]
+    pub content_width: u16,
+    /// Inner content height (terminal rows).
+    #[serde(default)]
+    pub content_height: u16,
 }
 
 /// Snapshot pushed to attached clients.
@@ -734,6 +843,9 @@ pub struct Snapshot {
     pub windows: Vec<WindowSummary>,
     /// Active window name.
     pub active_window: Option<String>,
+    /// Active window index.
+    #[serde(default)]
+    pub active_window_index: Option<u32>,
     /// Visible panes in the active window.
     pub panes: Vec<PaneView>,
     /// Active pane id.
@@ -742,6 +854,9 @@ pub struct Snapshot {
     pub leader: String,
     /// Whether any pane is marked.
     pub marked: Vec<String>,
+    /// UI configuration for the attached client.
+    #[serde(default)]
+    pub ui: Box<UiConfig>,
 }
 
 #[cfg(test)]

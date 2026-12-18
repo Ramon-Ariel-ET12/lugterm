@@ -1,0 +1,24 @@
+╭─ ● 1 · editor · hx · RUNNING ────────╮╭─ ○ 2 · tests · IDLE ─────────────────╮
+│ $ hx src/main.rs                     ││ $ cargo test                         │
+│                                      ││                                      │
+│   fn main() {                        ││ running 14 tests                     │
+│       pr╭─────────────────────────────────────────────────────────╮          │
+│   }     │LUGTERM MANAGER                                       ESC│          │
+│         │Manage your workspace                                    │          │
+│         │[Sessions]  Windows  Panes  Actions                      │          │
+│         │Search… (/ to filter)                                    │          │
+│         │No sessions yet — press n to create one                  │          │
+│         │                                                         │          │
+│         │                                                         │          │
+│         │                                                         │          │
+│         │                                                         │          │
+│         │                                                         │          │
+│         │                                                         │          │
+│         │                                                         │          │
+│         │                                                         │          │
+│         │↑↓ Move  Enter Switch  n/r/x  / Search  Tab  Esc Close   │          │
+│         ╰─────────────────────────────────────────────────────────╯          │
+│                                      ││                                      │
+│                                      ││                                      │
+╰──────────────────────────────────────╯╰──────────────────────────────────────╯
+ MANAGER │ development │ 1:editor          1 running │ 2 panes │ ○ disconnected

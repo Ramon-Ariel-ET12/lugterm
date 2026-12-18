@@ -412,7 +412,7 @@ fn attach_ptty_input_resize_detach_reattach_and_terminal_restore() {
         "no initial frame: {}",
         pty.output_string()
     );
-    assert!(pty.wait_output("[1:shell]", Duration::from_secs(2)));
+    assert!(pty.wait_output("1:shell", Duration::from_secs(2)));
     assert!(
         env.wait_until(2000, || pty
             .output_bytes()
@@ -426,7 +426,11 @@ fn attach_ptty_input_resize_detach_reattach_and_terminal_restore() {
     );
 
     pty.write(b"echo attach-marker\r");
-    assert!(pty.wait_output("attach-marker", Duration::from_secs(10)));
+    assert!(
+        pty.wait_output("attach-marker", Duration::from_secs(10)),
+        "attach marker missing: {}",
+        pty.output_string()
+    );
     env.wait_capture("attachsess", "attach-marker");
 
     pty.resize(100, 30);
@@ -442,8 +446,8 @@ fn attach_ptty_input_resize_detach_reattach_and_terminal_restore() {
     let session = env.json_output(&["session", "list"]);
     assert_eq!(session["sessions"][0]["attached_clients"], 1);
 
-    // Prefix Ctrl-b then d detaches without killing the session.
-    pty.write(b"\x02d");
+    // Prefix Alt-Space (M-space default leader) then d detaches without killing the session.
+    pty.write(b"\x1b d");
     let status = pty.wait_exit(Duration::from_secs(10));
     assert!(
         status.is_some_and(|status| status.success()),
@@ -474,7 +478,7 @@ fn attach_ptty_input_resize_detach_reattach_and_terminal_restore() {
         pty2.output_string()
     );
     env.wait_capture("attachsess", "reattach-marker");
-    pty2.write(b"\x02c");
+    pty2.write(b"\x1b c");
     assert!(
         env.wait_until(4000, || {
             let windows = env.json_output(&["window", "list", "-t", "attachsess"]);
@@ -482,7 +486,7 @@ fn attach_ptty_input_resize_detach_reattach_and_terminal_restore() {
         }),
         "prefix c did not create a window"
     );
-    pty2.write(b"\x02%");
+    pty2.write(b"\x1b %");
     assert!(
         env.wait_until(4000, || {
             let panes = env.json_output(&["pane", "list", "-t", "attachsess"]);
@@ -490,7 +494,7 @@ fn attach_ptty_input_resize_detach_reattach_and_terminal_restore() {
         }),
         "prefix % did not split pane"
     );
-    pty2.write(b"\x02d");
+    pty2.write(b"\x1b d");
     assert!(
         pty2.wait_exit(Duration::from_secs(10))
             .is_some_and(|s| s.success())
@@ -718,7 +722,7 @@ fn multiple_clients_use_smallest_size_and_session_switch_moves_clients() {
     assert!(small.wait_output("both-clients", Duration::from_secs(10)));
 
     // Detaching the small client grows the pane to the remaining client's size.
-    small.write(b"\x02d");
+    small.write(b"\x1b d");
     assert!(
         small
             .wait_exit(Duration::from_secs(10))
@@ -736,7 +740,7 @@ fn multiple_clients_use_smallest_size_and_session_switch_moves_clients() {
     let switched = env.run(&["session", "switch", "other"]);
     assert_success(&switched, "session switch");
     assert!(
-        large.wait_output("other |", Duration::from_secs(10)),
+        large.wait_output("other", Duration::from_secs(10)),
         "client did not render switched session: {}",
         large.output_string()
     );
@@ -755,7 +759,7 @@ fn multiple_clients_use_smallest_size_and_session_switch_moves_clients() {
         .unwrap();
     assert_eq!(other["attached_clients"], 1);
     assert_eq!(shared["attached_clients"], 0);
-    large.write(b"\x02d");
+    large.write(b"\x1b d");
     assert!(
         large
             .wait_exit(Duration::from_secs(10))

@@ -1058,6 +1058,48 @@ fn render_human(response: &ResponseData) -> String {
             hooks,
         } => format!("reloaded configuration {path} (leader {leader}, hooks {hooks})\n"),
         ResponseData::Stopping => "server stopping\n".to_owned(),
+        ResponseData::ManagerState { sessions } => {
+            if sessions.is_empty() {
+                return "no sessions\n".to_owned();
+            }
+            let mut out = String::new();
+            for session in sessions {
+                let _ = writeln!(
+                    out,
+                    "session {} ({} windows{}{})",
+                    session.name,
+                    session.windows.len(),
+                    if session.attached_clients > 0 {
+                        format!(", {} clients", session.attached_clients)
+                    } else {
+                        String::new()
+                    },
+                    if session.active { ", active" } else { "" }
+                );
+                for window in &session.windows {
+                    let _ = writeln!(
+                        out,
+                        "  window {}:{} ({} panes{})",
+                        window.index,
+                        window.name,
+                        window.panes.len(),
+                        if window.active { ", active" } else { "" }
+                    );
+                    for pane in &window.panes {
+                        let _ = writeln!(
+                            out,
+                            "    pane {} {} {}x{} {}",
+                            pane.index,
+                            pane.title,
+                            pane.width,
+                            pane.height,
+                            pane.activity.state.label()
+                        );
+                    }
+                }
+            }
+            out
+        }
     }
 }
 

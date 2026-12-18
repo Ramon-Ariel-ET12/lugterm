@@ -7,10 +7,13 @@ temporary directories. No network access or developer tmux/server state is used.
 
 - **Unit tests (`src/**`)**: terminal emulation (text, cursor/clear, scrollback,
   alternate screen, colors/ANSI rendering, DSR response, modes/title, resize),
-  layout split/geometry/focus/resize/swap, KDL config parsing/validation,
-  engine operations (sessions, windows, panes, buffers, zoom, hide, export/
-  import, groups, hooks), IPC framing, protocol round trips, error codes, paths,
-  logging filters, and doctor rendering.
+  layout split/geometry/focus/resize/swap, KDL config parsing/validation
+  including UI/theme/status/manager/activity, canvas/ANSI/theme color fallback,
+  manager navigation/search/selection recovery/prompts/confirmations/repeat-key
+  handling, renderer headers/status/manager compact layouts, activity parsing
+  and agent rules, engine operations (sessions, windows, panes, buffers, zoom,
+  hide, export/import, groups, hooks), IPC framing, protocol round trips, error
+  codes, paths, logging filters, and doctor rendering.
 - **CLI tests (`tests/cli.rs`)**: no-argument help and exit 0, `--help`/`-h`,
   nested help, alias help equivalence, Clap usage errors and JSON usage errors,
   global option placement, doctor human/JSON, KDL config commands and error
@@ -28,6 +31,25 @@ temporary directories. No network access or developer tmux/server state is used.
   - multiple attached clients with smallest-size policy and session switching;
   - CLI `session detach`, buffers, groups, hooks, export/import, config reload;
   - server restart and server shutdown killing child process groups.
+- **TUI/manager PTY tests (`tests/tui.rs`, Unix)** run the real binary in a
+  `portable-pty` terminal and replay rendered ANSI into a virtual screen. They
+  cover pane cards/headers/status modes, OS-backed process/agent activity,
+  manager focus ownership/restoration (external focus change, removed focused
+  pane, no input forwarding), search/ranking/resize at compact sizes, manager
+  create/rename/close/confirm/reorder/split/zoom/resize/focus actions, external
+  CLI state sync and stale-target errors, server shutdown with manager open,
+  process exit while open, repeated open/close stability, UI config reload,
+  help overlay shortcuts/scrolling/focus ownership, and long/Unicode names on
+  small terminals.
+- **UI snapshot tests (`tests/snapshots.rs`, `tests/snapshots/*.txt`)** render
+  deterministic plain-text frames for workspace cards, focused pane, minimal
+  border/status, manager sessions/search/windows/panes/actions/prompt/confirm,
+  empty state, compact terminal, error state, and help overlay (normal/compact).
+  Regenerate intentionally with
+  `UPDATE_SNAPSHOTS=1 cargo test --test snapshots`.
+- **Model stress tests** run seeded pseudorandom manager key/data/section
+  sequences and random render sizes, asserting valid selection indices, unique
+  IDs, bounded frame dimensions, and no panics.
 - **tmux black-box comparisons (`tests/tmux_compare.rs`, Unix)**: when `tmux` is
   installed, executes tmux against an isolated `TMUX_TMPDIR` and `-L` socket
   with `-f /dev/null` and 1-based window/pane indices enabled. Compares

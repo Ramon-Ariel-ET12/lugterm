@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use lugterm_sdk::{PaneId, SessionId, WindowId};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, LeaderKey};
+use crate::activity;
+use crate::config::{BorderStyle, Config, LeaderKey, UiConfig};
 use crate::layout::{
     Direction, FocusDirection, LayoutNode, PaneSize, Rect, RemoveResult, SplitDirection, find_focus,
 };
 use crate::protocol::{
-    BufferInfo, GroupInfo, HookInfo, HookTestResult, PaneInfo, PaneView, ResponseData, SessionInfo,
-    Snapshot, WindowInfo, WindowSummary,
+    BufferInfo, GroupInfo, HookInfo, HookTestResult, ManagerPane, ManagerSession, ManagerWindow,
+    PaneInfo, PaneView, ResponseData, SessionInfo, Snapshot, WindowInfo, WindowSummary,
 };
 use crate::terminal::Terminal;
 
@@ -321,15 +322,23 @@ impl Engine {
     }
 
     /// Reloads configuration and returns the new effective config signal.
-    pub fn reload_config(&mut self, config: Config, path: &Path) -> ResponseData {
+    pub fn reload_config(&mut self, config: Config, path: &Path) -> (ResponseData, Vec<Effect>) {
         self.install_config_hooks(&config);
         self.config = config;
         let hooks = self.hooks.len();
-        ResponseData::Reloaded {
-            path: path.display().to_string(),
-            leader: self.config.leader.clone(),
-            hooks,
+        let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let mut effects = Vec::new();
+        for session_id in session_ids {
+            effects.extend(self.recompute_session_windows(session_id));
         }
+        (
+            ResponseData::Reloaded {
+                path: path.display().to_string(),
+                leader: self.config.leader.clone(),
+                hooks,
+            },
+            effects,
+        )
     }
 
     fn default_session(&self) -> Result<SessionId, EngineError> {
@@ -592,6 +601,28 @@ impl Engine {
         )
     }
 
+    fn content_rect(&self, rect: Rect) -> Rect {
+        content_rect(rect, &self.config.ui)
+    }
+
+    fn pane_outer_rect(&self, pane_id: PaneId) -> Option<Rect> {
+        let pane = self.panes.get(&pane_id)?;
+        if let Some((_, rect)) = self
+            .visible_rects(pane.window)
+            .into_iter()
+            .find(|(id, _)| *id == pane_id)
+        {
+            return Some(rect);
+        }
+        let terminal = self.terminals.get(&pane_id)?;
+        Some(Rect::new(
+            0,
+            0,
+            u16::try_from(terminal.cols()).unwrap_or(u16::MAX),
+            u16::try_from(terminal.rows()).unwrap_or(u16::MAX),
+        ))
+    }
+
     fn visible_rects(&self, window_id: WindowId) -> Vec<(PaneId, Rect)> {
         let Some(window) = self.windows.get(&window_id) else {
             return Vec::new();
@@ -617,8 +648,9 @@ impl Engine {
         let rects = self.visible_rects(window_id);
         let rect_map: HashMap<PaneId, Rect> = rects.iter().copied().collect();
         for (pane_id, rect) in &rects {
-            let cols = rect.width.max(1) as usize;
-            let rows = rect.height.max(1) as usize;
+            let content = self.content_rect(*rect);
+            let cols = content.width.max(1) as usize;
+            let rows = content.height.max(1) as usize;
             if let Some(terminal) = self.terminals.get_mut(pane_id) {
                 terminal.resize(cols, rows);
             }
@@ -691,10 +723,16 @@ impl Engine {
             .position(|pane| *pane == id)
             .map_or(0, |index| index as u32 + 1);
         let (width, height) = self
-            .terminals
-            .get(&id)
-            .map(|terminal| (terminal.cols() as u16, terminal.rows() as u16))
+            .pane_outer_rect(id)
+            .map(|rect| (rect.width, rect.height))
             .unwrap_or((0, 0));
+        let activity = activity::inspect_pane(
+            pane.pid,
+            pane.command.as_deref(),
+            false,
+            None,
+            &self.config.ui.activity,
+        );
         Some(PaneInfo {
             id: pane.id.to_string(),
             window_id: window.id.to_string(),
@@ -712,6 +750,7 @@ impl Engine {
             width,
             height,
             pid: pane.pid,
+            activity,
         })
     }
 
@@ -832,9 +871,14 @@ impl Engine {
             marked: false,
             pid: None,
         };
+        let content = content_rect(Rect::new(0, 0, cols, rows), &self.config.ui);
         self.terminals.insert(
             pane_id,
-            Terminal::new(cols as usize, rows as usize, self.config.scrollback),
+            Terminal::new(
+                content.width as usize,
+                content.height as usize,
+                self.config.scrollback,
+            ),
         );
         self.sessions.insert(session_id, session);
         self.windows.insert(window_id, window);
@@ -845,8 +889,8 @@ impl Engine {
             pane_id,
             cwd,
             command,
-            cols,
-            rows,
+            cols: content.width,
+            rows: content.height,
         }];
         effects.extend(self.hook_effects(
             "session-created",
@@ -1483,9 +1527,14 @@ impl Engine {
             marked: false,
             pid: None,
         };
+        let content = content_rect(Rect::new(0, 0, cols, rows), &self.config.ui);
         self.terminals.insert(
             pane_id,
-            Terminal::new(cols as usize, rows as usize, self.config.scrollback),
+            Terminal::new(
+                content.width as usize,
+                content.height as usize,
+                self.config.scrollback,
+            ),
         );
         self.windows.insert(window_id, window);
         self.panes.insert(pane_id, pane);
@@ -1507,8 +1556,8 @@ impl Engine {
             pane_id,
             cwd,
             command,
-            cols,
-            rows,
+            cols: content.width,
+            rows: content.height,
         }];
         effects.extend(self.recompute_window_sizes(window_id));
         effects.extend(self.hook_effects(
@@ -1911,8 +1960,9 @@ impl Engine {
             ));
         }
         let rect = final_rect.unwrap_or(Rect::new(0, 0, cols.max(1), rows.max(1)));
-        let spawn_cols = rect.width.max(1);
-        let spawn_rows = rect.height.max(1);
+        let content = content_rect(rect, &self.config.ui);
+        let spawn_cols = content.width.max(1);
+        let spawn_rows = content.height.max(1);
         let title = command
             .as_deref()
             .and_then(|cmd| cmd.split_whitespace().next())
@@ -1959,9 +2009,10 @@ impl Engine {
         ));
         Ok((
             ResponseData::Pane {
-                pane: self
-                    .pane_info(new_pane_id)
-                    .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                pane: Box::new(
+                    self.pane_info(new_pane_id)
+                        .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                ),
             },
             effects,
         ))
@@ -2062,6 +2113,30 @@ impl Engine {
         effects
     }
 
+    /// Focuses a specific pane by target.
+    pub fn pane_select(&mut self, target: Option<&str>) -> EngineResult {
+        let (pane_id, window_id, _session_id) = self.resolve_pane(target)?;
+        if let Some(window) = self.windows.get_mut(&window_id) {
+            if window.active_pane != Some(pane_id) {
+                window.last_pane = window.active_pane;
+                window.active_pane = Some(pane_id);
+            }
+            if window.zoomed != Some(pane_id) {
+                window.zoomed = None;
+            }
+        }
+        let effects = self.recompute_window_sizes(window_id);
+        Ok((
+            ResponseData::Pane {
+                pane: Box::new(
+                    self.pane_info(pane_id)
+                        .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                ),
+            },
+            effects,
+        ))
+    }
+
     /// Moves focus between panes.
     pub fn pane_focus(&mut self, target: Option<&str>, direction: FocusDirection) -> EngineResult {
         let (pane_id, window_id, _session_id) = self.resolve_pane(target)?;
@@ -2107,9 +2182,10 @@ impl Engine {
         let effects = self.recompute_window_sizes(window_id);
         Ok((
             ResponseData::Pane {
-                pane: self
-                    .pane_info(next)
-                    .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                pane: Box::new(
+                    self.pane_info(next)
+                        .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                ),
             },
             effects,
         ))
@@ -2316,9 +2392,10 @@ impl Engine {
         let effects = self.recompute_window_sizes(window_id);
         Ok((
             ResponseData::Pane {
-                pane: self
-                    .pane_info(pane_id)
-                    .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                pane: Box::new(
+                    self.pane_info(pane_id)
+                        .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                ),
             },
             effects,
         ))
@@ -2351,9 +2428,10 @@ impl Engine {
         let effects = self.recompute_window_sizes(window_id);
         Ok((
             ResponseData::Pane {
-                pane: self
-                    .pane_info(pane_id)
-                    .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                pane: Box::new(
+                    self.pane_info(pane_id)
+                        .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                ),
             },
             effects,
         ))
@@ -2461,9 +2539,10 @@ impl Engine {
         let effects = self.recompute_window_sizes(window_id);
         Ok((
             ResponseData::Pane {
-                pane: self
-                    .pane_info(pane_id)
-                    .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                pane: Box::new(
+                    self.pane_info(pane_id)
+                        .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                ),
             },
             effects,
         ))
@@ -2481,9 +2560,10 @@ impl Engine {
         let _ = marked;
         Ok((
             ResponseData::Pane {
-                pane: self
-                    .pane_info(pane_id)
-                    .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                pane: Box::new(
+                    self.pane_info(pane_id)
+                        .ok_or_else(|| EngineError::NotFound("pane was not found".to_owned()))?,
+                ),
             },
             Vec::new(),
         ))
@@ -2754,9 +2834,9 @@ impl Engine {
     /// Returns the leader key specification from configuration.
     pub fn leader_key(&self) -> LeaderKey {
         LeaderKey::parse(&self.config.leader).unwrap_or(LeaderKey {
-            ctrl: true,
-            alt: false,
-            ch: 'b',
+            ctrl: false,
+            alt: true,
+            ch: ' ',
         })
     }
 
@@ -2793,6 +2873,24 @@ impl Engine {
                 let rows = terminal.rows().max(1) as u16;
                 let cursor_x = terminal.cursor_x().min(cols as usize - 1) as u16;
                 let cursor_y = terminal.cursor_y().min(rows as usize - 1) as u16;
+                let content = self.content_rect(rect);
+                let leaves = window.layout.leaves();
+                let index = leaves
+                    .iter()
+                    .position(|id| *id == pane_id)
+                    .map_or(0, |value| value as u32 + 1);
+                let pane = self.panes.get(&pane_id);
+                let activity = pane
+                    .map(|pane| {
+                        activity::inspect_pane(
+                            pane.pid,
+                            pane.command.as_deref(),
+                            false,
+                            None,
+                            &self.config.ui.activity,
+                        )
+                    })
+                    .unwrap_or_default();
                 panes.push(PaneView {
                     id: pane_id.to_string(),
                     x: rect.x,
@@ -2806,6 +2904,17 @@ impl Engine {
                     cursor_y,
                     cursor_visible: terminal.cursor_visible() && active_pane == Some(pane_id),
                     app_cursor: terminal.application_cursor(),
+                    index,
+                    title: pane.map(|pane| pane.title.clone()).unwrap_or_default(),
+                    cwd: pane
+                        .and_then(|pane| pane.cwd.as_ref())
+                        .map(|path| path.display().to_string()),
+                    marked: pane.is_some_and(|pane| pane.marked),
+                    activity,
+                    content_x: content.x,
+                    content_y: content.y,
+                    content_width: content.width,
+                    content_height: content.height,
                 });
             }
         }
@@ -2822,14 +2931,123 @@ impl Engine {
             height,
             windows,
             active_window: active_window.map(|window| window.name.clone()),
+            active_window_index: active_window.map(|window| window.index),
             panes,
             active_pane: active_window
                 .and_then(|window| window.active_pane)
                 .map(|pane| pane.to_string()),
             leader: self.config.leader.clone(),
             marked,
+            ui: Box::new(self.config.ui.clone()),
         })
     }
+
+    /// Builds the full manager overview from authoritative engine state.
+    pub fn manager_state(&self) -> ResponseData {
+        let mut sessions: Vec<ManagerSession> = self
+            .sessions
+            .values()
+            .map(|session| {
+                let mut window_ids = session.windows.clone();
+                window_ids
+                    .sort_by_key(|id| self.windows.get(id).map_or(u32::MAX, |window| window.index));
+                let active_window = session.active_window;
+                let windows = window_ids
+                    .into_iter()
+                    .filter_map(|window_id| {
+                        let window = self.windows.get(&window_id)?;
+                        let leaves = window.layout.leaves();
+                        let rects = self.visible_rects(window_id);
+                        let panes = leaves
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(position, pane_id)| {
+                                let pane = self.panes.get(pane_id)?;
+                                let outer = rects
+                                    .iter()
+                                    .find(|(id, _)| id == pane_id)
+                                    .map(|(_, rect)| *rect)
+                                    .or_else(|| self.pane_outer_rect(*pane_id));
+                                Some(ManagerPane {
+                                    id: pane_id.to_string(),
+                                    index: position as u32 + 1,
+                                    title: pane.title.clone(),
+                                    active: window.active_pane == Some(*pane_id),
+                                    zoomed: window.zoomed == Some(*pane_id),
+                                    hidden: pane.hidden,
+                                    marked: pane.marked,
+                                    command: pane.command.clone(),
+                                    cwd: pane.cwd.as_ref().map(|p| p.display().to_string()),
+                                    pid: pane.pid,
+                                    width: outer.map_or(0, |rect| rect.width),
+                                    height: outer.map_or(0, |rect| rect.height),
+                                    activity: activity::inspect_pane(
+                                        pane.pid,
+                                        pane.command.as_deref(),
+                                        false,
+                                        None,
+                                        &self.config.ui.activity,
+                                    ),
+                                })
+                            })
+                            .collect();
+                        Some(ManagerWindow {
+                            id: window.id.to_string(),
+                            index: window.index,
+                            name: window.name.clone(),
+                            active: active_window == Some(window_id),
+                            zoomed: window.zoomed.is_some(),
+                            panes,
+                        })
+                    })
+                    .collect();
+                ManagerSession {
+                    id: session.id.to_string(),
+                    name: session.name.clone(),
+                    active: self.active_session == Some(session.id),
+                    group: session.group.clone(),
+                    attached_clients: session.attached_clients.len(),
+                    windows,
+                }
+            })
+            .collect();
+        sessions.sort_by_key(|session| {
+            self.sessions
+                .values()
+                .find(|s| s.id.to_string() == session.id)
+                .map_or(0, |s| s.created_seq)
+        });
+        ResponseData::ManagerState { sessions }
+    }
+}
+
+fn content_rect(rect: Rect, ui: &UiConfig) -> Rect {
+    let (top, bottom, left, right) = match ui.pane.border {
+        BorderStyle::Hidden => return rect,
+        BorderStyle::Minimal => {
+            if rect.height < 3 || rect.width < 4 {
+                return rect;
+            }
+            (1u16, 0u16, 1u16, 1u16)
+        }
+        BorderStyle::Rounded | BorderStyle::Square => {
+            if rect.width < 8 || rect.height < 4 {
+                return rect;
+            }
+            (1u16, 1u16, 2u16, 1u16)
+        }
+    };
+    let width = rect.width.saturating_sub(left.saturating_add(right)).max(1);
+    let height = rect
+        .height
+        .saturating_sub(top.saturating_add(bottom))
+        .max(1);
+    Rect::new(
+        rect.x.saturating_add(left),
+        rect.y.saturating_add(top),
+        width,
+        height,
+    )
 }
 
 fn parse_raw_id(raw: &str, kind: &str) -> Result<u64, EngineError> {
