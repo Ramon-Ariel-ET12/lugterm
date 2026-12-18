@@ -24,7 +24,7 @@ platform-specific), **Planned** (designed/announced, not available),
 | Server lifecycle (start/run/stop/restart/reload/status, single instance, socket cleanup) | Implemented | `runtime/server.rs`, `client.rs`, `runtime.rs` tests |
 | Versioned framed IPC, handshake, request correlation, pushed snapshots | Implemented | `runtime/ipc.rs`, `protocol`, `runtime/runtime.rs` tests |
 | PTY allocation/spawn/input/output/resize/process-group cleanup | Implemented | `runtime/pty.rs`, runtime PTY tests |
-| VT screen model (SGR/256/true-color, alt screen, scrollback, cursor/status queries, modes) | Implemented | `lugterm-terminal`, unit tests |
+| VT screen model (SGR/256/true-color, alt screen, scrollback, viewport top-line tracking, cursor/status queries, modes) | Implemented | `lugterm-terminal`, unit tests |
 | Sessions (new/list/attach/detach/switch/rename/close/groups) | Implemented | engine, CLI, TUI, tests |
 | Window management (new/list/select/next/prev/last/1–9/rename/close with confirm/reorder/relative shift/move/contiguous renumbering) | Implemented | engine/CLI/TUI/tmux tests |
 | Pane management (split/close with confirm/focus/cycle/swap/move within or across windows/zoom/directional resize/list/capture/send/hide/show/mark) | Implemented | engine/layout/CLI/runtime/tmux tests |
@@ -34,15 +34,16 @@ platform-specific), **Planned** (designed/announced, not available),
 | Configuration strict KDL v2, paths, `config path/show/get/validate`, diagnostics | Implemented | `lugterm-config` tests, CLI tests |
 | Live UI/keybinding reload + inset resizing | Implemented | engine/runtime/TUI reload tests |
 | Pane cards, responsive headers, border styles, marks/zoom badges | Implemented | renderer tests, snapshots |
+| Shared TUI geometry/coordinate clipping (workspace, screen, content-local, status/border/header/tiny-canvas bounds, Unicode cell-normalization, hit testing) | Implemented | `geometry.rs` tests, renderer matrix tests, tmux cursor checks |
 | Status bar (components/order, flexible tab allocation prioritizing active window, ellipsis truncation, unicode width, +N overflow, compact, responsive hiding) | Implemented | renderer, snapshots, TUI PTY and tmux tests |
 | Window list keyboard navigation (leader n/p/b, 1–9, `<`/`>` relative reorder, Window Select) + live external sync | Implemented | TUI PTY/tmux tests, snapshots |
 | Visible leader mode, feedback, invalid/cancel, no keybinding timeout, configurable 34-action prefix keymap | Implemented | workspace tests, TUI PTY/tmux tests |
 | Modal modes: NORMAL, LEADER, COMMAND, VISUAL, COPY, RESIZE, SESSION/WINDOW SELECT, PROMPT, CONFIRM, SEARCH, MANAGER, HELP | Implemented | workspace/manager/render tests, TUI PTY tests |
 | Session Select (create/rename/close/switch) | Implemented | workspace tests, TUI PTY tests |
 | Window Select (create/rename/close/reorder/move/switch) | Implemented | workspace tests, TUI PTY/tmux tests |
-| Visual pane selection (directional/Tab navigation, persistent swap feedback, focus, swap, move to window, cancel, single-pane/nested/resize safety) | Implemented | workspace/engine/tmux tests, snapshots |
+| Visual mode cursor (visible cell cursor initialized from PTY cursor, arrows/hjkl cell navigation including wide-character cells, content/chrome/status boundaries, adjacent-pane edge transitions, viewport scroll anchoring, swap/move/focus/cancel, persistent feedback, resize/zoom safety) | Implemented | geometry/workspace/render/engine/tmux tests, snapshots |
 | Copy/scrollback view (line navigation, anchor selection, copy to buffer `copy`) | Implemented | workspace/render tests, TUI tests |
-| Resize mode and direct grow bindings (directional 5% toward edge, shrink from edge, nearest boundary, geometry invariants) | Implemented | layout/engine/workspace/tmux tests |
+| Resize mode and direct grow bindings (directional 5% toward edge, shrink from edge, nearest target-edge boundary, adjacent exchange, nested sibling preservation, minimum per-leaf dimensions, cell-exact grow/shrink reversibility, Shift/uppercase/arrow decoding) | Implemented | layout/engine/workspace/tmux tests |
 | Command mode parser/execution with inline errors | Implemented | workspace tests |
 | Floating Lugterm Manager (sections, ranked fuzzy search, prompts/confirm, actions, sync, focus ownership) | Implemented | manager tests, TUI PTY tests, snapshots |
 | Shortcut help overlay generated from active keymap | Implemented | help/render tests, PTY test, snapshots |
@@ -62,7 +63,7 @@ platform-specific), **Planned** (designed/announced, not available),
 | Status format templates and refresh intervals | Planned | Status components/labels/order/limit/compact configurable |
 | Copy-mode regex/incremental search, system clipboard | Planned | Copies to server buffer `copy` |
 | Automatic session resurrection across server restarts | Planned | Export/import available; live processes end on server stop |
-| Mouse support | Planned | No mouse reporting |
+| Mouse support | Planned | No mouse reporting; visual mode is keyboard-only |
 | External tmux-driven TUI harness and isolated Release validation script | Implemented | `apps/lugterm/tests/tmux_tui.rs`, `scripts/validate-release-tui.sh` |
 | Windows named-pipe IPC / ConPTY | Planned | Windows runtime returns `unavailable` |
 | Authenticated TCP transport / remote attach / packaging automation | Planned | Unix local socket only |
@@ -84,6 +85,13 @@ platform-specific), **Planned** (designed/announced, not available),
   shift, and move. Active-pane/window actions that do not target an explicit
   visual/selector item resolve the active target server-side so rapid key
   sequences cannot act on stale client snapshots.
+- Visual mode uses one explicit pane-content-local cell cursor rendered as a
+  selection marker and terminal cursor independent of the application's PTY
+  cursor; it is viewport-local (scrollback text selection remains in COPY mode)
+  and tracks the same absolute terminal line across full-screen scrolls via
+  `viewport_top_line`. Resizing moves the boundary at the target edge and
+  exchanges cells with the adjacent subtree, keeping nested same-orientation
+  siblings at their exact dimensions and every feasible leaf at least one cell.
 - The default theme does not emit an opaque full-screen background; explicit
   themes do.
 - Known platform limits and roadmap items above are also summarized in the

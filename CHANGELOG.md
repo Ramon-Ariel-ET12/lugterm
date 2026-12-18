@@ -4,6 +4,54 @@ All notable changes to Lugterm are documented here.
 
 ## [Unreleased]
 
+### Visual cursor, geometry boundaries, and bidirectional resize fixes
+
+#### Added
+
+- Shared TUI geometry model (`lugterm-tui::geometry`) for workspace, screen,
+  content-local, and viewport coordinates: status bar top/bottom/hidden and
+  small-terminal visibility, pane card/content clipping, Unicode-wide cell
+  normalization, directional cell movement, cursor placement, and content hit
+  testing.
+- Real visible visual cursor: `VisualState` now carries content-local
+  `CellPos` and an absolute viewport line anchor; entry prefers the valid PTY
+  cursor cell, arrows/`h/j/k/l` move cell-by-cell and cross to adjacent panes at
+  content boundaries, and the renderer draws a selection-styled marker cell
+  while positioning the terminal cursor there independently of the PTY
+  application cursor. Normal-mode cursor behavior is restored on exit.
+- Terminal `viewport_top_line` tracking (including alt-screen save/restore) and
+  snapshot field so visual cursors follow the same terminal line across
+  full-screen scrolls while remain clamped to visible viewport content.
+- `PaneInfo` outer/content geometry and `PaneView` content geometry plus
+  `viewport_top_line` for deterministic rendering and test observability.
+- Comprehensive tmux/PTY/unit coverage: visual cursor visibility/coordinates,
+  status/border/header matrix, narrow/short terminals, wide characters,
+  scrolling/scrollback, nested pane transitions, zoom, physical Shift keys,
+  all four directional grow/shrink pairs, nested adjacent-sibling exchange,
+  minimum widths, repeated alternating stress, and Release validation against a
+  freshly restarted isolated server.
+
+#### Fixed
+
+- Visual mode no longer lacks a cursor or allows selection outside pane content:
+  the cursor is normalized and clamped to content bounds, never lands on pane
+  borders, headers, status rows, clipped regions, or trailing halves of
+  double-width characters, and recalculates after layout, zoom, and terminal
+  resizes.
+- Resize now moves the split boundary at the target edge with a cell-exact
+  delta and compensating nested same-orientation ratios, so growing and then
+  shrinking restores exact geometry and unrelated sibling panes are not
+  proportionally distorted. Leaf minima are enforced per subtree (feasible
+  narrow layouts never collapse a pane to zero), failed mutations roll back,
+  and uppercase/literal and physical Shift+key/arrow inputs decode consistently.
+- Server client connections now read request frames on a dedicated task so
+  concurrent snapshot pushes cannot cancel a partially-read frame and
+  desynchronize/close the connection during rapid keyboard/modal bursts.
+- Last-window selection always resolves on the server instead of trusting a
+  possibly stale client snapshot's window count.
+- TUI/integration tests now synchronize resize-redraw frames before sending
+  subsequent keys, eliminating resize/key races in PTY and tmux harnesses.
+
 ### Keyboard UX, workspace management, and integration hardening
 
 #### Added

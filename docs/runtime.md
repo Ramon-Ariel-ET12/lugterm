@@ -35,7 +35,11 @@ Connection lifecycle (`server.rs::connection_loop`):
 5. Requests on one connection are processed serially; each connection task also
    forwards server-pushed messages from its outbound `mpsc` channel to the
    writer.
-6. `ServerMessage::Closed` ends the connection.
+6. Inbound framing runs on a dedicated reader task feeding a channel because
+   `ipc::read_frame` is not cancellation-safe; selecting it directly against
+   outbound snapshot pushes could cancel a partially-read request frame and
+   desynchronize the connection under rapid input with concurrent snapshots.
+7. `ServerMessage::Closed` ends the connection.
 
 ## Server actor loop
 

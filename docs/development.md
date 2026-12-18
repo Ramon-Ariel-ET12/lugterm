@@ -82,11 +82,13 @@ It performs the explicit procedure:
    exited.
 3. Start a fresh Release server there with isolated XDG/HOME/socket values.
 4. Verify the server PID and executable path (`/proc/<pid>/exe` on Linux).
-5. Launch a real `tmux`-hosted attach client, drive splits/focus/zoom/visual/
-   window rename/reorder with `send-keys`, check `capture-pane` output and
+5. Launch a real `tmux`-hosted attach client, drive splits/focus/zoom, verify
+   visual cursor visibility/movement, verify grow→shrink width reversibility,
+   rename/reorder a window with `send-keys`, check `capture-pane` output and
    authoritative CLI state, and detach.
 6. Run `LUGTERM_TEST_BIN=target/release/lugterm cargo test -p lugterm --test tui
-   --test tmux_tui --locked`.
+   --test tmux_tui --locked` (including all visual-cursor and resize regression
+   and stress tests).
 7. Gracefully stop the validation server, verify exit, and clean up.
 
 Repeat the script after every new Release build/fix. The tmux-driven suite

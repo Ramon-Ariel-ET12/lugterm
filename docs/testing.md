@@ -8,17 +8,17 @@ is used.
 
 ### Unit tests (inside `crates/*` and `apps/lugterm/src`)
 
-Current tree: **181 unit tests** across packages:
+Current tree: **199 unit tests** across packages:
 
 | Package | Count | Focus |
 |---|---:|---|
-| `lugterm-terminal` | 8 | VT parsing, cursor/erase/scroll, scrollback, alt screen, SGR/ANSI rendering, DSR response, modes/title, resize |
-| `lugterm-layout` | 8 | Splits, geometry, directional nested resize, minimum-cell clamps, geometry tiling invariants, focus navigation, swap/remove, size parsing |
+| `lugterm-terminal` | 9 | VT parsing, cursor/erase/scroll, scrollback, viewport top-line tracking across scroll/alt screen, alt screen, SGR/ANSI rendering, DSR response, modes/title, resize |
+| `lugterm-layout` | 13 | Splits, geometry, directional nested resize, adjacent-sibling exchange, same-orientation compensation, per-leaf minimum clamps and feasible narrow allocations, grow→shrink and alternating-cycle reversibility, geometry tiling invariants, focus navigation, swap/remove, size parsing |
 | `lugterm-config` | 21 | Strict KDL parsing/validation, UI/theme/status/manager/activity, keybindings/conflicts, get/show round-trips, default transparent theme |
 | `lugterm-protocol` | 2 | Request/response serialization round trips |
-| `lugterm-engine` | 22 | Sessions/windows/panes, window selection/reorder/relative shift/contiguous close renumbering, directional resize/swap/move-same-and-cross-window with process/pane identity, seeded 250-step invariant stress, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules, shell-descendant process-group inspection |
-| `lugterm-runtime` | 3 | IPC framing round trip/limits, socket path override |
-| `lugterm-tui` | 78 | Canvas/ANSI/theme fallback/transparency, renderer headers/status allocation/window tabs at widths/overlays/compact layouts, 34-action keymap resolution, manager navigation/search/prompts/confirm/recovery, workspace modes (no-timeout leader, selectors, commands, visual swap/move/cancel/resize-snapshot safety, copy, directional resize, active-confirm snapshot refresh), help coverage |
+| `lugterm-engine` | 24 | Sessions/windows/panes, window selection/reorder/relative shift/contiguous close renumbering, directional resize/swap/move-same-and-cross-window with process/pane identity, resize round-trip/snapshot geometry consistency, viewport-top-line snapshot propagation, seeded 250-step invariant stress, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules, shell-descendant process-group inspection |
+| `lugterm-runtime` | 4 | IPC framing round trip/limits, socket path override, concurrent pushed-frame/request-frame cancellation safety |
+| `lugterm-tui` | 87 | Canvas/ANSI/theme fallback/transparency, shared geometry/status/border/header/tiny-canvas matrix, Unicode wide-cell cursor normalization, visual marker/PTY cursor independence, scroll-anchor and resize-clamp state, renderer headers/status allocation/window tabs at widths/overlays/compact layouts, 34-action keymap resolution, manager navigation/search/prompts/confirm/recovery, workspace modes (no-timeout leader, selectors, commands, visual cell cursor/edge transitions/swap/move/cancel, copy, directional resize key decoding lowercase/uppercase/Shift/arrows, active-confirm snapshot refresh), help coverage |
 | `lugterm-sdk` | 19 | API version compatibility, IDs, capabilities, metadata, errors |
 | `apps/lugterm` | 20 | App error/exit/JSON rendering, doctor checks, logging filters, leader parsing, normal key escape/control/arrow encoding |
 
@@ -28,7 +28,7 @@ shapes.
 
 ### Integration tests (`apps/lugterm/tests`)
 
-Current tree: **73 integration tests** (Unix-gated where noted):
+Current tree: **81 integration tests** (Unix-gated where noted):
 
 - `cli.rs` (12): no-arg help/exit 0, `--help`/`-h`, nested help, alias help
   equivalence, Clap usage and JSON errors, global option placement (Unix),
@@ -59,17 +59,26 @@ Current tree: **73 integration tests** (Unix-gated where noted):
   an installed `tmux` (isolated `TMUX_TMPDIR`, unique `-L`, `-f /dev/null`,
   base indices set to 1). Skips cleanly when tmux is absent. Production code
   never invokes tmux.
-- `tmux_tui.rs` (7, `#![cfg(unix)]`): tmux-hosted black-box TUI workflows using
+- `tmux_tui.rs` (15, `#![cfg(unix)]`): tmux-hosted black-box TUI workflows using
   `tmux_harness`: starts the real binary inside isolated detached tmux sessions,
-  drives keys with `send-keys`, captures rendered frames with `capture-pane`,
-  resizes with `resize-window`, and cross-checks authoritative CLI state. Covers
+  drives keys with `send-keys`, captures rendered frames plain and ANSI
+  (`capture-pane -e`), reads host cursor metadata
+  (`display-message` cursor_x/y/flag), resizes with `resize-window`, and
+  cross-checks authoritative CLI JSON pane geometry/content rectangles. Covers
   pane lifecycle/focus/cycle/zoom/confirmed close; visual swap/move/cancel with
-  live-process PID checks; direct and resize-mode directional/nested resizing
-  plus terminal resize; window direct navigation/last/rename/relative reorder/
-  confirmed close/selector/pane move; no-timeout leader persistence, Escape
-  cancellation for every modal mode, invalid input isolation, and rapid key
-  sequences; statusline widths/long/Unicode/many windows; and mixed keyboard/
-  mode/resize/external-mutation stress. Skips cleanly when tmux is unavailable.
+  live-process PID checks; visible visual cursor marker style/coordinates,
+  single/two/nested-pane boundary transitions, zoom/unzoom clamping, top/bottom/
+  hidden status + border/header matrix, narrow/short terminal resizes, Unicode
+  double-width cell skipping, viewport scrolling/scrollback; direct and
+  resize-mode all-direction grow/shrink, first/second/nested panes, grow→shrink
+  exact reversibility, adjacent sibling exchange, physical Shift letter/arrow
+  events, minimum dimensions, repeated alternating stress, rendered boundary
+  correlation, and multi-pane tile invariants; window direct navigation/last/
+  rename/relative reorder/confirmed close/selector/pane move; no-timeout leader
+  persistence, Escape cancellation for every modal mode, invalid input
+  isolation, and rapid key sequences; statusline widths/long/Unicode/many
+  windows; and mixed keyboard/mode/resize/external-mutation stress. Skips
+  cleanly when tmux is unavailable.
 
 ### Test harness isolation
 

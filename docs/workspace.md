@@ -63,14 +63,18 @@ stable IDs (`SessionId`, `WindowId`, `PaneId`), capability declarations,
 
 Pure VT screen model built on `vte` and `unicode-width`. Handles cursor/erase/
 scroll regions, SGR colors, alternate screen, scrollback, titles, bracketed
-paste, application cursor keys, and status responses. No runtime, UI, or
+paste, application cursor keys, status responses, and visible viewport top-line
+tracking across full-screen scrolls/alternate screens. No runtime, UI, or
 config dependencies.
 
 ### `crates/lugterm-layout`
 
 Binary split layout tree and geometry (`Rect`, `LayoutNode`, split/resize/swap/
 remove, directional focus, pane-size parsing). Depends only on `lugterm-sdk` and
-`serde`.
+`serde`. Resize adjusts the split at the pressed target edge with a cell-exact
+delta, preserves nested same-orientation siblings, enforces per-leaf minimum
+dimensions (including in narrow feasible final layouts), and is transactional
+so failures never mutate geometry.
 
 ### `crates/lugterm-config`
 
@@ -83,9 +87,11 @@ resolution (`paths`), and typed `ConfigError`. Parsing reports
 
 Serializable data types shared by clients and server: `ClientMessage`,
 `ServerMessage`, `Request`, `ResponseData`, `RpcResult`, `RpcError`, snapshots
-and summaries, plus `ActivityState`/`ProcessActivity`. Depends on
-`lugterm-config` (UI config embedded in snapshots) and `lugterm-layout` (wire
-directions/sizes). Performs no I/O.
+and summaries, plus `ActivityState`/`ProcessActivity`. Snapshots expose outer
+and content pane geometry, PTY cursor state, and `viewport_top_line` for
+scroll-anchored visual cursor placement; `PaneInfo` carries matching geometry.
+Depends on `lugterm-config` (UI config embedded in snapshots) and
+`lugterm-layout` (wire directions/sizes). Performs no I/O.
 
 ### `crates/lugterm-engine`
 
@@ -119,6 +125,9 @@ Pure presentation layer with no I/O, runtime, or tokio dependency:
 
 - `canvas.rs`: Unicode cell buffer and ANSI frame output.
 - `ansi.rs`: parses server-rendered ANSI lines into canvas cells.
+- `geometry.rs`: shared workspace/screen/content-local coordinate model,
+  status top/bottom/hidden layout, pane card/content clipping, wide-cell
+  normalization, cursor cell movement/placement, and content hit testing.
 - `theme.rs`: preset/override palette resolution and color-capability fallback
   (truecolor/256/16/mono); preserves terminal-default transparency.
 - `keymap.rs`: configurable 34-action leader-prefix `Keymap`/`PrefixAction` with no keybinding timeout.
@@ -126,13 +135,14 @@ Pure presentation layer with no I/O, runtime, or tokio dependency:
   confirmations, selection recovery.
 - `workspace.rs`: non-Manager modes — persistent leader pending/cancel, flash
   feedback, session/window selectors, prompts, confirmations (including pane and
-  window close confirmation), command parser, visual selection with swap/move
+  window close confirmation), command parser, visual mode with a visible
+  content-local cell cursor, boundary transitions, scroll anchoring, swap/move
   feedback, copy/scrollback state, directional resize mode.
 - `help.rs`: scrollable shortcut overlay generated from the active keymap.
-- `render.rs`: composes pane cards, visual highlights/persistent mode hints,
-  adaptive status bar/window list (flexible tab budget, active priority,
-  ellipsis/Unicode, `+N` overflow), overlays/input bars, flash toasts, Manager
-  and help.
+- `render.rs`: composes pane cards, visual selection marker/cursor/highlights,
+  persistent mode hints, adaptive status bar/window list (flexible tab budget,
+  active priority, ellipsis/Unicode, `+N` overflow), overlays/input bars, flash
+  toasts, Manager and help.
 
 ## Dependency graph
 

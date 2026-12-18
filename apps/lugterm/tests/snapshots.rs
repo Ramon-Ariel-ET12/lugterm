@@ -103,6 +103,7 @@ fn pane(
         content_y: content.y,
         content_width: content.width,
         content_height: content.height,
+        viewport_top_line: 0,
     }
 }
 
@@ -612,7 +613,7 @@ fn window_status_overflow_snapshot() {
 fn visual_mode_snapshot() {
     let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
     let (mut workspace, now) = workspace_with_leader(&snapshot, KeyCode::Char('v'));
-    workspace.handle_modal_key(&leader_key(KeyCode::Char('l')), Some(&snapshot), now, 20);
+    workspace.handle_modal_key(&leader_key(KeyCode::Tab), Some(&snapshot), now, 20);
     let manager = Manager::new();
     let help = HelpOverlay::new();
     let mode = effective_mode(&help, &manager, &workspace);

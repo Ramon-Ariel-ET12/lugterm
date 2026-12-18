@@ -36,10 +36,12 @@ reading a future release, check that release's notes for behavior changes.
 - **Keyboard-first modes:** visible leader mode with persistent feedback and no
   keybinding timeout (Escape or a repeated leader cancels), 34 configurable
   leader-prefix actions, direct window navigation/reorder/rename/close, pane
-  focus/cycle/move/grow, confirmed pane/window close, directional resize mode,
-  visual pane selection/swap/move, copy/scrollback mode, Session/Window Select,
-  prompts and confirmations, command mode, Manager search, and scrollable help
-  generated from the active keymap.
+  focus/cycle/move/grow, confirmed pane/window close, bidirectional cell-exact
+  resize mode with direct growth bindings, visual mode with a visible
+  content-cell cursor (pane-boundary crossings, status/border/Unicode bounds,
+  scroll anchoring) plus swap/move/focus, copy/scrollback mode,
+  Session/Window Select, prompts and confirmations, command mode, Manager
+  search, and scrollable help generated from the active keymap.
 - **Lugterm Manager:** optional floating control center with Sessions, Windows,
   Panes, and Actions sections, ranked fuzzy search, authoritative state sync,
   selection recovery, and focus ownership/restoration.

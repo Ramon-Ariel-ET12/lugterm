@@ -89,12 +89,15 @@ snapshots.
   copy (`[`), command (`:`), search (`/`), manager (`m`), help (`?`), detach
   (`d`). Lowercase focus vs uppercase direct grow mirrors the resize-mode
   lowercase grow / uppercase shrink convention.
-- Layout resize moves the nearest boundary in the pressed direction; grow
-  expands toward that direction, shrink contracts from it. Impossible
-  boundaries return a clear error without mutating geometry.
-- Visual mode supports arrows/`h/j/k/l` and `Tab`/`Shift-Tab`, shows a persistent
-  hint naming both original and selected panes, swaps (`s`), moves (`m` to a
-  window prompt), focuses (`Enter`), and cancels (`Esc`).
+- Layout resize moves the nearest target-edge boundary in the pressed
+  direction; grow expands toward that direction, shrink contracts from it.
+  Impossible boundaries return a clear error without mutating geometry. (See
+  ADR-014 for the cell-exact adjacent-exchange algorithm that supersedes the
+  initial ratio-only adjustment.)
+- Visual mode (initial pane-targeting release; extended by ADR-014) supports
+  arrows/`h/j/k/l` and `Tab`/`Shift-Tab`, shows a persistent hint naming both
+  original and selected panes, swaps (`s`), moves (`m` to a window prompt),
+  focuses (`Enter`), and cancels (`Esc`).
 - Close pane/window direct actions always confirm. Window indices are contiguous
   after close/reorder/shift/move, closing the active window prefers the next
   window then the previous one.
@@ -224,3 +227,75 @@ a website job with Bun gates.
 
 **Consequences:** The matrix reflects real platform capabilities without
 suppressing failures.
+
+## ADR-014 — Visible viewport-local visual cursor and cell-exact bidirectional resize
+
+**Context:** Visual mode highlighted a pane border and displayed a hint but had
+no visible cursor, so users could not tell where selection was inside the pane
+and selection boundaries did not model pane geometry. Resize adjusted an
+ancestor ratio directly: nested same-orientation layouts distorted unrelated
+siblings, leaf minima were not enforced per subtree, and repeated/opposite
+operations were not reliably reversible.
+
+**Decision:**
+
+- Introduce one shared `lugterm-tui::geometry` coordinate model with explicit
+  workspace, screen, content-local, and viewport-top-line spaces. Pane card,
+  pane content background, status bar (top/bottom/hidden), border/header chrome,
+  tiny canvases, Unicode wide cells, and visual cursor placement all derive from
+  the same clipping helpers used by the renderer.
+- Visual state owns a pane-content-local cell (`column`, `row`), the original
+  and selected pane IDs, and an absolute terminal line anchor. Entry prefers the
+  valid PTY cursor cell and otherwise clamps to a safe visible content cell.
+  Movement uses arrows or `h/j/k/l`, steps over double-width glyphs without
+  landing on trailing half-cells, clamps at content edges, and crosses into the
+  adjacent pane covering the current row/column only at a boundary. `Tab` /
+  `Shift-Tab` cycle pane selection. Swap (`s`) / move (`m`) / focus (`Enter`) /
+  cancel (`Esc`) keep their existing semantics. Mouse input is not implemented.
+- Renderer draws a selection-styled cursor cell (bold/underline plus selection
+  colors; reverse in mono) and sets the terminal cursor to the same screen cell
+  while visual mode is active. PTY cursor visibility remains independent: normal
+  mode restores the application cursor (or hides it when the application did).
+- The terminal exposes `viewport_top_line`, incremented on full-screen scrolls
+  and saved/restored across alternate-screen transitions. Snapshots carry it so
+  visual cursors follow the same terminal line as output scrolls; clamping keeps
+  the cursor inside the visible viewport, and no scrollback line indexing is
+  mixed into visual state. Text scrollback selection remains in COPY mode.
+- Resize locates the split whose boundary is the target's pressed edge, applies a
+  deterministic cell delta (cells or rounded percent of the boundary parent),
+  clamps it by the sibling subtree's per-leaf minimum and the target's minimum,
+  then compensates nested same-orientation splits so only the target and the
+  adjacent boundary subtree exchange cells. Operations are transactional
+  (geometry is restored if any step fails). Layout allocation also clamps split
+  dimensions to subtree minimums so feasible narrow terminals never collapse a
+  pane to zero.
+- Resize key decoding accepts lowercase grow, uppercase/Shift+letter shrink, and
+  arrow grow/shrink with Shift modifiers; literal uppercase and physical
+  Shift+key events resolve consistently. No new configurable key surface is
+  introduced in this change.
+
+**Consequences:** Visual mode provides a real visible, bounded cursor with
+predictable pane transitions and scroll tracking while preserving existing
+swap/move/focus workflows. Grow/shrink pairs are exact inverses in cells,
+adjacent siblings exchange dimensions symmetrically, and all panes remain
+positive and tiled in feasible layouts. Very small terminals where the physical
+minimum exceeds the canvas cannot display every leaf and continue to degrade to
+the existing ratio fallback.
+
+## ADR-015 — Cancellation-safe server request reading
+
+**Context:** Rapid stress input intermittently disconnected the attach client.
+The server connection loop selected `ipc::read_frame` directly against
+outbound snapshot pushes; when a push became ready mid-frame, `read_frame` was
+cancelled after consuming part of a request frame, desynchronizing framing and
+closing the connection.
+
+**Decision:** Run inbound request framing in a dedicated task feeding an
+unbounded channel, while the connection loop only selects between complete
+frames, actor replies, and outgoing pushes. The task is aborted on disconnect.
+A runtime regression test sends many requests while unsolicited pushes are
+written concurrently and asserts every correlated response arrives.
+
+**Consequences:** Client connections stay reliable under rapid input/modal
+resize bursts with concurrent snapshot traffic; request ordering remains serial
+per connection.

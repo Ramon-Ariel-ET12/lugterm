@@ -896,11 +896,30 @@ async fn connection_loop(
         return;
     }
 
+    // Read frames on a dedicated task: `read_frame` is not cancellation-safe,
+    // and selecting it directly against outgoing snapshot pushes could drop a
+    // partially-read request frame and desynchronize the connection under rapid
+    // input with concurrent snapshot updates.
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Result<Option<ClientMessage>, String>>();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let frame = ipc::read_frame::<_, ClientMessage>(&mut reader).await;
+            let terminal = !matches!(frame, Ok(Some(_)));
+            let message = frame.map_err(|err| err.to_string());
+            if in_tx.send(message).is_err() {
+                break;
+            }
+            if terminal {
+                break;
+            }
+        }
+    });
+
     loop {
         tokio::select! {
-            frame = ipc::read_frame::<_, ClientMessage>(&mut reader) => {
+            frame = in_rx.recv() => {
                 match frame {
-                    Ok(Some(ClientMessage::Request { id, request })) => {
+                    Some(Ok(Some(ClientMessage::Request { id, request }))) => {
                         let (reply_tx, reply_rx) = oneshot::channel();
                         if ev_tx
                             .send(ServerEvent::Request {
@@ -926,9 +945,8 @@ async fn connection_loop(
                             break;
                         }
                     }
-                    Ok(Some(ClientMessage::Hello { .. })) => continue,
-                    Ok(None) => break,
-                    Err(_) => break,
+                    Some(Ok(Some(ClientMessage::Hello { .. }))) => continue,
+                    Some(Ok(None)) | Some(Err(_)) | None => break,
                 }
             }
             Some(push) = out_rx.recv() => {
@@ -942,6 +960,7 @@ async fn connection_loop(
             }
         }
     }
+    reader_task.abort();
     let _ = ev_tx.send(ServerEvent::Disconnect { conn_id });
 }
 
@@ -1063,5 +1082,101 @@ mod tests {
     fn resolve_socket_path_prefers_override() {
         let path = resolve_socket_path(Some(Path::new("/tmp/lugterm-test.sock"))).unwrap();
         assert_eq!(path, PathBuf::from("/tmp/lugterm-test.sock"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_push_frames_do_not_drop_request_frames() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let server_task = tokio::spawn(connection_loop(server_stream, 7, ev_tx));
+        let (mut client_reader, mut client_writer) = client_stream.into_split();
+
+        ipc::write_frame(
+            &mut client_writer,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        let welcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            ipc::read_frame::<_, ServerMessage>(&mut client_reader),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            welcome,
+            ServerMessage::Welcome { version } if version == PROTOCOL_VERSION
+        ));
+
+        // Server actor: reply to every request while also pushing unsolicited
+        // frames onto the client connection, exercising the concurrent
+        // read/write path that previously cancelled in-flight read_frame calls.
+        let actor = tokio::spawn(async move {
+            let mut push_tx = None;
+            while let Some(event) = ev_rx.recv().await {
+                match event {
+                    ServerEvent::Connect { tx, .. } => push_tx = Some(tx),
+                    ServerEvent::Request { reply, .. } => {
+                        if let Some(tx) = &push_tx {
+                            for _ in 0..6 {
+                                let _ = tx.send(ServerMessage::Welcome {
+                                    version: PROTOCOL_VERSION,
+                                });
+                            }
+                        }
+                        let _ = reply.send(RpcResult::Ok(ResponseData::Pong {
+                            version: PROTOCOL_VERSION,
+                        }));
+                    }
+                    ServerEvent::Disconnect { .. } => break,
+                }
+            }
+        });
+
+        const REQUESTS: u64 = 120;
+        let writer = tokio::spawn(async move {
+            for id in 1..=REQUESTS {
+                ipc::write_frame(
+                    &mut client_writer,
+                    &ClientMessage::Request {
+                        id,
+                        request: Request::Ping,
+                    },
+                )
+                .await
+                .unwrap();
+                tokio::task::yield_now().await;
+            }
+            client_writer
+        });
+
+        let mut responses = BTreeSet::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while responses.len() < REQUESTS as usize {
+            let frame = tokio::time::timeout_at(
+                deadline,
+                ipc::read_frame::<_, ServerMessage>(&mut client_reader),
+            )
+            .await
+            .expect("timed out waiting for responses")
+            .expect("connection stayed alive")
+            .expect("frame present");
+            if let ServerMessage::Response { id, result } = frame {
+                assert!(matches!(
+                    result,
+                    RpcResult::Ok(ResponseData::Pong { version })
+                        if version == PROTOCOL_VERSION
+                ));
+                assert!(responses.insert(id), "duplicate response id {id}");
+            }
+        }
+        assert_eq!(responses.len(), REQUESTS as usize);
+        writer.await.unwrap();
+        server_task.abort();
+        actor.abort();
     }
 }

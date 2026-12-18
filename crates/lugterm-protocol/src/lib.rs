@@ -688,6 +688,24 @@ pub struct PaneInfo {
     pub width: u16,
     /// Pane height.
     pub height: u16,
+    /// Pane outer workspace x offset.
+    #[serde(default)]
+    pub x: u16,
+    /// Pane outer workspace y offset.
+    #[serde(default)]
+    pub y: u16,
+    /// Pane content viewport workspace x offset.
+    #[serde(default)]
+    pub content_x: u16,
+    /// Pane content viewport workspace y offset.
+    #[serde(default)]
+    pub content_y: u16,
+    /// Pane content viewport width in terminal cells.
+    #[serde(default)]
+    pub content_width: u16,
+    /// Pane content viewport height in terminal cells.
+    #[serde(default)]
+    pub content_height: u16,
     /// Process id when available.
     pub pid: Option<u32>,
     /// Process and agent activity.
@@ -900,6 +918,12 @@ pub struct PaneView {
     /// Inner content height (terminal rows).
     #[serde(default)]
     pub content_height: u16,
+    /// Absolute terminal line shown at visible viewport row zero.
+    ///
+    /// This identifies content across full-screen scrolls; it is not a
+    /// scrollback index and visual selection remains viewport-local.
+    #[serde(default)]
+    pub viewport_top_line: u64,
 }
 
 /// Snapshot pushed to attached clients.

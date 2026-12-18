@@ -165,6 +165,18 @@ impl AttachPty {
             .expect("resize pty");
     }
 
+    /// Waits until a complete resize-redrawn frame has been emitted after
+    /// `before` bytes: a clear-screen prefix followed by a frame terminator.
+    fn wait_resize_frame(&mut self, before: usize, timeout: Duration) -> bool {
+        self.wait_by(timeout, || {
+            let bytes = self.output_bytes();
+            bytes.get(before..).is_some_and(|new| {
+                new.windows(4).any(|window| window == b"\x1b[2J")
+                    && (bytes.ends_with(b"\x1b[?25h") || bytes.ends_with(b"\x1b[?25l"))
+            })
+        })
+    }
+
     fn wait_exit(&mut self, timeout: Duration) -> Option<portable_pty::ExitStatus> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1259,7 +1271,13 @@ fn long_and_unicode_names_fit_small_terminals() {
     pty.write_delayed("界".as_bytes(), Duration::from_millis(30));
     assert!(pty.wait_screen("SEARCH", Duration::from_secs(10)));
     assert!(pty.wait_screen("Search: 界", Duration::from_secs(10)));
+    let before_compact = pty.output_bytes().len();
     pty.resize(30, 8);
+    assert!(
+        pty.wait_resize_frame(before_compact, Duration::from_secs(8)),
+        "compact resize frame not rendered: {}",
+        pty.current_screen()
+    );
     assert!(
         pty.wait_by(Duration::from_secs(8), || {
             let screen = pty.current_screen();
@@ -1268,7 +1286,18 @@ fn long_and_unicode_names_fit_small_terminals() {
         "compact unicode manager missing: {}",
         pty.current_screen()
     );
+    let before_wide = pty.output_bytes().len();
     pty.resize(80, 24);
+    assert!(
+        pty.wait_resize_frame(before_wide, Duration::from_secs(8)),
+        "wide resize frame not rendered: {}",
+        pty.current_screen()
+    );
+    assert!(
+        pty.wait_screen("Search: 界", Duration::from_secs(8)),
+        "search lost after resize: {}",
+        pty.current_screen()
+    );
     pty.tap(b"\x1b", Duration::from_millis(60));
     assert!(
         pty.wait_screen_absent("SEARCH", Duration::from_secs(10)),
@@ -1821,7 +1850,7 @@ fn keyboard_modes_visual_resize_command_copy_and_search() {
         "{screen}"
     );
     assert!(screen.contains("VISUAL:"), "{screen}");
-    pty.write(b"h");
+    pty.write(b"\t");
     pty.write(b"\r");
     assert!(
         env.wait_until(10000, || active_pane_id(&env, "dev") == "p1"),
@@ -1838,7 +1867,7 @@ fn keyboard_modes_visual_resize_command_copy_and_search() {
     // VISUAL swap swaps p1 and p2.
     pty.write(b"\x1b v");
     assert!(pty.wait_screen("VISUAL", Duration::from_secs(10)));
-    pty.write(b"l");
+    pty.write(b"\t");
     thread::sleep(Duration::from_millis(80));
     pty.write(b"s");
     assert!(

@@ -723,10 +723,11 @@ impl Engine {
             .iter()
             .position(|pane| *pane == id)
             .map_or(0, |index| index as u32 + 1);
-        let (width, height) = self
+        let outer = self
             .pane_outer_rect(id)
-            .map(|rect| (rect.width, rect.height))
-            .unwrap_or((0, 0));
+            .unwrap_or_else(|| Rect::new(0, 0, 0, 0));
+        let (width, height) = (outer.width, outer.height);
+        let content = self.content_rect(outer);
         let activity = activity::inspect_pane(
             pane.pid,
             pane.command.as_deref(),
@@ -750,6 +751,12 @@ impl Engine {
             command: pane.command.clone(),
             width,
             height,
+            x: outer.x,
+            y: outer.y,
+            content_x: content.x,
+            content_y: content.y,
+            content_width: content.width,
+            content_height: content.height,
             pid: pane.pid,
             activity,
         })
@@ -3110,6 +3117,7 @@ impl Engine {
                     content_y: content.y,
                     content_width: content.width,
                     content_height: content.height,
+                    viewport_top_line: terminal.viewport_top_line(),
                 });
             }
         }
@@ -3805,6 +3813,83 @@ mod tests {
         // Swapping a pane with itself is rejected without mutation.
         assert!(engine.pane_swap(Some("dev:1.1"), "dev:1.1").is_err());
         assert_eq!(engine.windows[&window_id].layout.leaves(), vec![p3, p2, p1]);
+    }
+
+    #[test]
+    fn resize_shrink_roundtrip_and_snapshot_geometry_are_consistent() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("dev".to_owned()), None, None)
+            .unwrap();
+        engine
+            .pane_split(Some("dev"), Direction::Right, None, None, None, false)
+            .unwrap();
+        engine
+            .pane_split(Some("dev:1.2"), Direction::Down, None, None, None, false)
+            .unwrap();
+        let session_id = *engine.sessions.keys().next().expect("session");
+        let p2 = PaneId::from_raw(2);
+        let p3 = PaneId::from_raw(3);
+        let before = pane_rect(&engine, p2);
+        let before_p3 = pane_rect(&engine, p3);
+        engine
+            .pane_resize(Some("dev:1.2"), true, Direction::Left, PaneSize::Cells(5))
+            .unwrap();
+        let grown = pane_rect(&engine, p2);
+        assert!(grown.width > before.width);
+        assert_eq!(pane_rect(&engine, p3).width, grown.width);
+        let snap = engine.snapshot(session_id).expect("snapshot");
+        let pane2 = snap.panes.iter().find(|pane| pane.id == "p2").unwrap();
+        assert_eq!(pane2.x, grown.x);
+        assert_eq!(pane2.y, grown.y);
+        assert_eq!(pane2.width, grown.width);
+        assert_eq!(pane2.height, grown.height);
+        assert!(pane2.content_x >= pane2.x);
+        assert!(pane2.content_y >= pane2.y);
+        assert!(pane2.content_x + pane2.content_width <= pane2.x + pane2.width);
+        assert!(pane2.content_y + pane2.content_height <= pane2.y + pane2.height);
+        assert_eq!(pane2.viewport_top_line, 0);
+
+        engine
+            .pane_resize(Some("dev:1.2"), false, Direction::Left, PaneSize::Cells(5))
+            .unwrap();
+        assert_eq!(pane_rect(&engine, p2), before);
+        assert_eq!(pane_rect(&engine, p3), before_p3);
+        let shrunk = engine
+            .pane_resize(Some("dev:1.2"), false, Direction::Left, PaneSize::Cells(5))
+            .unwrap();
+        assert_eq!(
+            shrunk.1.len(),
+            3,
+            "every visible pane must be resized via PTY effects"
+        );
+        assert!(pane_rect(&engine, p2).width < before.width);
+        assert!(pane_rect(&engine, p2).width >= 1);
+    }
+
+    #[test]
+    fn snapshot_tracks_terminal_viewport_top_line() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("dev".to_owned()), None, None)
+            .unwrap();
+        let session_id = *engine.sessions.keys().next().expect("session");
+        let pane_id = *engine.panes.keys().next().expect("pane");
+        let initial = engine.snapshot(session_id).expect("snapshot");
+        let rows = initial.panes[0].content_height.max(2) as usize;
+        let mut output = Vec::new();
+        for index in 0..(rows * 2) {
+            output.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        engine.feed_pane_output(pane_id, &output);
+        let scrolled = engine.snapshot(session_id).expect("snapshot");
+        assert_eq!(scrolled.panes[0].id, "p1");
+        assert!(
+            scrolled.panes[0].viewport_top_line > 0,
+            "viewport top line did not advance on scroll: {}",
+            scrolled.panes[0].viewport_top_line
+        );
+        assert_eq!(scrolled.panes[0].lines.len(), rows);
     }
 
     #[test]

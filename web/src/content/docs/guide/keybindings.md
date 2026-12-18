@@ -57,7 +57,7 @@ returns input to the server-authoritative active pane.
 | `NORMAL` | Startup, finishing/cancelling a mode | Input forwarded to active pane (`Esc` forwarded literally) |
 | `LEADER` | Leader key | Action key; `Esc`/leader cancels; invalid key returns to `NORMAL` with feedback; never times out |
 | `COMMAND` | Leader `:` | Type command; `Enter` runs; parse errors stay inline; `Esc` exits |
-| `VISUAL` | Leader `v` | `h/j/k/l`/arrows/`Tab`/`Shift-Tab` move selection; `Enter` focuses; `s` swaps with original; `m` prompts to move selected pane; `Esc` cancels |
+| `VISUAL` | Leader `v` | `h/j/k/l`/arrows move the visible cell cursor (crossing into the adjacent pane at content edges); `Tab`/`Shift-Tab` cycle panes; `Enter` focuses; `s` swaps with original; `m` prompts to move selected pane; `Esc` cancels |
 | `COPY` | Leader `[` | Scrollback overlay; `Space` selects, `y`/`Enter`/`c` copies, `Esc`/`q` exits |
 | `RESIZE` | Leader `r` | Arrows/`h/j/k/l` grow 5% toward that direction; uppercase/Shift+arrows shrink 5% from that side; `Enter`/`Esc` exits |
 | `SESSION SELECT` | Leader `s` | `Enter` switch; `n` new; `r` rename; `x` close confirm; `Esc` exits |
@@ -73,29 +73,49 @@ returns input to the server-authoritative active pane.
 
 ### Directional resize
 
-Resize moves the closest split boundary in the pressed direction; it does not
+Resize moves the split boundary at the selected pane's pressed edge; it does not
 blindly adjust the first horizontal split or ignore left/right/up/down.
 
 - Leader `H` `J` `K` `L` grows the active pane toward left/down/up/right by 5%
   without entering a mode.
 - In `RESIZE` mode (`leader r`), arrows or `h/j/k/l` grow toward that direction;
-  uppercase `H/J/K/L` or Shift+arrows shrink from that side. Pressing toward a
-  boundary that does not exist shows a clear error and leaves geometry intact.
-- Nested layouts adjust the nearest matching boundary while preserving the tree,
-  keeping every pane visible and non-overlapping. Resizing near minimum cells
-  clamps safely; zoom is unaffected.
+  uppercase `H/J/K/L` or Shift+arrows shrink from that side. Literal uppercase
+  input and physical Shift input decode consistently. Pressing toward a boundary
+  that does not exist shows a clear error and leaves geometry intact.
+- Grow and shrink exchange exact cells with the adjacent boundary subtree, so
+  growing and then shrinking with the same amount restores the original
+  geometry. Nested same-orientation siblings keep their dimensions, every pane
+  keeps at least one cell, and nested layouts preserve their tree shape. Zoom
+  is unaffected.
 
 ### Visual mode
 
-`VISUAL` highlights the selected pane in the secondary color and shows a
-persistent hint naming the original and selected panes, for example:
+`VISUAL` highlights the selected pane in the secondary color, shows a visible
+selection cursor at a content cell inside that pane (bold/underline plus the
+selection colors, with the terminal cursor placed on the same cell), and shows
+a persistent hint naming the original and selected panes, for example:
 
 ```text
-VISUAL: 1:editor ↔ 2:tests · hjkl/Tab · s swap · Enter · m move · Esc cancel
+VISUAL: 1:editor ↔ 2:tests · hjkl/arrows · Tab pane · s swap · Enter · m move · Esc cancel
 ```
 
-- `h/j/k/l` or arrows move directionally; `Tab` / `Shift-Tab` cycle layout
-  order, including nested layouts.
+- Visual mode starts at the active pane's PTY cursor cell when valid, otherwise
+  at a safe cell inside the visible content viewport. The PTY application cursor
+  and the visual cursor are independent: the visual marker is visible even when
+  the application hides its cursor, and leaving visual mode restores the normal
+  cursor behavior.
+- Arrows or `h/j/k/l` move one content cell. At a pane content edge, movement
+  crosses into the adjacent pane covering that row/column; without a neighbor
+  the cursor stays clamped and reports the impossible direction. Borders, pane
+  headers, the status bar (top, bottom, or hidden), and clipped regions are
+  never selectable. Double-width characters are stepped as one cell and the
+  cursor never lands on a trailing half-cell.
+- `Tab` / `Shift-Tab` cycle layout order, including nested layouts.
+- Scrolling PTY output shifts the viewport while the cursor stays anchored to
+  the same absolute terminal line and clamped to visible content. Visual mode
+  is viewport-local; scrollback text selection remains in copy mode (`leader [`).
+- Terminal resize, layout resize, and zoom/unzoom changes re-clamp the cursor
+  into the updated content viewport without leaving the mode.
 - `Enter` focuses the selected pane and exits visual mode.
 - `s` swaps the originally focused pane with the selected pane; pane processes,
   terminal buffers, and stable IDs remain alive, only layout positions change.
@@ -105,8 +125,7 @@ VISUAL: 1:editor ↔ 2:tests · hjkl/Tab · s swap · Enter · m move · Esc can
 - `Esc` cancels without changing focus or layout. A single-pane window can enter
   visual mode but refuses a self-swap with clear feedback. If a pane closes while
   visual mode is active, selection resets to the authoritative active pane or
-  exits with feedback; geometry-only snapshot updates from terminal resizes keep
-  the selection intact.
+  exits with feedback.
 
 ### Session and Window selectors
 

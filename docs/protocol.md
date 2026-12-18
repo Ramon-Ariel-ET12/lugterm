@@ -78,9 +78,16 @@ then receives snapshots as `Update` pushes until detach/close.
 
 A snapshot includes session/window/pane summaries, active IDs, active window
 index, leader key, marked pane, UI configuration, pane content geometry, and
-activity. The server marks sessions dirty on mutations, PTY output/exit,
-resizes, reloads, and attachment changes. A 33 ms tick flushes coalesced updates
-only for dirty sessions, so attached UIs stay live without per-command refresh.
+activity. Each `PaneView` carries outer workspace geometry (`x`/`y`/`width`/
+`height`), content viewport geometry (`content_x`/`content_y`/`content_width`/
+`content_height` excluding border/header chrome), the PTY cursor position and
+visibility, and `viewport_top_line` (the absolute terminal line shown at visible
+row zero for scroll anchoring; `serde(default)` for compatibility). `PaneInfo`
+from `pane list` also exposes outer `x`/`y` and content geometry so clients and
+black-box tests can verify rendered coordinates without duplicating engine
+insets. The server marks sessions dirty on mutations, PTY output/exit, resizes,
+reloads, and attachment changes. A 33 ms tick flushes coalesced updates only for
+dirty sessions, so attached UIs stay live without per-command refresh.
 `ManagerState` requests provide authoritative section data while the Manager is
 open; the Manager does not poll when closed.
 

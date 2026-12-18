@@ -4,11 +4,12 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lugterm_sdk::PaneId;
-
-use lugterm_layout::{Direction, FocusDirection, PaneSize, Rect, find_focus};
+use lugterm_layout::{Direction, FocusDirection, PaneSize};
 use lugterm_protocol::{PaneView, Snapshot};
 
+use crate::geometry::{
+    CellPos, initial_visual_cell, move_cell as move_content_cell, normalize_cell, pane_content_size,
+};
 use crate::keymap::{Keymap, PrefixAction, describe_key};
 use crate::manager::{NoticeKind, TextInput};
 
@@ -145,13 +146,24 @@ pub struct CommandState {
     pub error: Option<String>,
 }
 
-/// Visual pane-selection state.
+/// Visual pane-targeting state with a visible cell cursor.
+///
+/// The pane-selection anchor (`original`) and active target (`selected`) keep
+/// the existing swap/move/focus workflow. `cursor` is a content-local cell in
+/// the selected pane's visible content viewport (never borders, headers, or
+/// the status bar), and `anchor_line` is the absolute terminal line under the
+/// cursor so full-screen PTY scrolling keeps the cursor attached to the same
+/// content while remaining clamped to the visible viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisualState {
     /// Pane that was focused when visual mode started.
     pub original: String,
-    /// Currently highlighted pane.
+    /// Currently selected pane.
     pub selected: String,
+    /// Content-local cursor cell inside the selected pane viewport.
+    pub cursor: CellPos,
+    /// Absolute terminal line under the cursor (viewport tracking).
+    pub anchor_line: u64,
 }
 
 /// Scrollback copy state.
@@ -673,20 +685,65 @@ impl WorkspaceUi {
                 if let Some(active) = active
                     && ids.contains(&active.as_str())
                 {
-                    if let Some(visual) = &mut self.visual {
-                        visual.original = active.clone();
-                        visual.selected = active;
+                    let pane = snapshot.panes.iter().find(|pane| pane.id == active);
+                    let cell = pane.and_then(initial_visual_cell);
+                    if let (Some(pane), Some(cell)) = (pane, cell) {
+                        if let Some(visual) = &mut self.visual {
+                            visual.original = active;
+                            visual.selected = pane.id.clone();
+                            visual.cursor = cell;
+                            visual.anchor_line =
+                                pane.viewport_top_line.saturating_add(u64::from(cell.row));
+                        }
+                        self.show_flash(
+                            NoticeKind::Error,
+                            "Pane changed during visual selection",
+                            now,
+                        );
+                    } else {
+                        self.visual = None;
+                        self.show_flash(
+                            NoticeKind::Error,
+                            "Pane closed during visual selection",
+                            now,
+                        );
                     }
-                    self.show_flash(
-                        NoticeKind::Error,
-                        "Pane changed during visual selection",
-                        now,
-                    );
                 } else {
                     self.visual = None;
                     self.show_flash(
                         NoticeKind::Error,
                         "Pane closed during visual selection",
+                        now,
+                    );
+                }
+            } else if let Some(pane) = snapshot
+                .panes
+                .iter()
+                .find(|pane| pane.id == visual.selected)
+            {
+                if let Some((width, height)) = pane_content_size(pane) {
+                    // Follow the anchored terminal line when the viewport
+                    // scrolls, then clamp and Unicode-normalize to the new
+                    // visible content bounds after geometry changes.
+                    let desired_row = visual
+                        .anchor_line
+                        .saturating_sub(pane.viewport_top_line)
+                        .min(u64::from(height.saturating_sub(1)))
+                        as u16;
+                    let candidate = CellPos::new(visual.cursor.column, desired_row);
+                    if let Some(normalized) = normalize_cell(pane, candidate, width, height)
+                        && let Some(state) = &mut self.visual
+                    {
+                        state.cursor = normalized;
+                        state.anchor_line = pane
+                            .viewport_top_line
+                            .saturating_add(u64::from(normalized.row));
+                    }
+                } else {
+                    self.visual = None;
+                    self.show_flash(
+                        NoticeKind::Error,
+                        "Selected pane has no visible content",
                         now,
                     );
                 }
@@ -959,27 +1016,27 @@ impl WorkspaceUi {
                 WorkspaceOutcome::None
             }
             KeyCode::Char('h') | KeyCode::Left => {
-                self.move_visual(snapshot, FocusDirection::Left, now);
+                self.move_visual(snapshot, Direction::Left, now);
                 WorkspaceOutcome::None
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.move_visual(snapshot, FocusDirection::Down, now);
+                self.move_visual(snapshot, Direction::Down, now);
                 WorkspaceOutcome::None
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.move_visual(snapshot, FocusDirection::Up, now);
+                self.move_visual(snapshot, Direction::Up, now);
                 WorkspaceOutcome::None
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                self.move_visual(snapshot, FocusDirection::Right, now);
+                self.move_visual(snapshot, Direction::Right, now);
                 WorkspaceOutcome::None
             }
             KeyCode::Tab => {
-                self.move_visual(snapshot, FocusDirection::Next, now);
+                self.cycle_visual_pane(snapshot, true, now);
                 WorkspaceOutcome::None
             }
             KeyCode::BackTab => {
-                self.move_visual(snapshot, FocusDirection::Prev, now);
+                self.cycle_visual_pane(snapshot, false, now);
                 WorkspaceOutcome::None
             }
             KeyCode::Enter => {
@@ -999,10 +1056,9 @@ impl WorkspaceUi {
                     self.show_flash(NoticeKind::Error, "Select a different pane to swap", now);
                     return WorkspaceOutcome::None;
                 }
-                let visual = self.visual.take().unwrap_or(VisualState {
-                    original: String::new(),
-                    selected: String::new(),
-                });
+                let Some(visual) = self.visual.take() else {
+                    return WorkspaceOutcome::None;
+                };
                 self.clear_flash();
                 WorkspaceOutcome::Action(WorkspaceAction::SwapPanes {
                     target: pane_ref(&visual.original),
@@ -1036,79 +1092,119 @@ impl WorkspaceUi {
         }
     }
 
-    fn move_visual(
-        &mut self,
-        snapshot: Option<&Snapshot>,
-        direction: FocusDirection,
-        now: Instant,
-    ) {
+    fn move_visual(&mut self, snapshot: Option<&Snapshot>, direction: Direction, now: Instant) {
         let Some(snapshot) = snapshot else {
             return;
         };
-        let Some(visual) = &self.visual else {
+        let Some(visual) = self.visual.clone() else {
             return;
         };
-        let selected = visual.selected.clone();
-        let next = match direction {
-            FocusDirection::Next | FocusDirection::Prev => {
-                let ids: Vec<&str> = snapshot.panes.iter().map(|pane| pane.id.as_str()).collect();
-                let Some(pos) = ids.iter().position(|id| *id == selected) else {
-                    self.show_flash(
-                        NoticeKind::Error,
-                        "Selected pane is no longer available",
-                        now,
-                    );
-                    return;
-                };
-                if ids.is_empty() {
-                    None
-                } else if direction == FocusDirection::Next {
-                    ids.get((pos + 1) % ids.len()).map(|id| (*id).to_owned())
-                } else {
-                    ids.get((pos + ids.len() - 1) % ids.len())
-                        .map(|id| (*id).to_owned())
-                }
-            }
-            other => {
-                let rects: Vec<(PaneId, Rect)> = snapshot
-                    .panes
-                    .iter()
-                    .filter_map(|pane| {
-                        let raw = pane.id.strip_prefix('p')?.parse::<u64>().ok()?;
-                        Some((
-                            PaneId::from_raw(raw),
-                            Rect::new(pane.x, pane.y, pane.width, pane.height),
-                        ))
-                    })
-                    .collect();
-                let Some(current_raw) = selected
-                    .strip_prefix('p')
-                    .and_then(|raw| raw.parse::<u64>().ok())
-                else {
-                    self.show_flash(
-                        NoticeKind::Error,
-                        "Selected pane is no longer available",
-                        now,
-                    );
-                    return;
-                };
-                let current = PaneId::from_raw(current_raw);
-                find_focus(&rects, current, other).map(|id| id.to_string())
-            }
+        let Some(pane) = snapshot
+            .panes
+            .iter()
+            .find(|pane| pane.id == visual.selected)
+        else {
+            self.show_flash(
+                NoticeKind::Error,
+                "Selected pane is no longer available",
+                now,
+            );
+            return;
         };
-        if let Some(next) = next {
-            if let Some(visual) = &mut self.visual {
-                visual.selected = next;
-            }
+        let Some((width, height)) = pane_content_size(pane) else {
+            self.show_flash(
+                NoticeKind::Error,
+                "Selected pane has no visible content",
+                now,
+            );
+            return;
+        };
+        let Some(current) = normalize_cell(pane, visual.cursor, width, height) else {
+            return;
+        };
+        if let Some(next) = move_content_cell(pane, current, direction, width, height) {
+            self.set_visual_cursor(pane, next);
             self.clear_flash();
-        } else if matches!(
-            direction,
-            FocusDirection::Left
-                | FocusDirection::Right
-                | FocusDirection::Up
-                | FocusDirection::Down
-        ) {
-            self.show_flash(NoticeKind::Error, "No pane in that direction", now);
+            return;
+        }
+        if let Some(target) = adjacent_visual_pane(snapshot, pane, direction, current)
+            && let Some((target_width, target_height)) = pane_content_size(target)
+        {
+            let cell = transition_visual_cell(
+                pane,
+                current,
+                target,
+                direction,
+                target_width,
+                target_height,
+            );
+            if let Some(cell) = normalize_cell(target, cell, target_width, target_height) {
+                if let Some(visual) = &mut self.visual {
+                    visual.selected = target.id.clone();
+                    visual.cursor = cell;
+                    visual.anchor_line =
+                        target.viewport_top_line.saturating_add(u64::from(cell.row));
+                }
+                self.clear_flash();
+                return;
+            }
+        }
+        self.set_visual_cursor(pane, current);
+        self.show_flash(NoticeKind::Error, "No pane in that direction", now);
+    }
+
+    fn cycle_visual_pane(&mut self, snapshot: Option<&Snapshot>, forward: bool, now: Instant) {
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let Some(visual) = self.visual.clone() else {
+            return;
+        };
+        if snapshot.panes.is_empty() {
+            return;
+        }
+        let Some(position) = snapshot
+            .panes
+            .iter()
+            .position(|pane| pane.id == visual.selected)
+        else {
+            self.show_flash(
+                NoticeKind::Error,
+                "Selected pane is no longer available",
+                now,
+            );
+            return;
+        };
+        let len = snapshot.panes.len();
+        for offset in 1..=len {
+            let index = if forward {
+                (position + offset) % len
+            } else {
+                (position + len - (offset % len)) % len
+            };
+            let target = &snapshot.panes[index];
+            if let Some(cell) = initial_visual_cell(target) {
+                if let Some(visual) = &mut self.visual {
+                    visual.selected = target.id.clone();
+                    visual.cursor = cell;
+                    visual.anchor_line =
+                        target.viewport_top_line.saturating_add(u64::from(cell.row));
+                }
+                self.clear_flash();
+                return;
+            }
+        }
+        self.show_flash(
+            NoticeKind::Error,
+            "No pane with visible content to select",
+            now,
+        );
+    }
+
+    fn set_visual_cursor(&mut self, pane: &PaneView, cell: CellPos) {
+        if let Some(visual) = &mut self.visual {
+            visual.cursor = cell;
+            visual.anchor_line = pane.viewport_top_line.saturating_add(u64::from(cell.row));
         }
     }
 
@@ -1501,17 +1597,29 @@ impl WorkspaceUi {
 
     fn enter_visual(&mut self, snapshot: Option<&Snapshot>, now: Instant) {
         let Some(pane) = active_pane(snapshot) else {
+            self.clear_modes();
             self.show_flash(NoticeKind::Error, "No active pane for visual mode", now);
+            return;
+        };
+        let Some(cell) = initial_visual_cell(pane) else {
+            self.clear_modes();
+            self.show_flash(
+                NoticeKind::Error,
+                "Active pane has no visible content area",
+                now,
+            );
             return;
         };
         self.clear_modes();
         self.visual = Some(VisualState {
             original: pane.id.clone(),
             selected: pane.id.clone(),
+            cursor: cell,
+            anchor_line: pane.viewport_top_line.saturating_add(u64::from(cell.row)),
         });
         self.show_flash(
             NoticeKind::Info,
-            "VISUAL: h/j/k/l move · Enter focus · s swap · Esc cancel",
+            "VISUAL: h/j/k/l or arrows move · Tab pane · Enter focus · s swap · m move · Esc cancel",
             now,
         );
     }
@@ -1607,6 +1715,114 @@ fn active_pane(snapshot: Option<&Snapshot>) -> Option<&PaneView> {
         .or_else(|| snapshot.panes.first())
 }
 
+/// Finds the adjacent visible pane in `direction` from the cursor cell.
+///
+/// Pane outer rectangles define directional adjacency; content rectangles and
+/// the current cell coordinate break ties so moving from a full-height pane at
+/// a specific row enters the right/left pane covering that row instead of an
+/// unrelated pane that merely overlaps somewhere in the layout.
+fn adjacent_visual_pane<'a>(
+    snapshot: &'a Snapshot,
+    current: &PaneView,
+    direction: Direction,
+    cell: CellPos,
+) -> Option<&'a PaneView> {
+    let cursor_x = u32::from(current.content_x) + u32::from(cell.column);
+    let cursor_y = u32::from(current.content_y) + u32::from(cell.row);
+    let current_right = u32::from(current.x) + u32::from(current.width);
+    let current_bottom = u32::from(current.y) + u32::from(current.height);
+    let mut best: Option<((u32, u32), &PaneView)> = None;
+    for pane in &snapshot.panes {
+        if pane.id == current.id {
+            continue;
+        }
+        let Some((width, height)) = pane_content_size(pane) else {
+            continue;
+        };
+        let on_side = match direction {
+            Direction::Right => u32::from(pane.x) >= current_right,
+            Direction::Left => u32::from(pane.x) + u32::from(pane.width) <= u32::from(current.x),
+            Direction::Down => u32::from(pane.y) >= current_bottom,
+            Direction::Up => u32::from(pane.y) + u32::from(pane.height) <= u32::from(current.y),
+        };
+        if !on_side {
+            continue;
+        }
+        let score = match direction {
+            Direction::Left | Direction::Right => {
+                let top = u32::from(pane.content_y);
+                let bottom = top + u32::from(height).saturating_sub(1);
+                let perpendicular = if cursor_y < top {
+                    top - cursor_y
+                } else {
+                    cursor_y.saturating_sub(bottom)
+                };
+                let gap = if direction == Direction::Right {
+                    u32::from(pane.x).saturating_sub(current_right)
+                } else {
+                    u32::from(current.x).saturating_sub(u32::from(pane.x) + u32::from(pane.width))
+                };
+                (perpendicular, gap)
+            }
+            Direction::Up | Direction::Down => {
+                let left = u32::from(pane.content_x);
+                let right = left + u32::from(width).saturating_sub(1);
+                let perpendicular = if cursor_x < left {
+                    left - cursor_x
+                } else {
+                    cursor_x.saturating_sub(right)
+                };
+                let gap = if direction == Direction::Down {
+                    u32::from(pane.y).saturating_sub(current_bottom)
+                } else {
+                    u32::from(current.y).saturating_sub(u32::from(pane.y) + u32::from(pane.height))
+                };
+                (perpendicular, gap)
+            }
+        };
+        if best.is_none_or(|(best_score, _)| score < best_score) {
+            best = Some((score, pane));
+        }
+    }
+    best.map(|(_, pane)| pane)
+}
+
+/// Computes the entry cell when crossing a pane boundary.
+///
+/// Horizontal transitions keep the same workspace row (clamped into the
+/// target content viewport) and enter at the facing edge column; vertical
+/// transitions keep the workspace column and enter at the facing edge row.
+fn transition_visual_cell(
+    current: &PaneView,
+    cell: CellPos,
+    target: &PaneView,
+    direction: Direction,
+    target_width: u16,
+    target_height: u16,
+) -> CellPos {
+    let workspace_x = current.content_x.saturating_add(cell.column);
+    let workspace_y = current.content_y.saturating_add(cell.row);
+    let clamp_local = |value: u16, start: u16, length: u16| {
+        value.saturating_sub(start).min(length.saturating_sub(1))
+    };
+    match direction {
+        Direction::Right => {
+            CellPos::new(0, clamp_local(workspace_y, target.content_y, target_height))
+        }
+        Direction::Left => CellPos::new(
+            target_width.saturating_sub(1),
+            clamp_local(workspace_y, target.content_y, target_height),
+        ),
+        Direction::Down => {
+            CellPos::new(clamp_local(workspace_x, target.content_x, target_width), 0)
+        }
+        Direction::Up => CellPos::new(
+            clamp_local(workspace_x, target.content_x, target_width),
+            target_height.saturating_sub(1),
+        ),
+    }
+}
+
 impl WorkspaceUi {
     fn activate_prefix(
         &mut self,
@@ -1621,9 +1837,6 @@ impl WorkspaceUi {
         let active_window = snapshot
             .and_then(|snapshot| snapshot.windows.iter().find(|window| window.active))
             .or_else(|| snapshot.and_then(|snapshot| snapshot.windows.first()));
-        let windows = snapshot
-            .map(|snapshot| snapshot.windows.as_slice())
-            .unwrap_or(&[]);
         let direct_action = |action: WorkspaceAction, ui: &mut Self| {
             let _ = ui;
             WorkspaceOutcome::Action(action)
@@ -1655,19 +1868,13 @@ impl WorkspaceUi {
                 },
                 self,
             ),
-            PrefixAction::LastWindow => {
-                if windows.len() <= 1 {
-                    self.show_flash(NoticeKind::Info, "No previous window", now);
-                    return WorkspaceOutcome::None;
-                }
-                direct_action(
-                    WorkspaceAction::SelectWindow {
-                        session,
-                        selection: "last".to_owned(),
-                    },
-                    self,
-                )
-            }
+            PrefixAction::LastWindow => direct_action(
+                WorkspaceAction::SelectWindow {
+                    session,
+                    selection: "last".to_owned(),
+                },
+                self,
+            ),
             PrefixAction::CloseWindow => {
                 let Some(window) = active_window else {
                     self.show_flash(NoticeKind::Error, "No active window", now);
@@ -2332,6 +2539,7 @@ mod tests {
                 content_y: 0,
                 content_width: 40,
                 content_height: 20,
+                viewport_top_line: 0,
             },
             PaneView {
                 id: "p2".to_owned(),
@@ -2355,6 +2563,7 @@ mod tests {
                 content_y: 0,
                 content_width: 40,
                 content_height: 20,
+                viewport_top_line: 0,
             },
         ];
         Snapshot {
@@ -2568,7 +2777,13 @@ mod tests {
         ui.enter_visual(Some(&snapshot), now);
         assert_eq!(ui.mode(), WorkspaceMode::Visual);
         assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(0, 0)));
+        // Directional keys move the cell cursor inside the selected pane.
         ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 0)));
+        // Tab selects the adjacent pane in layout order for pane operations.
+        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
         assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
         assert_eq!(
             ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&snapshot), now, 10),
@@ -2580,7 +2795,7 @@ mod tests {
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
 
         ui.enter_visual(Some(&snapshot), now);
-        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
         assert_eq!(
             ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
             WorkspaceOutcome::Action(WorkspaceAction::SelectPane {
@@ -2767,7 +2982,7 @@ mod tests {
         let mut snapshot = snapshot();
         let mut ui = WorkspaceUi::new();
         ui.enter_visual(Some(&snapshot), now);
-        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
         snapshot.panes.truncate(1);
         snapshot.panes[0].active = true;
         snapshot.active_pane = Some("p1".to_owned());
@@ -2951,7 +3166,7 @@ mod tests {
         assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
         ui.handle_modal_key(&key(KeyCode::BackTab), Some(&snapshot), now, 10);
         assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
-        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
         assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
         ui.handle_modal_key(&key(KeyCode::Char('m')), Some(&snapshot), now, 10);
         assert_eq!(ui.mode(), WorkspaceMode::Prompt);
@@ -2995,29 +3210,50 @@ mod tests {
         let mut snapshot = snapshot();
         let mut ui = WorkspaceUi::new();
         ui.enter_visual(Some(&snapshot), now);
+        // Move across p1 to its right edge, then transition into p2 at its
+        // facing edge. The cursor stays within each pane's content bounds.
+        for _ in 0..40 {
+            ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        }
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(0, 0)));
+        // Move to p2's right edge; there is no pane further right, so the
+        // cursor stays put and reports the impossible direction.
+        for _ in 0..39 {
+            ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        }
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(39, 0)));
         ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
         assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
-        // Direction with no neighbor keeps the current selection and gives
-        // non-intrusive feedback instead of silently moving or cancelling.
-        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(39, 0)));
         assert!(
             ui.flash()
                 .is_some_and(|flash| flash.text.contains("No pane in that direction"))
         );
-        // A terminal resize / geometry-only snapshot update keeps both anchor
-        // and selected pane valid in visual mode.
+        // A terminal resize / geometry-only snapshot update clamps the cursor
+        // into the resized content viewport and keeps the selection valid.
         snapshot.width = 120;
         snapshot.height = 34;
         snapshot.panes[0].width = 60;
         snapshot.panes[0].height = 34;
+        snapshot.panes[0].content_width = 57;
+        snapshot.panes[0].content_height = 32;
         snapshot.panes[1].x = 60;
         snapshot.panes[1].width = 60;
         snapshot.panes[1].height = 34;
+        snapshot.panes[1].content_x = 62;
+        snapshot.panes[1].content_width = 57;
+        snapshot.panes[1].content_height = 32;
         ui.on_snapshot(&snapshot, now);
         assert_eq!(ui.mode(), WorkspaceMode::Visual);
         assert_eq!(ui.visual().map(|v| v.original.as_str()), Some("p1"));
         assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(39, 0)));
+        // Shrinking the pane clamps the cursor into the new viewport.
+        snapshot.panes[1].width = 30;
+        snapshot.panes[1].content_width = 27;
+        ui.on_snapshot(&snapshot, now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(26, 0)));
         assert_eq!(
             ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&snapshot), now, 10),
             WorkspaceOutcome::Action(WorkspaceAction::SwapPanes {
@@ -3057,5 +3293,181 @@ mod tests {
                 target: "$1".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn visual_cursor_initializes_from_pty_cursor_clamps_and_normalizes_wide_cells() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        snapshot.panes[0].content_x = 2;
+        snapshot.panes[0].content_y = 1;
+        snapshot.panes[0].content_width = 20;
+        snapshot.panes[0].content_height = 8;
+        snapshot.panes[0].cursor_x = 5;
+        snapshot.panes[0].cursor_y = 4;
+        snapshot.panes[0].lines = vec!["sh".to_owned(); 8];
+        let mut ui = WorkspaceUi::new();
+        ui.enter_visual(Some(&snapshot), now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(5, 4)));
+        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(4));
+        // Out-of-bounds PTY cursor coordinates clamp into the content box.
+        snapshot.panes[0].cursor_x = 999;
+        snapshot.panes[0].cursor_y = 999;
+        ui.enter_visual(Some(&snapshot), now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(19, 7)));
+        // A trailing wide-character cell normalizes to the wide start.
+        snapshot.panes[0].cursor_x = 2;
+        snapshot.panes[0].cursor_y = 1;
+        snapshot.panes[0].lines[1] = "A界B".to_owned();
+        ui.enter_visual(Some(&snapshot), now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 1)));
+        // Directional movement over wide content skips trailing half-cells.
+        ui.handle_modal_key(&key(KeyCode::Right), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 1)));
+        ui.handle_modal_key(&key(KeyCode::Left), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 1)));
+        // Pane with no visible content cannot enter visual mode.
+        snapshot.panes[0].content_width = 0;
+        snapshot.panes[0].content_height = 0;
+        ui.enter_visual(Some(&snapshot), now);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert!(
+            ui.flash()
+                .is_some_and(|flash| flash.text.contains("no visible content area"))
+        );
+    }
+
+    #[test]
+    fn visual_cursor_tracks_viewport_scroll_anchor_and_resize_clamping() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        snapshot.panes[0].viewport_top_line = 10;
+        snapshot.panes[0].cursor_x = 3;
+        snapshot.panes[0].cursor_y = 4;
+        snapshot.panes[0].lines = vec!["row".to_owned(); 20];
+        let mut ui = WorkspaceUi::new();
+        ui.enter_visual(Some(&snapshot), now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 4)));
+        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(14));
+        // PTY output scrolls the viewport up by two lines: the cursor follows
+        // the same absolute terminal line to local row 2 (not a scrollback
+        // index, and still inside the visible viewport).
+        snapshot.panes[0].viewport_top_line = 12;
+        ui.on_snapshot(&snapshot, now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 2)));
+        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(14));
+        // Scrolling far past the anchored line clamps to the visible top row.
+        snapshot.panes[0].viewport_top_line = 30;
+        ui.on_snapshot(&snapshot, now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 0)));
+        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(30));
+        // Shrinking the pane clamps both row and column into the content box.
+        snapshot.panes[0].content_width = 2;
+        snapshot.panes[0].content_height = 1;
+        ui.on_snapshot(&snapshot, now);
+        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 0)));
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+    }
+
+    #[test]
+    fn resize_mode_decodes_lowercase_uppercase_shift_and_arrow_keys() {
+        let now = Instant::now();
+        let snapshot = snapshot();
+        let mut ui = WorkspaceUi::new();
+        let cases = [
+            (
+                KeyCode::Char('h'),
+                KeyModifiers::NONE,
+                Direction::Left,
+                true,
+            ),
+            (
+                KeyCode::Char('j'),
+                KeyModifiers::NONE,
+                Direction::Down,
+                true,
+            ),
+            (KeyCode::Char('k'), KeyModifiers::NONE, Direction::Up, true),
+            (
+                KeyCode::Char('l'),
+                KeyModifiers::NONE,
+                Direction::Right,
+                true,
+            ),
+            (
+                KeyCode::Char('H'),
+                KeyModifiers::NONE,
+                Direction::Left,
+                false,
+            ),
+            (
+                KeyCode::Char('H'),
+                KeyModifiers::SHIFT,
+                Direction::Left,
+                false,
+            ),
+            (
+                KeyCode::Char('h'),
+                KeyModifiers::SHIFT,
+                Direction::Left,
+                false,
+            ),
+            (
+                KeyCode::Char('J'),
+                KeyModifiers::NONE,
+                Direction::Down,
+                false,
+            ),
+            (
+                KeyCode::Char('J'),
+                KeyModifiers::SHIFT,
+                Direction::Down,
+                false,
+            ),
+            (
+                KeyCode::Char('K'),
+                KeyModifiers::SHIFT,
+                Direction::Up,
+                false,
+            ),
+            (
+                KeyCode::Char('L'),
+                KeyModifiers::SHIFT,
+                Direction::Right,
+                false,
+            ),
+            (KeyCode::Left, KeyModifiers::NONE, Direction::Left, true),
+            (KeyCode::Right, KeyModifiers::NONE, Direction::Right, true),
+            (KeyCode::Up, KeyModifiers::NONE, Direction::Up, true),
+            (KeyCode::Down, KeyModifiers::NONE, Direction::Down, true),
+            (KeyCode::Left, KeyModifiers::SHIFT, Direction::Left, false),
+            (KeyCode::Right, KeyModifiers::SHIFT, Direction::Right, false),
+            (KeyCode::Up, KeyModifiers::SHIFT, Direction::Up, false),
+            (KeyCode::Down, KeyModifiers::SHIFT, Direction::Down, false),
+        ];
+        ui.enter_resize(now);
+        assert_eq!(ui.mode(), WorkspaceMode::Resize);
+        for (code, modifiers, direction, grow) in cases {
+            let event = KeyEvent::new(code, modifiers);
+            assert_eq!(
+                ui.handle_modal_key(&event, Some(&snapshot), now, 10),
+                WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
+                    target: "$1".to_owned(),
+                    grow,
+                    direction,
+                    amount: PaneSize::Percent(5),
+                }),
+                "{code:?} {modifiers:?}"
+            );
+            assert_eq!(ui.mode(), WorkspaceMode::Resize);
+        }
+        for close in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q')] {
+            ui.enter_resize(now);
+            assert_eq!(
+                ui.handle_modal_key(&key(close), Some(&snapshot), now, 10),
+                WorkspaceOutcome::None
+            );
+            assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        }
     }
 }

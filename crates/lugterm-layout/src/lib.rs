@@ -290,7 +290,8 @@ impl LayoutNode {
                 first,
                 second,
             } => {
-                let (first_area, second_area) = split_rect(area, *split_dir, *ratio);
+                let (first_area, second_area) =
+                    split_rect_nodes(area, *split_dir, *ratio, first, second);
                 if first.split(target, new_pane, direction, size, first_area) {
                     return true;
                 }
@@ -396,7 +397,8 @@ impl LayoutNode {
                     first.collect_rects(area, hidden, out);
                     return;
                 }
-                let (first_area, second_area) = split_rect(area, *direction, *ratio);
+                let (first_area, second_area) =
+                    split_rect_nodes(area, *direction, *ratio, first, second);
                 first.collect_rects(first_area, hidden, out);
                 second.collect_rects(second_area, hidden, out);
             }
@@ -419,7 +421,24 @@ pub fn split_rect(area: Rect, direction: SplitDirection, ratio: f32) -> (Rect, R
         SplitDirection::Horizontal => area.width,
         SplitDirection::Vertical => area.height,
     };
+    if dimension < 2 {
+        return match direction {
+            SplitDirection::Horizontal => (
+                Rect::new(area.x, area.y, area.width, area.height),
+                Rect::new(area.x + area.width, area.y, 0, area.height),
+            ),
+            SplitDirection::Vertical => (
+                Rect::new(area.x, area.y, area.width, area.height),
+                Rect::new(area.x, area.y + area.height, area.width, 0),
+            ),
+        };
+    }
     let ratio = clamp_ratio(ratio, dimension);
+    let rounded = ((f32::from(dimension) * ratio).round() as u16).clamp(1, dimension - 1);
+    split_rect_first_dim(area, direction, rounded)
+}
+
+fn split_rect_first_dim(area: Rect, direction: SplitDirection, first_dim: u16) -> (Rect, Rect) {
     match direction {
         SplitDirection::Horizontal => {
             if area.width < 2 {
@@ -428,8 +447,7 @@ pub fn split_rect(area: Rect, direction: SplitDirection, ratio: f32) -> (Rect, R
                     Rect::new(area.x + area.width, area.y, 0, area.height),
                 );
             }
-            let first_width =
-                ((f32::from(area.width) * ratio).round() as u16).clamp(1, area.width - 1);
+            let first_width = first_dim.clamp(1, area.width - 1);
             let second_width = area.width - first_width;
             (
                 Rect::new(area.x, area.y, first_width, area.height),
@@ -443,8 +461,7 @@ pub fn split_rect(area: Rect, direction: SplitDirection, ratio: f32) -> (Rect, R
                     Rect::new(area.x, area.y + area.height, area.width, 0),
                 );
             }
-            let first_height =
-                ((f32::from(area.height) * ratio).round() as u16).clamp(1, area.height - 1);
+            let first_height = first_dim.clamp(1, area.height - 1);
             let second_height = area.height - first_height;
             (
                 Rect::new(area.x, area.y, area.width, first_height),
@@ -454,14 +471,47 @@ pub fn split_rect(area: Rect, direction: SplitDirection, ratio: f32) -> (Rect, R
     }
 }
 
+/// Splits `area` while respecting the minimum one-cell-per-leaf dimensions of
+/// both subtrees. When the area is large enough to fit every leaf, no pane can
+/// collapse to zero width/height.
+fn split_rect_nodes(
+    area: Rect,
+    direction: SplitDirection,
+    ratio: f32,
+    first: &LayoutNode,
+    second: &LayoutNode,
+) -> (Rect, Rect) {
+    let orientation = direction;
+    let dimension = dimension_of(area, orientation);
+    if dimension < 2 {
+        return split_rect(area, orientation, ratio);
+    }
+    let ratio = clamp_ratio(ratio, dimension);
+    let rounded = ((f32::from(dimension) * ratio).round() as u16).clamp(1, dimension - 1);
+    let min_first = subtree_min_dimension(first, orientation);
+    let min_second = subtree_min_dimension(second, orientation);
+    let first_dim = if min_first.saturating_add(min_second) <= dimension {
+        rounded
+            .max(min_first)
+            .min(dimension.saturating_sub(min_second))
+    } else {
+        rounded
+    };
+    split_rect_first_dim(area, orientation, first_dim)
+}
+
 impl LayoutNode {
-    /// Resizes `target` by moving its boundary in `direction`.
+    /// Resizes `target` toward `direction` by moving the boundary at that
+    /// edge of the target.
     ///
     /// `grow = true` expands the target toward `direction`; `grow = false`
-    /// contracts the target from that side. The nearest matching split boundary
-    /// in the requested direction is adjusted, so nested layouts preserve their
-    /// tree shape and never overlap or lose panes. `amount` is interpreted as
-    /// cells or percent of the split's parent dimension.
+    /// contracts the target from that side. Only the split whose boundary is
+    /// the target edge changes sides; nested same-orientation splits are
+    /// compensated so sibling panes inside the resized subtree keep their exact
+    /// dimensions instead of absorbing a proportional share. Sibling subtrees
+    /// shrink or grow by the same cell delta, and minimum dimensions are
+    /// enforced for every leaf so panes never collapse to zero cells. `amount`
+    /// is cells or a percentage of the boundary split's parent dimension.
     pub fn resize(
         &mut self,
         target: PaneId,
@@ -470,66 +520,370 @@ impl LayoutNode {
         amount: PaneSize,
         area: Rect,
     ) -> bool {
-        match self {
-            Self::Leaf { .. } => false,
-            Self::Split {
-                direction: split_direction,
-                ratio,
-                first,
-                second,
-            } => {
-                let (first_area, second_area) = split_rect(area, *split_direction, *ratio);
-                let in_first = contains_pane(first, target);
-                let in_second = contains_pane(second, target);
-                if !in_first && !in_second {
+        let Some(target_dim) = self
+            .rects(area, &HashSet::new())
+            .into_iter()
+            .find(|(pane, _)| *pane == target)
+            .map(|(_, rect)| dimension_of(rect, direction.orientation()))
+        else {
+            return false;
+        };
+        if target_dim == 0 {
+            return false;
+        }
+        let mut path = Vec::new();
+        let mut found = None;
+        locate_resize_boundary(self, target, direction, area, &mut path, &mut found);
+        let Some((boundary_path, _boundary_area, target_in_first)) = found else {
+            return false;
+        };
+        let backup = self.clone();
+        let changed = resize_at_path(
+            self,
+            &boundary_path,
+            target,
+            direction,
+            grow,
+            amount,
+            area,
+            target_dim,
+            target_in_first,
+        );
+        if !changed {
+            *self = backup;
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildSide {
+    First,
+    Second,
+}
+
+fn dimension_of(rect: Rect, orientation: SplitDirection) -> u16 {
+    match orientation {
+        SplitDirection::Horizontal => rect.width,
+        SplitDirection::Vertical => rect.height,
+    }
+}
+
+/// Minimum dimension required so every leaf in the subtree keeps at least one
+/// cell along `orientation`.
+fn subtree_min_dimension(node: &LayoutNode, orientation: SplitDirection) -> u16 {
+    match node {
+        LayoutNode::Leaf { .. } => 1,
+        LayoutNode::Split {
+            direction,
+            first,
+            second,
+            ..
+        } => {
+            let first_min = subtree_min_dimension(first, orientation);
+            let second_min = subtree_min_dimension(second, orientation);
+            if *direction == orientation {
+                first_min.saturating_add(second_min)
+            } else {
+                first_min.max(second_min)
+            }
+        }
+    }
+}
+
+/// Finds the split whose boundary is the target's edge in `direction`.
+///
+/// For Right/Down the target must live in the first child, whose far edge is
+/// the split boundary; for Left/Up it must live in the second child. Recursing
+/// before testing the current split prefers the closest boundary to the
+/// target, while a deeper split only wins when it actually bounds the target
+/// leaf (not merely an ancestor subtree).
+fn locate_resize_boundary(
+    node: &LayoutNode,
+    target: PaneId,
+    direction: Direction,
+    area: Rect,
+    path: &mut Vec<ChildSide>,
+    found: &mut Option<(Vec<ChildSide>, Rect, bool)>,
+) {
+    let LayoutNode::Split {
+        direction: split_direction,
+        ratio,
+        first,
+        second,
+    } = node
+    else {
+        return;
+    };
+    let in_first = contains_pane(first, target);
+    let in_second = contains_pane(second, target);
+    if !in_first && !in_second {
+        return;
+    }
+    let (first_area, second_area) = split_rect_nodes(area, *split_direction, *ratio, first, second);
+    let side = if in_first {
+        ChildSide::First
+    } else {
+        ChildSide::Second
+    };
+    let (child, child_area) = if in_first {
+        (first.as_ref(), first_area)
+    } else {
+        (second.as_ref(), second_area)
+    };
+    path.push(side);
+    locate_resize_boundary(child, target, direction, child_area, path, found);
+    path.pop();
+    if found.is_some() {
+        return;
+    }
+    let qualifies = match direction {
+        Direction::Right | Direction::Down => in_first,
+        Direction::Left | Direction::Up => in_second,
+    };
+    if *split_direction == direction.orientation() && qualifies {
+        *found = Some((path.clone(), area, in_first));
+    }
+}
+
+/// Descends to the boundary split and applies the cell-exact resize.
+#[allow(clippy::too_many_arguments)]
+fn resize_at_path(
+    node: &mut LayoutNode,
+    path: &[ChildSide],
+    target: PaneId,
+    direction: Direction,
+    grow: bool,
+    amount: PaneSize,
+    area: Rect,
+    target_dim: u16,
+    target_in_first: bool,
+) -> bool {
+    let Some((side, rest)) = path.split_first() else {
+        return resize_boundary_split(
+            node,
+            target,
+            direction,
+            grow,
+            amount,
+            area,
+            target_dim,
+            target_in_first,
+        );
+    };
+    let LayoutNode::Split {
+        direction: split_direction,
+        ratio,
+        first,
+        second,
+    } = node
+    else {
+        return false;
+    };
+    let (first_area, second_area) = split_rect_nodes(area, *split_direction, *ratio, first, second);
+    match side {
+        ChildSide::First => resize_at_path(
+            first,
+            rest,
+            target,
+            direction,
+            grow,
+            amount,
+            first_area,
+            target_dim,
+            target_in_first,
+        ),
+        ChildSide::Second => resize_at_path(
+            second,
+            rest,
+            target,
+            direction,
+            grow,
+            amount,
+            second_area,
+            target_dim,
+            target_in_first,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_boundary_split(
+    node: &mut LayoutNode,
+    target: PaneId,
+    direction: Direction,
+    grow: bool,
+    amount: PaneSize,
+    area: Rect,
+    target_dim: u16,
+    target_in_first: bool,
+) -> bool {
+    let orientation = direction.orientation();
+    let LayoutNode::Split {
+        direction: split_direction,
+        ratio,
+        first,
+        second,
+    } = node
+    else {
+        return false;
+    };
+    let split_direction = *split_direction;
+    if split_direction != orientation {
+        return false;
+    }
+    let parent_dim = dimension_of(area, orientation);
+    if parent_dim < 2 {
+        return false;
+    }
+    let (first_area, second_area) = split_rect_nodes(area, split_direction, *ratio, first, second);
+    let (old_first_dim, old_second_dim) = (
+        dimension_of(first_area, orientation),
+        dimension_of(second_area, orientation),
+    );
+    let old_target_side_dim = if target_in_first {
+        old_first_dim
+    } else {
+        old_second_dim
+    };
+    let sibling_dim = if target_in_first {
+        old_second_dim
+    } else {
+        old_first_dim
+    };
+    let sibling_node = if target_in_first {
+        second.as_ref()
+    } else {
+        first.as_ref()
+    };
+    let min_sibling = subtree_min_dimension(sibling_node, orientation);
+    let requested = match amount {
+        PaneSize::Percent(percent) => {
+            let raw = f32::from(parent_dim) * f32::from(percent) / 100.0;
+            u16::try_from(raw.round().max(1.0) as u32)
+                .unwrap_or(u16::MAX)
+                .max(1)
+        }
+        PaneSize::Cells(cells) => cells.max(1),
+    };
+    let signed = if grow {
+        i32::from(requested)
+    } else {
+        -i32::from(requested)
+    };
+    let effective = if signed > 0 {
+        let max_grow = i32::from(sibling_dim.saturating_sub(min_sibling));
+        signed.min(max_grow)
+    } else {
+        let max_shrink = i32::from(target_dim.saturating_sub(1));
+        signed.max(-max_shrink)
+    };
+    if effective == 0 {
+        return false;
+    }
+    let new_target_side = i32::from(old_target_side_dim) + effective;
+    if new_target_side <= 0 || new_target_side >= i32::from(parent_dim) {
+        return false;
+    }
+    let new_target_side = new_target_side as u16;
+    let new_sibling_dim = parent_dim - new_target_side;
+    let new_first_dim = if target_in_first {
+        new_target_side
+    } else {
+        new_sibling_dim
+    };
+    *ratio = f32::from(new_first_dim) / f32::from(parent_dim);
+    let (new_first_area, new_second_area) =
+        split_rect_nodes(area, split_direction, *ratio, first, second);
+    let (old_target_area, new_target_area, target_child) = if target_in_first {
+        (first_area, new_first_area, first.as_mut())
+    } else {
+        (second_area, new_second_area, second.as_mut())
+    };
+    preserve_target_shift(
+        target_child,
+        target,
+        orientation,
+        old_target_area,
+        new_target_area,
+        effective,
+    )
+}
+
+/// Keeps sibling panes inside the resized subtree at their old exact size
+/// while the target leaf absorbs the full cell delta.
+fn preserve_target_shift(
+    node: &mut LayoutNode,
+    target: PaneId,
+    orientation: SplitDirection,
+    old_area: Rect,
+    new_area: Rect,
+    signed_delta: i32,
+) -> bool {
+    match node {
+        LayoutNode::Leaf { pane } => {
+            if *pane != target {
+                return false;
+            }
+            let old_dim = i32::from(dimension_of(old_area, orientation));
+            let new_dim = i32::from(dimension_of(new_area, orientation));
+            new_dim > 0 && new_dim - old_dim == signed_delta
+        }
+        LayoutNode::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } => {
+            let split_direction = *direction;
+            let in_first = contains_pane(first, target);
+            let in_second = contains_pane(second, target);
+            if !in_first && !in_second {
+                return false;
+            }
+            let old_ratio = *ratio;
+            let (old_first, old_second) =
+                split_rect_nodes(old_area, split_direction, old_ratio, first, second);
+            if split_direction == orientation {
+                let new_parent_dim = dimension_of(new_area, orientation);
+                if new_parent_dim == 0 {
                     return false;
                 }
-                if *split_direction != direction.orientation() {
-                    return if in_first {
-                        first.resize(target, direction, grow, amount, first_area)
-                    } else {
-                        second.resize(target, direction, grow, amount, second_area)
-                    };
-                }
-                let forward = matches!(direction, Direction::Right | Direction::Down);
-                if in_first {
-                    if forward {
-                        if first.resize(target, direction, grow, amount, first_area) {
-                            return true;
-                        }
-                    } else {
-                        return first.resize(target, direction, grow, amount, first_area);
-                    }
-                } else if forward {
-                    return second.resize(target, direction, grow, amount, second_area);
-                } else if second.resize(target, direction, grow, amount, second_area) {
-                    return true;
-                }
-                let dimension = match direction.orientation() {
-                    SplitDirection::Horizontal => area.width,
-                    SplitDirection::Vertical => area.height,
-                };
-                if dimension < 2 {
-                    return false;
-                }
-                let parent = f32::from(dimension);
-                let delta = match amount {
-                    PaneSize::Percent(percent) => f32::from(percent) / 100.0,
-                    PaneSize::Cells(cells) => f32::from(cells) / parent,
-                };
-                let candidate = if in_first {
-                    if grow { *ratio + delta } else { *ratio - delta }
-                } else if grow {
-                    *ratio - delta
+                let (new_first_dim, new_second_dim) = if in_first {
+                    let sibling_dim = dimension_of(old_second, orientation);
+                    (new_parent_dim.saturating_sub(sibling_dim), sibling_dim)
                 } else {
-                    *ratio + delta
+                    let sibling_dim = dimension_of(old_first, orientation);
+                    (sibling_dim, new_parent_dim.saturating_sub(sibling_dim))
                 };
-                let clamped = clamp_ratio(candidate, dimension);
-                if (clamped - *ratio).abs() <= f32::EPSILON {
+                if new_first_dim == 0
+                    || new_second_dim == 0
+                    || new_first_dim.saturating_add(new_second_dim) != new_parent_dim
+                {
                     return false;
                 }
-                *ratio = clamped;
-                true
+                *ratio = f32::from(new_first_dim) / f32::from(new_parent_dim);
+            }
+            let (new_first, new_second) =
+                split_rect_nodes(new_area, split_direction, *ratio, first, second);
+            if in_first {
+                preserve_target_shift(
+                    first,
+                    target,
+                    orientation,
+                    old_first,
+                    new_first,
+                    signed_delta,
+                )
+            } else {
+                preserve_target_shift(
+                    second,
+                    target,
+                    orientation,
+                    old_second,
+                    new_second,
+                    signed_delta,
+                )
             }
         }
     }
@@ -860,6 +1214,284 @@ mod tests {
         }
         let rects = layout.rects(area(), &HashSet::new());
         assert!(rects.iter().all(|(_, rect)| rect.width >= 1));
+    }
+
+    #[test]
+    fn directional_resize_is_reversible_for_simple_and_nested_layouts() {
+        let p1 = PaneId::from_raw(1);
+        let p2 = PaneId::from_raw(2);
+        let p3 = PaneId::from_raw(3);
+        let p4 = PaneId::from_raw(4);
+        let area = Rect::new(0, 0, 100, 40);
+        let mut layouts = Vec::new();
+
+        let mut horizontal = LayoutNode::leaf(p1);
+        horizontal.split(p1, p2, Direction::Right, None, area);
+        layouts.push(horizontal);
+
+        let mut vertical = LayoutNode::leaf(p1);
+        vertical.split(p1, p2, Direction::Down, None, area);
+        layouts.push(vertical);
+
+        // Nested different orientation: [p1][p2 / p3]
+        let mut mixed = LayoutNode::leaf(p1);
+        mixed.split(p1, p2, Direction::Right, None, area);
+        mixed.split(p2, p3, Direction::Down, None, area);
+        layouts.push(mixed);
+
+        // Nested same orientation: [[p1][p2]][p3]
+        let mut same = LayoutNode::leaf(p1);
+        same.split(p1, p2, Direction::Right, None, area);
+        same.split(p2, p3, Direction::Down, None, area);
+        same.split(p2, p4, Direction::Right, None, area);
+        layouts.push(same);
+
+        for (layout_index, layout) in layouts.iter().enumerate() {
+            assert_valid_geometry(layout, area);
+            let base = layout.rects(area, &HashSet::new());
+            for &(pane, _) in &base {
+                for direction in [
+                    Direction::Left,
+                    Direction::Right,
+                    Direction::Up,
+                    Direction::Down,
+                ] {
+                    for amount in [
+                        PaneSize::Cells(5),
+                        PaneSize::Percent(5),
+                        PaneSize::Percent(20),
+                    ] {
+                        let mut grown = layout.clone();
+                        let grew = grown.resize(pane, direction, true, amount, area);
+                        let after_grow = grown.rects(area, &HashSet::new());
+                        let mut shrunk = layout.clone();
+                        let shrank = shrunk.resize(pane, direction, false, amount, area);
+                        let after_shrink = shrunk.rects(area, &HashSet::new());
+                        let base_rect = base.iter().find(|(id, _)| *id == pane).unwrap().1;
+                        let grow_rect = after_grow.iter().find(|(id, _)| *id == pane).unwrap().1;
+                        let shrink_rect =
+                            after_shrink.iter().find(|(id, _)| *id == pane).unwrap().1;
+                        let metric = |rect: Rect| match direction.orientation() {
+                            SplitDirection::Horizontal => rect.width,
+                            SplitDirection::Vertical => rect.height,
+                        };
+                        if grew {
+                            assert!(
+                                metric(grow_rect) > metric(base_rect),
+                                "layout {layout_index} {pane:?} {direction:?} grew but did not increase: {base_rect:?} -> {grow_rect:?}"
+                            );
+                            assert_valid_geometry(&grown, area);
+                            assert!(
+                                shrank,
+                                "layout {layout_index} {pane:?} {direction:?} grow succeeded but shrink failed"
+                            );
+                            assert!(
+                                metric(shrink_rect) < metric(base_rect),
+                                "layout {layout_index} {pane:?} {direction:?} shrank but did not decrease: {base_rect:?} -> {shrink_rect:?}"
+                            );
+                            assert_valid_geometry(&shrunk, area);
+                            let mut round_trip = grown.clone();
+                            assert!(round_trip.resize(pane, direction, false, amount, area,));
+                            let restored = round_trip.rects(area, &HashSet::new());
+                            assert_eq!(
+                                restored, base,
+                                "layout {layout_index} {pane:?} {direction:?} {amount:?} grow->shrink was not reversible: grown={after_grow:?}"
+                            );
+                        } else {
+                            assert!(
+                                !shrank,
+                                "layout {layout_index} {pane:?} {direction:?} grow failed but shrink succeeded"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_same_orientation_resize_exchanges_only_adjacent_siblings() {
+        let p1 = PaneId::from_raw(1);
+        let p2 = PaneId::from_raw(2);
+        let p3 = PaneId::from_raw(3);
+        let area = Rect::new(0, 0, 100, 40);
+        // [[p1][p2]][p3]
+        let layout = LayoutNode::Split {
+            direction: SplitDirection::Horizontal,
+            ratio: 0.5,
+            first: Box::new(LayoutNode::Split {
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                first: Box::new(LayoutNode::leaf(p1)),
+                second: Box::new(LayoutNode::leaf(p2)),
+            }),
+            second: Box::new(LayoutNode::leaf(p3)),
+        };
+        assert_valid_geometry(&layout, area);
+        let base = layout.rects(area, &HashSet::new());
+        let width = |rects: &[(PaneId, Rect)], id: PaneId| {
+            rects.iter().find(|(pane, _)| *pane == id).unwrap().1.width
+        };
+        assert_eq!(width(&base, p1), 25);
+        assert_eq!(width(&base, p2), 25);
+        assert_eq!(width(&base, p3), 50);
+
+        let mut resized = layout.clone();
+        assert!(resized.resize(p2, Direction::Right, true, PaneSize::Cells(5), area));
+        let grown = resized.rects(area, &HashSet::new());
+        assert_eq!(width(&grown, p1), 25, "unrelated p1 must not change");
+        assert_eq!(
+            width(&grown, p2),
+            30,
+            "target p2 must absorb the full delta"
+        );
+        assert_eq!(width(&grown, p3), 45, "adjacent p3 must exchange the delta");
+        assert_valid_geometry(&resized, area);
+
+        assert!(resized.resize(p2, Direction::Right, false, PaneSize::Cells(5), area));
+        assert_eq!(resized.rects(area, &HashSet::new()), base);
+
+        // p1's right edge is the inner split; resizing it must not move p3.
+        assert!(resized.resize(p1, Direction::Right, true, PaneSize::Cells(4), area));
+        let inner = resized.rects(area, &HashSet::new());
+        assert_eq!(width(&inner, p1), 29);
+        assert_eq!(width(&inner, p2), 21);
+        assert_eq!(width(&inner, p3), 50);
+        assert!(resized.resize(p1, Direction::Right, false, PaneSize::Cells(4), area));
+        assert_eq!(resized.rects(area, &HashSet::new()), base);
+    }
+
+    #[test]
+    fn resize_never_collapses_any_leaf_at_minimum_dimensions() {
+        let p1 = PaneId::from_raw(1);
+        let p2 = PaneId::from_raw(2);
+        let p3 = PaneId::from_raw(3);
+        let p4 = PaneId::from_raw(4);
+        let area = Rect::new(0, 0, 30, 15);
+        // [p1][p2 / [p3][p4]] with a narrow branch to stress minimum sizes.
+        let mut layout = LayoutNode::leaf(p1);
+        assert!(layout.split(p1, p2, Direction::Right, None, area));
+        assert!(layout.split(p2, p3, Direction::Down, None, area));
+        assert!(layout.split(p2, p4, Direction::Right, None, area));
+        assert_valid_geometry(&layout, area);
+        for _ in 0..80 {
+            let _ = layout.resize(p1, Direction::Right, true, PaneSize::Percent(50), area);
+            let _ = layout.resize(p2, Direction::Left, true, PaneSize::Percent(50), area);
+            let _ = layout.resize(p2, Direction::Down, true, PaneSize::Percent(50), area);
+            let _ = layout.resize(p4, Direction::Left, true, PaneSize::Percent(50), area);
+            let _ = layout.resize(p3, Direction::Up, true, PaneSize::Percent(50), area);
+            let rects = layout.rects(area, &HashSet::new());
+            assert_eq!(
+                rects.len(),
+                4,
+                "a leaf collapsed and disappeared: {rects:?}"
+            );
+            assert!(
+                rects
+                    .iter()
+                    .all(|(_, rect)| rect.width >= 1 && rect.height >= 1)
+            );
+            assert_valid_geometry(&layout, area);
+        }
+        for _ in 0..80 {
+            let _ = layout.resize(p1, Direction::Right, false, PaneSize::Percent(50), area);
+            let _ = layout.resize(p2, Direction::Left, false, PaneSize::Percent(50), area);
+            let _ = layout.resize(p2, Direction::Down, false, PaneSize::Percent(50), area);
+            let _ = layout.resize(p4, Direction::Left, false, PaneSize::Percent(50), area);
+            let _ = layout.resize(p3, Direction::Up, false, PaneSize::Percent(50), area);
+            let rects = layout.rects(area, &HashSet::new());
+            assert_eq!(
+                rects.len(),
+                4,
+                "a leaf collapsed and disappeared: {rects:?}"
+            );
+            assert!(
+                rects
+                    .iter()
+                    .all(|(_, rect)| rect.width >= 1 && rect.height >= 1)
+            );
+            assert_valid_geometry(&layout, area);
+        }
+    }
+
+    #[test]
+    fn alternating_resize_cycles_do_not_drift() {
+        let p1 = PaneId::from_raw(1);
+        let p2 = PaneId::from_raw(2);
+        let area = Rect::new(0, 0, 120, 35);
+        let mut layout = LayoutNode::leaf(p1);
+        assert!(layout.split(p1, p2, Direction::Right, None, area));
+        let base = layout.rects(area, &HashSet::new());
+        for _ in 0..200 {
+            assert!(layout.resize(p1, Direction::Right, true, PaneSize::Percent(5), area));
+            assert!(layout.resize(p1, Direction::Right, false, PaneSize::Percent(5), area));
+            assert_eq!(layout.rects(area, &HashSet::new()), base);
+            assert!(layout.resize(p2, Direction::Left, true, PaneSize::Cells(7), area));
+            assert!(layout.resize(p2, Direction::Left, false, PaneSize::Cells(7), area));
+            assert_eq!(layout.rects(area, &HashSet::new()), base);
+        }
+    }
+
+    #[test]
+    fn feasible_narrow_areas_keep_every_leaf_at_least_one_cell() {
+        let p1 = PaneId::from_raw(1);
+        let p2 = PaneId::from_raw(2);
+        let p3 = PaneId::from_raw(3);
+        let p4 = PaneId::from_raw(4);
+        // [p1][vertical(top=[p2][p4], bottom=p3)]: min width 3, min height 2.
+        let mut layout = LayoutNode::leaf(p1);
+        assert!(layout.split(p1, p2, Direction::Right, None, Rect::new(0, 0, 30, 20)));
+        assert!(layout.split(p2, p3, Direction::Down, None, Rect::new(0, 0, 30, 20)));
+        assert!(layout.split(p2, p4, Direction::Right, None, Rect::new(0, 0, 30, 20)));
+        for width in 3u16..40 {
+            for height in 2u16..25 {
+                let area = Rect::new(0, 0, width, height);
+                let rects = layout.rects(area, &HashSet::new());
+                assert_eq!(
+                    rects.len(),
+                    4,
+                    "leaf collapsed in feasible {width}x{height}: {rects:?}"
+                );
+                assert!(
+                    rects
+                        .iter()
+                        .all(|(_, rect)| rect.width >= 1 && rect.height >= 1),
+                    "zero-sized leaf in {width}x{height}: {rects:?}"
+                );
+                assert_valid_geometry(&layout, area);
+            }
+        }
+
+        // [[p1][p2]][p3]: min width 3, min height 1.
+        let nested = LayoutNode::Split {
+            direction: SplitDirection::Horizontal,
+            ratio: 0.5,
+            first: Box::new(LayoutNode::Split {
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                first: Box::new(LayoutNode::leaf(p1)),
+                second: Box::new(LayoutNode::leaf(p2)),
+            }),
+            second: Box::new(LayoutNode::leaf(p3)),
+        };
+        for width in 3u16..30 {
+            for height in 1u16..10 {
+                let area = Rect::new(0, 0, width, height);
+                let rects = nested.rects(area, &HashSet::new());
+                assert_eq!(
+                    rects.len(),
+                    3,
+                    "leaf collapsed in feasible {width}x{height}"
+                );
+                assert!(
+                    rects
+                        .iter()
+                        .all(|(_, rect)| rect.width >= 1 && rect.height >= 1),
+                    "zero-sized leaf in {width}x{height}: {rects:?}"
+                );
+                assert_valid_geometry(&nested, area);
+            }
+        }
     }
 
     #[test]

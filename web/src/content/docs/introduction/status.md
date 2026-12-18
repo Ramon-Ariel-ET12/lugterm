@@ -19,7 +19,7 @@ This page summarizes the practical support picture.
 |---|---|---|
 | Core multiplexer runtime | Stable for source builds | Sessions, windows, panes, PTYs, IPC server/client, cleanup |
 | CLI | Stable for source builds | Nested help, aliases, JSON output, completions, `doctor` |
-| TUI and workspace modes | Stable for source builds | Cards, adaptive status bar, window list, leader feedback without timeouts, selectors, copy, visual swap/move, directional resize, command, Manager, help |
+| TUI and workspace modes | Stable for source builds | Cards, adaptive status bar, window list, leader feedback without timeouts, selectors, copy, visual mode with visible bounded cell cursor and swap/move, bidirectional cell-exact resize, command, Manager, help |
 | Configuration | Stable for source builds | Strict KDL v2, validation with locations, live reload of UI/keymap policy |
 | Hooks and buffers | Stable for source builds | Config/runtime hooks, named text buffers, groups |
 | Session export/import | Stable for source builds | JSON topology export/import; spawns fresh processes on import |
@@ -52,6 +52,9 @@ Notes:
 ## Known limitations
 
 - No mouse support, which-key, command palette, or plugin interaction UI.
+- Visual mode is keyboard-only and viewport-local: it provides a visible cell
+  cursor for pane targeting (not text selection); scrollback text selection
+  remains in copy mode.
 - Floating panes and declarative KDL layout files are not implemented.
 - Only the 34 leader-prefix action keys are configurable; keys inside
   selectors, copy/visual/resize/command modes, Manager, and help are fixed.

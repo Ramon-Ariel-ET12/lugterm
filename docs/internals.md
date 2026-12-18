@@ -87,8 +87,10 @@ its inner content rectangle from `UiConfig`:
 `crates/lugterm-terminal` is a synchronous VT model over `vte::Parser`:
 
 - Maintains primary/alternate screen grids, cursor visibility/position,
-  application cursor keys, bracketed paste, title, scrollback deque, and pending
-  responses (DSR/DA).
+  application cursor keys, bracketed paste, title, scrollback deque, pending
+  responses (DSR/DA), and `viewport_top_line` (absolute terminal line at visible
+  row zero, advanced on full-screen scrolls and saved/restored across alternate
+  screens).
 - Handles cursor movement, erase/insert/delete, scroll regions, SGR
   colors/256/true-color/attributes, line wrapping, Unicode width, and resize
   crop/pad.
@@ -120,10 +122,23 @@ and preserves reverse video for default/default cells.
 
 - `canvas`: fixed-size cell grid (char + style) supporting wide characters and
   serializing to ANSI frames; `ansi` parses pane row SGR into cells.
-- `render`: computes layout-aware frames. Pane cards use rounded/square/minimal/
+- `geometry`: single coordinate model shared by workspace and renderer.
+  Workspace coordinates are `Snapshot`/`PaneView` coordinates excluding the
+  status bar; screen coordinates add the top-status offset
+  (`content_offset_y`); content-local cells are 0-based `(column,row)` inside the
+  clipped pane content viewport (`pane_content_rect`); `viewport_top_line` maps
+  visible rows to absolute terminal lines without treating them as scrollback
+  indices. Helpers cover status top/bottom/hidden and small-terminal visibility,
+  pane card/content clipping, Unicode wide-cell normalization, directional cell
+  movement (skipping trailing wide cells), and content hit testing.
+- `render`: computes layout-aware frames using `geometry::ScreenLayout` and
+  shared pane card/content clipping. Pane cards use rounded/square/minimal/
   hidden borders; headers prioritize focus/title and truncate with ellipsis;
-  visual selection uses secondary color and a persistent mode hint showing the
-  swap target; status bar is bottom/top/hidden with a flexible layout solver:
+  visual mode draws a selection-styled marker cell at the content-local cursor
+  and places the terminal cursor there independently of the PTY application
+  cursor, highlights the selected pane in the secondary color, and shows a
+  persistent mode hint; status bar is bottom/top/hidden with a flexible layout
+  solver:
   it drops right badges, then center badges, then non-mode left components
   before shrinking tabs, reserves a fair tab budget, prioritizes the active tab
   (dropping its running marker before truncating its name), ellipsizes long
@@ -143,11 +158,16 @@ and preserves reverse video for default/default cells.
   `ManagerCommand`s.
 - `workspace`: leader pending/cancel/invalid/flash feedback with no timeout;
   session and window selector state; prompt/confirm (window and pane close ask
-  for explicit confirmation); command tokenizer/parser; visual selection state
-  (direction/Tab move, swap, move prompt, persistent hint, single-pane and
-  resize safety); copy state; directional resize state. It emits
-  `WorkspaceAction`s mapped by the attach loop to shared IPC requests. Active
-  pane/window actions use server-resolved session targets to avoid stale
+  for explicit confirmation); command tokenizer/parser; visual mode state
+  (`VisualState { original, selected, cursor: CellPos, anchor_line }`; entry
+  prefers the valid PTY cursor and clamps into content bounds; arrows/hjkl move
+  one content cell, skip wide trailing cells, clamp at content edges, and cross
+  to the adjacent pane covering the current row/column; `Tab`/`Shift-Tab` cycle
+  panes; swap/move/focus/cancel semantics are preserved; snapshot sync clamps
+  after geometry changes and follows `viewport_top_line` scroll anchors); copy
+  state; directional resize state (lowercase/uppercase/Shift/arrow variants). It
+  emits `WorkspaceAction`s mapped by the attach loop to shared IPC requests.
+  Active pane/window actions use server-resolved session targets to avoid stale
   snapshot races under rapid input. Snapshots prune stale visual/copy/selection
   state with feedback.
 - `help`: generates sections/entries from the active keymap/config; scrolling is

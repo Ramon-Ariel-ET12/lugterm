@@ -124,6 +124,14 @@ impl Terminal {
         &self.screen.title
     }
 
+    /// Absolute terminal line currently displayed at visible row zero.
+    ///
+    /// Changes when the visible grid scrolls; used by the TUI to keep a
+    /// viewport cursor anchored to the same terminal line across scrolls.
+    pub fn viewport_top_line(&self) -> u64 {
+        self.screen.viewport_top_line
+    }
+
     /// Returns the plain text of the screen and optionally scrollback.
     pub fn capture(&self, include_scrollback: bool, lines: Option<usize>) -> String {
         self.screen.capture(include_scrollback, lines)
@@ -144,7 +152,7 @@ impl Terminal {
     }
 }
 
-type SavedScreen = Option<(Vec<Vec<Cell>>, (usize, usize))>;
+type SavedScreen = Option<(Vec<Vec<Cell>>, (usize, usize), u64)>;
 
 struct Screen {
     cols: usize,
@@ -152,6 +160,8 @@ struct Screen {
     grid: Vec<Vec<Cell>>,
     scrollback: VecDeque<Vec<Cell>>,
     scrollback_limit: usize,
+    /// Absolute line number at visible row zero.
+    viewport_top_line: u64,
     cursor_x: usize,
     cursor_y: usize,
     wrap_pending: bool,
@@ -182,6 +192,7 @@ impl Screen {
             grid: vec![vec![Cell::blank(); cols]; rows],
             scrollback: VecDeque::new(),
             scrollback_limit,
+            viewport_top_line: 0,
             cursor_x: 0,
             cursor_y: 0,
             wrap_pending: false,
@@ -224,7 +235,7 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.wrap_pending = false;
-        if let Some((main_grid, cursor)) = &mut self.main_saved {
+        if let Some((main_grid, cursor, _top_line)) = &mut self.main_saved {
             main_grid.resize_with(rows, || vec![Cell::blank(); cols]);
             for row in main_grid.iter_mut() {
                 row.resize(cols, Cell::blank());
@@ -242,8 +253,13 @@ impl Screen {
         if self.alt_screen {
             return;
         }
-        self.main_saved = Some((self.grid.clone(), (self.cursor_x, self.cursor_y)));
+        self.main_saved = Some((
+            self.grid.clone(),
+            (self.cursor_x, self.cursor_y),
+            self.viewport_top_line,
+        ));
         self.alt_screen = true;
+        self.viewport_top_line = 0;
         if clear {
             self.grid = vec![self.blank_row(); self.rows];
         }
@@ -258,12 +274,14 @@ impl Screen {
         if !self.alt_screen {
             return;
         }
-        if let Some((grid, (x, y))) = self.main_saved.take() {
+        if let Some((grid, (x, y), top_line)) = self.main_saved.take() {
             self.grid = grid;
+            self.viewport_top_line = top_line;
             self.cursor_x = x.min(self.cols - 1);
             self.cursor_y = y.min(self.rows - 1);
         } else {
             self.grid = vec![self.blank_row(); self.rows];
+            self.viewport_top_line = 0;
         }
         self.alt_screen = false;
         self.wrap_pending = false;
@@ -275,15 +293,16 @@ impl Screen {
         if top > bottom || bottom >= self.rows {
             return;
         }
-        if top == 0
-            && bottom == self.rows - 1
-            && !self.alt_screen
-            && self.scrollback_limit > 0
-            && let Some(row) = self.grid.first().cloned()
-        {
-            self.scrollback.push_back(row);
-            while self.scrollback.len() > self.scrollback_limit {
-                self.scrollback.pop_front();
+        if top == 0 && bottom == self.rows - 1 {
+            self.viewport_top_line = self.viewport_top_line.saturating_add(1);
+            if !self.alt_screen
+                && self.scrollback_limit > 0
+                && let Some(row) = self.grid.first().cloned()
+            {
+                self.scrollback.push_back(row);
+                while self.scrollback.len() > self.scrollback_limit {
+                    self.scrollback.pop_front();
+                }
             }
         }
         for y in top..bottom {
@@ -295,6 +314,9 @@ impl Screen {
     fn scroll_down(&mut self, top: usize, bottom: usize) {
         if top > bottom || bottom >= self.rows {
             return;
+        }
+        if top == 0 && bottom == self.rows - 1 {
+            self.viewport_top_line = self.viewport_top_line.saturating_sub(1);
         }
         for y in (top + 1..=bottom).rev() {
             self.grid[y] = self.grid[y - 1].clone();
@@ -940,6 +962,22 @@ mod tests {
         assert!(term.application_cursor());
         assert!(term.bracketed_paste());
         assert_eq!(term.title(), "my title");
+    }
+
+    #[test]
+    fn tracks_viewport_top_line_across_scroll_and_alt_screen() {
+        let mut term = Terminal::new(5, 2, 10);
+        assert_eq!(term.viewport_top_line(), 0);
+        term.feed(b"one\r\ntwo\r\nthree");
+        assert_eq!(term.viewport_top_line(), 1);
+        term.feed(b"\x1b[?1049h");
+        assert_eq!(term.viewport_top_line(), 0);
+        term.feed(b"alt1\r\nalt2\r\nalt3");
+        assert_eq!(term.viewport_top_line(), 1);
+        term.feed(b"\x1b[?1049l");
+        assert_eq!(term.viewport_top_line(), 1);
+        term.feed(b"\r\nfour\r\nfive");
+        assert_eq!(term.viewport_top_line(), 3);
     }
 
     #[test]

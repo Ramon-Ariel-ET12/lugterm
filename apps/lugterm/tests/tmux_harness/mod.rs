@@ -95,6 +95,14 @@ impl TmuxHost {
     }
 }
 
+/// Cursor state reported by the tmux host terminal for the attach client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCursor {
+    pub x: u16,
+    pub y: u16,
+    pub visible: bool,
+}
+
 impl Drop for TmuxHost {
     fn drop(&mut self) {
         let _ = self.run(["kill-server"]);
@@ -209,6 +217,51 @@ impl TmuxTui {
 
     pub fn capture(&self) -> String {
         self.host.ok(["capture-pane", "-p", "-t", &self.session])
+    }
+
+    /// Captures the terminal grid including SGR style sequences.
+    pub fn capture_ansi(&self) -> String {
+        self.host
+            .ok(["capture-pane", "-p", "-e", "-t", &self.session])
+    }
+
+    /// Returns the host terminal's visible cursor state (0-based x/y + flag).
+    pub fn cursor_state(&self) -> Option<TerminalCursor> {
+        let raw = self.host.ok([
+            "display-message",
+            "-p",
+            "-t",
+            &self.session,
+            "#{cursor_x},#{cursor_y},#{cursor_flag}",
+        ]);
+        let mut parts = raw.trim().split(',');
+        let x = parts.next()?.parse::<u16>().ok()?;
+        let y = parts.next()?.parse::<u16>().ok()?;
+        let flag = parts.next()?.parse::<u8>().ok()?;
+        Some(TerminalCursor {
+            x,
+            y,
+            visible: flag != 0,
+        })
+    }
+
+    pub fn wait_cursor(
+        &self,
+        timeout: Duration,
+        mut predicate: impl FnMut(TerminalCursor) -> bool,
+    ) -> Option<TerminalCursor> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(cursor) = self.cursor_state()
+                && predicate(cursor)
+            {
+                return Some(cursor);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
 
     pub fn wait_screen(&self, needle: &str, timeout: Duration) -> bool {

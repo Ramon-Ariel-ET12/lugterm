@@ -19,7 +19,7 @@
 │           │Alt+Space  b                  Return to previously active window│           │
 │           │Alt+Space  1-9                Select window by index            │           │
 │           │Alt+Space  &                  Close active window (confirm)     │           │
-│           │↑↓ Scroll  PgUp/PgDn  Home/End  Esc Close                1-14/50│           │
+│           │↑↓ Scroll  PgUp/PgDn  Home/End  Esc Close                1-14/51│           │
 │           ╰────────────────────────────────────────────────────────────────╯           │
 │                                           ││                                           │
 │                                           ││                                           │

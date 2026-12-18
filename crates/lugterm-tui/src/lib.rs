@@ -10,6 +10,7 @@
 
 pub mod ansi;
 pub mod canvas;
+pub mod geometry;
 pub mod help;
 pub mod keymap;
 pub mod manager;

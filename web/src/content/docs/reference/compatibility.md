@@ -28,7 +28,9 @@ ConPTY support are planned.
 - True color is optional; 256-color, 16-color, and monochrome fallbacks are
   automatic based on `COLORTERM`, `TERM`, and `NO_COLOR`.
 - Terminal resize is dynamic; content is cropped/padded rather than reflowed.
-- The attach client does not enable mouse reporting.
+- The attach client does not enable mouse reporting. Visual mode is
+  keyboard-only; its cursor respects status bar (top/bottom/hidden), pane
+  borders, headers, narrow/short terminals, and Unicode wide-cell boundaries.
 
 ## Configuration compatibility
 

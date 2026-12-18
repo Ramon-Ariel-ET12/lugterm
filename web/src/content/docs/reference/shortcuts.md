@@ -105,15 +105,20 @@ leader `H`/`J`/`K`/`L` performs one grow step without entering resize mode.
 
 | Key | Action |
 |---|---|
-| Arrows or `h` `j` `k` `l` | Move visual selection directionally |
+| Arrows or `h` `j` `k` `l` | Move the visible content-cell cursor; cross into the adjacent pane at content edges |
 | `Tab` / `Shift-Tab` | Cycle selection in layout order (nested layouts included) |
 | `Enter` | Focus selected pane and exit |
 | `s` | Swap selected pane with the originally focused pane |
 | `m` | Prompt to move selected pane to a window |
 | `Esc` | Cancel and return to `NORMAL` |
 
-A persistent hint names the original and selected panes, e.g.
-`VISUAL: 1:editor ↔ 2:tests · hjkl/Tab · s swap · Enter · m move · Esc cancel`.
+The visual cursor is a visible selection marker at a content cell (never on
+borders, headers, or the status bar) with the terminal cursor placed there while
+the mode is active. It starts at the PTY cursor when valid, skips trailing
+half-cells of double-width characters, and stays anchored to the same terminal
+line while PTY output scrolls inside the visible viewport. A persistent hint
+names the original and selected panes, e.g.
+`VISUAL: 1:editor ↔ 2:tests · hjkl/arrows · Tab pane · s swap · Enter · m move · Esc cancel`.
 Swaps and moves keep PIDs/terminal buffers alive; only layout order changes.
 
 ## Copy mode (`leader [`)

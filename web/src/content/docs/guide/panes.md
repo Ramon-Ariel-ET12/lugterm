@@ -46,12 +46,16 @@ window repositions the pane beside the window's active anchor (or the explicit
 before/after anchor), preserving its pane ID, terminal buffer, and process.
 Leader `M` opens a prompt to move the active pane to a destination window.
 
-Visual pane selection (`leader v`) highlights another pane and shows a
-persistent hint naming the original and selected panes. `h/j/k/l` or arrows move
-directionally, `Tab` / `Shift-Tab` cycle layout order, `Enter` focuses the
-selected pane, `s` swaps it with the originally focused pane, `m` prompts to
-move the selected pane to a window, and `Esc` cancels. Swaps and moves keep
-running processes and stable pane IDs intact; only layout positions change.
+Visual mode (`leader v`) shows a visible cell cursor inside the selected pane's
+content viewport, highlights the pane, and displays a persistent hint naming the
+original and selected panes. Arrows or `h/j/k/l` move the cursor by cell inside
+the pane and cross into the adjacent pane covering that row/column at pane
+content edges; borders, headers, and the status bar are excluded, and the cursor
+stays anchored to its terminal line when pane output scrolls. `Tab` /
+`Shift-Tab` cycle layout order, `Enter` focuses the selected pane, `s` swaps it
+with the originally focused pane, `m` prompts to move the selected pane to a
+window, and `Esc` cancels. Swaps and moves keep running processes and stable pane
+IDs intact; only layout positions change.
 
 ## Zoom and resize
 
@@ -63,12 +67,17 @@ lugterm pane resize -t dev:1.1 --shrink down --by 4
 ```
 
 Resize accepts `--grow DIRECTION` or `--shrink DIRECTION` with `--by` in cells or
-percent, moving the nearest split boundary in that direction. In the TUI,
-leader `z` toggles zoom; leader `H`/`J`/`K`/`L` grows the active pane one 5% step
-toward left/down/up/right directly; leader `r` enters **RESIZE** mode where
-arrows or `h/j/k/l` grow toward that direction and uppercase `H/J/K/L` or
-Shift+arrows shrink from that side. Impossible boundaries show clear feedback
-without changing geometry. `Enter` or `Esc` exits resize mode.
+percent, moving the split boundary at the pane edge in that direction. Grow and
+shrink exchange exact cells with the adjacent boundary subtree, so a grow step
+followed by the matching shrink step restores the original sizes; nested
+same-orientation siblings keep their dimensions, feasible narrow layouts keep at
+least one cell per pane, and grow/shrink is clamped at minimum dimensions. In
+the TUI, leader `z` toggles zoom; leader `H`/`J`/`K`/`L` grows the active pane one
+5% step toward left/down/up/right directly; leader `r` enters **RESIZE** mode
+where arrows or `h/j/k/l` grow toward that direction and uppercase `H/J/K/L` or
+Shift+arrows shrink from that side. Literal uppercase and physical Shift input
+behave consistently. Impossible boundaries show clear feedback without changing
+geometry. `Enter` or `Esc` exits resize mode.
 
 ## Capture and send input
 

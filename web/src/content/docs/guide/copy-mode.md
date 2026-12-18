@@ -6,7 +6,8 @@ description: Navigate pane scrollback, select lines, copy into a server buffer, 
 `COPY` mode is Lugterm's scrollback viewer and line-copy interface. It captures
 the active pane's terminal content (including configured scrollback) into an
 overlay, lets you select text by line, and copies the selection into the
-server's named buffer `copy`.
+server's named buffer `copy`. Visual mode's cell cursor is viewport-local and
+does not replace scrollback selection; use COPY mode for scrollback lines.
 
 ## Enter
 

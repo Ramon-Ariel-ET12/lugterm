@@ -192,6 +192,32 @@ pane_count_at_least() {
     local want="$1"
     json_panes | python3 -c 'import json,sys; sys.exit(0 if len(json.load(sys.stdin)["panes"]) >= int(sys.argv[1]) else 1)' "$want"
 }
+pane_width() {
+    local id="$1"
+    json_panes | python3 -c 'import json,sys; panes=json.load(sys.stdin)["panes"]; pane=next((p for p in panes if p["id"]==sys.argv[1]), None); print(pane["width"] if pane else 0)' "$id"
+}
+active_pane_is() {
+    local id="$1"
+    json_panes | python3 -c 'import json,sys; panes=json.load(sys.stdin)["panes"]; sys.exit(0 if any(p["id"]==sys.argv[1] and p["active"] for p in panes) else 1)' "$id"
+}
+cursor_flag() {
+    tmux_cmd display-message -p -t "$TMUX_NAME" '#{cursor_flag}'
+}
+cursor_position() {
+    tmux_cmd display-message -p -t "$TMUX_NAME" '#{cursor_x},#{cursor_y}'
+}
+visual_cursor_visible() {
+    [ "$(cursor_flag)" = "1" ]
+}
+visual_cursor_moved() {
+    [ "$(cursor_position)" != "$CURSOR_BEFORE" ]
+}
+pane_width_gt() {
+    [ "$(pane_width "$1")" -gt "$2" ]
+}
+pane_width_eq() {
+    [ "$(pane_width "$1")" -eq "$2" ]
+}
 zoom_active() {
     json_panes | python3 -c 'import json,sys; sys.exit(0 if any(bool(p["zoomed"]) for p in json.load(sys.stdin)["panes"]) else 1)'
 }
@@ -214,15 +240,37 @@ window_first_named() {
 wait_capture "NORMAL"
 send_leader "%"
 wait_until "two panes after leader %" pane_count_at_least 2
+
+# Visual cursor regression: mode entry must show a visible terminal cursor
+# inside the selected pane and respond to cell movement.
+send_leader "v"
+wait_capture "VISUAL:"
+wait_until "visual cursor visible" visual_cursor_visible
+CURSOR_BEFORE="$(cursor_position)"
+send_literal "h"
+wait_until "visual cursor moved" visual_cursor_moved
+send_key "Escape"
+wait_capture "NORMAL"
+
 send_leader "h"
+wait_until "p1 focused for resize" active_pane_is p1
 send_leader "z"
 wait_until "zoom active" zoom_active
 send_leader "z"
 wait_until "zoom restored" zoom_restored
-send_leader "v"
-wait_capture "VISUAL:"
+
+# Resize regression: grow then shrink must restore the exact width.
+WIDTH_BEFORE="$(pane_width p1)"
+send_leader "r"
+wait_capture "RESIZE:"
+send_literal "l"
+wait_until "pane grew right" pane_width_gt p1 "$WIDTH_BEFORE"
+send_literal "L"
+wait_until "pane shrink restored width" pane_width_eq p1 "$WIDTH_BEFORE"
+wait_capture "RESIZE:"
 send_key "Escape"
 wait_capture "NORMAL"
+
 send_leader "c"
 wait_until "second window" window_count_at_least 2
 send_leader "t"

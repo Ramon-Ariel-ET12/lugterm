@@ -10,10 +10,14 @@ use lugterm_protocol::{ActivityState, PaneView, Snapshot, WindowSummary};
 
 use crate::ansi::parse_ansi_line;
 use crate::canvas::{Canvas, center_offset, fit_text, text_width};
+pub use crate::geometry::status_visible;
+use crate::geometry::{
+    CellPos, ScreenLayout, pane_card_rect, pane_content_rect, visual_cursor_screen,
+};
 use crate::help::{HelpEntry, HelpOverlay, format_leader, help_entries};
 use crate::keymap::Keymap;
 use crate::manager::{InteractionMode, Manager, ManagerSection, NoticeKind};
-use crate::theme::{ATTR_BOLD, ColorMode, Style, Theme, UiColor};
+use crate::theme::{ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, ColorMode, Style, Theme, UiColor};
 use crate::workspace::{CopyState, FlashMessage, SelectorKind, WorkspaceMode, WorkspaceUi};
 
 /// A fully composed frame ready to render.
@@ -32,11 +36,6 @@ impl RenderedFrame {
     pub fn to_ansi(&self, color_mode: ColorMode) -> String {
         self.canvas.to_ansi(color_mode, self.cursor)
     }
-}
-
-/// Whether the status bar fits and is configured visible.
-pub fn status_visible(ui: &UiConfig, cols: u16, rows: u16) -> bool {
-    ui.status.position != StatusPosition::Hidden && cols >= 20 && rows >= 3
 }
 
 /// Layout rectangle for the floating manager panel.
@@ -137,26 +136,13 @@ pub fn build_frame_with_state(
     let ui = &snapshot.ui;
     let theme = Theme::with_color_mode(ui, color_mode);
     let mut canvas = Canvas::new(cols, rows, theme.base());
-    let show_status = status_visible(ui, cols, rows);
-    let status_height = if show_status { 1 } else { 0 };
-    let content_offset_y = if show_status && ui.status.position == StatusPosition::Top {
-        1
-    } else {
-        0
-    };
-    let content_rows = rows.saturating_sub(status_height);
+    let layout = ScreenLayout::new(ui, cols, rows);
+    let show_status = layout.status_visible;
+    let content_offset_y = layout.content_offset_y;
+    let content_rows = layout.content_rows;
     let visual_selected = workspace.visual().map(|visual| visual.selected.as_str());
 
-    draw_workspace(
-        &mut canvas,
-        snapshot,
-        ui,
-        &theme,
-        cols,
-        content_rows,
-        content_offset_y,
-        visual_selected,
-    );
+    draw_workspace(&mut canvas, snapshot, ui, &theme, layout, visual_selected);
 
     let mut cursor = None;
     let mut input_bar_visible = false;
@@ -251,14 +237,24 @@ pub fn build_frame_with_state(
                 input_bar_visible,
             );
         }
+        if !help.is_open()
+            && !manager.is_open()
+            && mode == InteractionMode::Visual
+            && let Some(visual) = workspace.visual()
+        {
+            if let Some(pane) = snapshot
+                .panes
+                .iter()
+                .find(|pane| pane.id == visual.selected)
+            {
+                cursor = draw_visual_cursor(&mut canvas, pane, layout, visual.cursor, &theme);
+            } else {
+                cursor = None;
+            }
+        }
     }
 
-    if show_status {
-        let status_row = if ui.status.position == StatusPosition::Top {
-            0
-        } else {
-            rows.saturating_sub(1)
-        };
+    if show_status && let Some(status_row) = layout.status_row {
         draw_status_bar(
             &mut canvas,
             snapshot,
@@ -292,11 +288,11 @@ fn persistent_mode_hint(snapshot: &Snapshot, workspace: &WorkspaceUi) -> Option<
         let selected = pane_display(snapshot, &visual.selected);
         return Some(if visual.original == visual.selected {
             format!(
-                "VISUAL: {selected} · hjkl/Tab move · s swap · Enter focus · m move · Esc cancel"
+                "VISUAL: {selected} · hjkl/arrows cell · Tab pane · s swap · Enter focus · m move · Esc cancel"
             )
         } else {
             format!(
-                "VISUAL: {original} ↔ {selected} · hjkl/Tab · s swap · Enter · m move · Esc cancel"
+                "VISUAL: {original} ↔ {selected} · hjkl/arrows · Tab pane · s swap · Enter · m move · Esc cancel"
             )
         });
     }
@@ -1121,9 +1117,7 @@ fn draw_workspace(
     snapshot: &Snapshot,
     ui: &UiConfig,
     theme: &Theme,
-    clip_width: u16,
-    content_rows: u16,
-    offset_y: u16,
+    layout: ScreenLayout,
     visual_selected: Option<&str>,
 ) {
     for pane in &snapshot.panes {
@@ -1132,48 +1126,31 @@ fn draw_workspace(
             pane,
             ui,
             theme,
-            clip_width,
-            content_rows,
-            offset_y,
+            layout,
             visual_selected == Some(pane.id.as_str()),
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_pane(
     canvas: &mut Canvas,
     pane: &PaneView,
     ui: &UiConfig,
     theme: &Theme,
-    clip_width: u16,
-    content_rows: u16,
-    offset_y: u16,
+    layout: ScreenLayout,
     visual_selected: bool,
 ) {
-    let card_x = pane.x;
-    let card_y = pane.y.saturating_add(offset_y);
-    let card_w = pane.width.min(clip_width.saturating_sub(card_x));
-    let card_h = pane.height.min(content_rows.saturating_sub(pane.y));
-    if card_w == 0 || card_h == 0 {
+    let Some(card) = pane_card_rect(pane, layout) else {
         return;
-    }
+    };
     let base_bg = theme.background;
     canvas.fill_rect(
-        card_x,
-        card_y,
-        card_w,
-        card_h,
+        card.x,
+        card.y,
+        card.width,
+        card.height,
         Style::new(theme.foreground, base_bg),
     );
-    let content_x = pane.content_x;
-    let content_y = pane.content_y.saturating_add(offset_y);
-    let content_w = pane
-        .content_width
-        .min(card_x.saturating_add(card_w).saturating_sub(content_x));
-    let content_h = pane
-        .content_height
-        .min(card_y.saturating_add(card_h).saturating_sub(content_y));
     let compact = pane.content_x == pane.x
         && pane.content_y == pane.y
         && pane.content_width == pane.width
@@ -1187,20 +1164,59 @@ fn draw_pane(
             pane,
             ui,
             theme,
-            card_x,
-            card_y,
-            card_w,
-            card_h,
+            card.x,
+            card.y,
+            card.width,
+            card.height,
             border_style,
             visual_selected,
         );
     }
 
-    if content_w > 0 && content_h > 0 {
+    if let Some(content) = pane_content_rect(pane, layout) {
         draw_pane_content(
-            canvas, pane, theme, content_x, content_y, content_w, content_h,
+            canvas,
+            pane,
+            theme,
+            content.x,
+            content.y,
+            content.width,
+            content.height,
         );
     }
+}
+
+fn visual_cursor_style(theme: &Theme) -> Style {
+    if theme.color_mode == ColorMode::Mono {
+        return Style {
+            fg: UiColor::Default,
+            bg: UiColor::Default,
+            attrs: ATTR_BOLD | ATTR_UNDERLINE | ATTR_REVERSE,
+        };
+    }
+    let mut style = Style::new(theme.selection_fg, theme.selection_bg)
+        .bold()
+        .underline();
+    if style.fg == UiColor::Default && style.bg == UiColor::Default {
+        style = style.reverse(true);
+    }
+    style
+}
+
+fn draw_visual_cursor(
+    canvas: &mut Canvas,
+    pane: &PaneView,
+    layout: ScreenLayout,
+    cell: CellPos,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let placement = visual_cursor_screen(pane, layout, cell)?;
+    let (x, y) = placement.screen;
+    let original = canvas.cell(x, y).map(|cell| cell.ch).unwrap_or(' ');
+    let ch = if original == '\0' { ' ' } else { original };
+    let style = visual_cursor_style(theme);
+    canvas.set_cell(x, y, ch, style);
+    Some(placement.screen)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3092,6 +3108,7 @@ pub(crate) fn test_pane(
         content_y: content.y,
         content_width: content.width,
         content_height: content.height,
+        viewport_top_line: 0,
     }
 }
 
@@ -3632,7 +3649,7 @@ mod tests {
         let outcome =
             workspace.handle_leader_key(&key(KeyCode::Char('v')), Some(&snapshot), &keymap, now);
         assert_eq!(outcome, WorkspaceOutcome::None);
-        workspace.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        workspace.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
         assert_eq!(
             workspace.visual().map(|visual| visual.selected.as_str()),
             Some("p2")
@@ -3654,9 +3671,18 @@ mod tests {
         let selected_border = frame.canvas.cell(40, 0).expect("p2 border");
         assert_eq!(selected_border.style.fg, theme.secondary);
         assert!(selected_border.style.attrs & ATTR_BOLD != 0);
+        // The visual cursor is visible in the rendered frame and ANSI output,
+        // and sits inside the selected pane's content viewport (not chrome).
+        assert_eq!(frame.cursor, Some((42, 1)));
+        let marker = frame.canvas.cell(42, 1).expect("visual marker");
+        assert_eq!(marker.style.bg, theme.selection_bg);
+        assert!(marker.style.attrs & ATTR_UNDERLINE != 0);
+        let ansi = frame.to_ansi(ColorMode::TrueColor);
+        assert!(ansi.ends_with("\x1b[2;43H\x1b[?25h"), "{ansi:?}");
         let status = frame.canvas.to_plain_trimmed();
         assert!(status.contains("VISUAL"), "{status}");
-        assert!(status.contains("hjkl/Tab"), "{status}");
+        assert!(status.contains("hjkl/arrows"), "{status}");
+        assert!(status.contains("Tab pane"), "{status}");
     }
 
     #[test]
@@ -3883,6 +3909,239 @@ mod tests {
                 },
             ],
         }]
+    }
+
+    fn test_content_rect(ui: &UiConfig, outer: Rect) -> Rect {
+        match ui.pane.border {
+            BorderStyle::Hidden => outer,
+            BorderStyle::Minimal => {
+                if outer.height < 3 || outer.width < 4 {
+                    outer
+                } else {
+                    Rect::new(
+                        outer.x.saturating_add(1),
+                        outer.y.saturating_add(1),
+                        outer.width.saturating_sub(2),
+                        outer.height.saturating_sub(1),
+                    )
+                }
+            }
+            BorderStyle::Rounded | BorderStyle::Square => {
+                if outer.width < 8 || outer.height < 4 {
+                    outer
+                } else {
+                    Rect::new(
+                        outer.x.saturating_add(2),
+                        outer.y.saturating_add(1),
+                        outer.width.saturating_sub(3),
+                        outer.height.saturating_sub(2),
+                    )
+                }
+            }
+        }
+    }
+
+    fn visual_workspace(snapshot: &Snapshot) -> WorkspaceUi {
+        let mut workspace = WorkspaceUi::new();
+        let keymap = Keymap::default();
+        let now = std::time::Instant::now();
+        workspace.begin_leader(now);
+        let _ = workspace.handle_leader_key(&key(KeyCode::Char('v')), Some(snapshot), &keymap, now);
+        workspace
+    }
+
+    #[test]
+    fn visual_cursor_geometry_matrix_respects_status_chrome_headers_and_tiny_canvases() {
+        let custom_borders = [
+            BorderStyle::Rounded,
+            BorderStyle::Minimal,
+            BorderStyle::Hidden,
+        ];
+        let status_positions = [
+            StatusPosition::Top,
+            StatusPosition::Bottom,
+            StatusPosition::Hidden,
+        ];
+        let sizes = [(80u16, 24u16), (30, 8), (19, 3), (8, 2), (4, 1)];
+        for status in status_positions {
+            for border in custom_borders {
+                for header in [true, false] {
+                    for (cols, rows) in sizes {
+                        let mut ui = UiConfig::default();
+                        ui.status.position = status;
+                        ui.pane.border = border;
+                        ui.pane.header = header;
+                        let layout = ScreenLayout::new(&ui, cols, rows);
+                        let outer = Rect::new(0, 0, cols, layout.content_rows);
+                        let content = test_content_rect(&ui, outer);
+                        let mut pane =
+                            test_pane("p1", 1, "shell", true, outer, content, vec!["sh"]);
+                        pane.cursor_x = 0;
+                        pane.cursor_y = 0;
+                        let mut snapshot = test_snapshot(vec![pane]);
+                        snapshot.width = cols;
+                        snapshot.height = layout.content_rows;
+                        *snapshot.ui = ui.clone();
+                        let workspace = visual_workspace(&snapshot);
+                        assert_eq!(
+                            workspace.mode(),
+                            WorkspaceMode::Visual,
+                            "status={status:?} border={border:?} header={header} size={cols}x{rows}"
+                        );
+                        let manager = Manager::new();
+                        let help = HelpOverlay::new();
+                        let mode = effective_mode(&help, &manager, &workspace);
+                        let frame = build_frame_with_state(
+                            &snapshot,
+                            &manager,
+                            &help,
+                            &workspace,
+                            mode,
+                            cols,
+                            rows,
+                            true,
+                            ColorMode::TrueColor,
+                        );
+                        let placement = visual_cursor_screen(
+                            &snapshot.panes[0],
+                            layout,
+                            workspace.visual().expect("visual").cursor,
+                        )
+                        .expect("visual placement inside tiny canvas");
+                        assert_eq!(frame.cursor, Some(placement.screen));
+                        let (x, y) = placement.screen;
+                        assert!(x < cols && y < rows);
+                        assert_ne!(layout.status_row, Some(y));
+                        assert!(
+                            x >= content.x
+                                && x < content.x + content.width
+                                && y >= content.y + layout.content_offset_y
+                                && y < content.y + layout.content_offset_y + content.height,
+                            "cursor outside content for status={status:?} border={border:?} size={cols}x{rows}: ({x},{y}) content={content:?}"
+                        );
+                        let cell = frame.canvas.cell(x, y).expect("marker cell");
+                        let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
+                        assert_eq!(cell.style.bg, theme.selection_bg);
+                        assert!(cell.style.attrs & ATTR_UNDERLINE != 0);
+                        assert!(frame.to_ansi(ColorMode::TrueColor).ends_with("\x1b[?25h"));
+                        if border != BorderStyle::Hidden && content != outer {
+                            assert!(
+                                x > outer.x || y > outer.y + layout.content_offset_y,
+                                "cursor landed on pane chrome"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visual_cursor_wide_char_marker_and_cursor_restoration() {
+        let left = Rect::new(0, 0, 40, 23);
+        let left_content = Rect::new(2, 1, 37, 21);
+        let mut pane = test_pane("p1", 1, "shell", true, left, left_content, vec!["A界B"]);
+        pane.cursor_x = 1;
+        pane.cursor_y = 0;
+        pane.cursor_visible = true;
+        let snapshot = test_snapshot(vec![pane]);
+        let manager = Manager::new();
+        let help = HelpOverlay::new();
+        let mut workspace = visual_workspace(&snapshot);
+        assert_eq!(
+            workspace.visual().map(|visual| visual.cursor),
+            Some(CellPos::new(1, 0))
+        );
+        let mode = effective_mode(&help, &manager, &workspace);
+        let frame = build_frame_with_state(
+            &snapshot,
+            &manager,
+            &help,
+            &workspace,
+            mode,
+            80,
+            24,
+            true,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(frame.cursor, Some((3, 1)));
+        let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
+        let wide = frame.canvas.cell(3, 1).expect("wide marker");
+        assert_eq!(wide.ch, '界');
+        assert_eq!(wide.style.bg, theme.selection_bg);
+        let trailing = frame.canvas.cell(4, 1).expect("wide trailing cell");
+        assert_eq!(trailing.ch, '\0');
+        assert_eq!(trailing.style.bg, theme.selection_bg);
+
+        // Right moves to column 3 (skipping trailing column 2); left returns
+        // to the wide start and never lands on the trailing half-cell.
+        let now = std::time::Instant::now();
+        workspace.handle_modal_key(&key(KeyCode::Right), Some(&snapshot), now, 10);
+        assert_eq!(
+            workspace.visual().map(|visual| visual.cursor),
+            Some(CellPos::new(3, 0))
+        );
+        workspace.handle_modal_key(&key(KeyCode::Left), Some(&snapshot), now, 10);
+        assert_eq!(
+            workspace.visual().map(|visual| visual.cursor),
+            Some(CellPos::new(1, 0))
+        );
+
+        // Escape restores the normal PTY cursor position and removes the
+        // selection marker style from that cell.
+        workspace.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(workspace.mode(), WorkspaceMode::Normal);
+        let normal_mode = effective_mode(&help, &manager, &workspace);
+        let normal = build_frame_with_state(
+            &snapshot,
+            &manager,
+            &help,
+            &workspace,
+            normal_mode,
+            80,
+            24,
+            true,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(normal.cursor, Some((3, 1)));
+        let normal_cell = normal.canvas.cell(3, 1).expect("normal cursor cell");
+        assert_eq!(normal_cell.ch, '界');
+        assert_ne!(normal_cell.style.bg, theme.selection_bg);
+
+        // PTY cursor visibility and visual cursor are independent: an
+        // application that hides its cursor still gets a visible visual
+        // cursor, and hiding restores on exit.
+        let mut hidden_pane = snapshot.panes[0].clone();
+        hidden_pane.cursor_visible = false;
+        let hidden_snapshot = test_snapshot(vec![hidden_pane]);
+        let mut workspace = visual_workspace(&hidden_snapshot);
+        let visual_mode = effective_mode(&help, &manager, &workspace);
+        let frame = build_frame_with_state(
+            &hidden_snapshot,
+            &manager,
+            &help,
+            &workspace,
+            visual_mode,
+            80,
+            24,
+            true,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(frame.cursor, Some((3, 1)));
+        workspace.handle_modal_key(&key(KeyCode::Esc), Some(&hidden_snapshot), now, 10);
+        let normal_mode = effective_mode(&help, &manager, &workspace);
+        let normal = build_frame_with_state(
+            &hidden_snapshot,
+            &manager,
+            &help,
+            &workspace,
+            normal_mode,
+            80,
+            24,
+            true,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(normal.cursor, None);
     }
 
     #[test]

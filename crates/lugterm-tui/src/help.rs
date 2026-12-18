@@ -129,12 +129,19 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
             p(PrefixAction::ResizePane),
             "Enter resize mode (repeatable arrow adjustments)",
         ),
-        row(p(PrefixAction::Visual), "Enter visual pane selection"),
+        row(
+            p(PrefixAction::Visual),
+            "Enter visual mode with visible pane cell cursor",
+        ),
         row(p(PrefixAction::Copy), "Enter copy / scrollback mode"),
         HelpEntry::Section("Mode keys".to_owned()),
         row(
-            "VISUAL: h j k l / arrows / Tab / Shift-Tab".to_owned(),
-            "Move pane selection",
+            "VISUAL: h j k l / arrows".to_owned(),
+            "Move the visible cursor by cell inside pane content",
+        ),
+        row(
+            "VISUAL: Tab / Shift-Tab".to_owned(),
+            "Cycle the selected pane in layout order / cross at edges",
         ),
         row(
             "VISUAL: Enter / s / m / Esc".to_owned(),
