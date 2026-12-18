@@ -318,9 +318,13 @@ impl VirtualScreen {
 }
 
 fn session_panes(env: &TestEnv, target: &str) -> Vec<serde_json::Value> {
-    env.json_output(&["pane", "list", "-t", target])["panes"]
-        .as_array()
-        .cloned()
+    let output = env.run(&["--json", "pane", "list", "-t", target]);
+    if !output.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()
+        .and_then(|value| value["panes"].as_array().cloned())
         .unwrap_or_default()
 }
 
@@ -469,7 +473,11 @@ fn agent_detection_is_configurable_and_does_not_false_label() {
     assert_success(&started, "start configured server");
 
     let claude = env.root.join("claude");
-    std::os::unix::fs::symlink("/bin/sleep", &claude).unwrap();
+    let sleep_target = ["/usr/bin/sleep", "/bin/sleep"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .expect("sleep executable");
+    std::os::unix::fs::symlink(sleep_target, &claude).unwrap();
     let command = format!("{} 30", claude.display());
     let created = env.run(&["session", "new", "agent", "-d", "--cmd", &command]);
     assert_success(&created, "create agent session");

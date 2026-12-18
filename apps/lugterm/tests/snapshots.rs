@@ -35,12 +35,14 @@ fn assert_snapshot(name: &str, actual: &str) {
         fs::write(&path, format!("{actual}\n")).unwrap();
         return;
     }
-    let expected = fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!(
-            "missing snapshot {} ({err}); run UPDATE_SNAPSHOTS=1 cargo test --test snapshots",
-            path.display()
-        )
-    });
+    let expected = fs::read_to_string(&path)
+        .unwrap_or_else(|err| {
+            panic!(
+                "missing snapshot {} ({err}); run UPDATE_SNAPSHOTS=1 cargo test --test snapshots",
+                path.display()
+            )
+        })
+        .replace("\r\n", "\n");
     assert_eq!(
         format!("{actual}\n"),
         expected,

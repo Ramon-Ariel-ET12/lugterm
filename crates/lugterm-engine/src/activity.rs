@@ -72,6 +72,8 @@ fn inspect_live_pid(
         };
     }
 
+    let root_is_shell =
+        name_is_shell(&root_name) || root_command.is_some_and(command_starts_with_shell);
     let mut foreground_pid: Option<u32> = None;
     let mut foreground_name: Option<String> = None;
     if root.tpgid > 0
@@ -83,8 +85,6 @@ fn inspect_live_pid(
     }
 
     if foreground_pid.is_none() {
-        let root_is_shell =
-            name_is_shell(&root_name) || root_command.is_some_and(command_starts_with_shell);
         if root_is_shell {
             return ProcessActivity {
                 state: ActivityState::Idle,
@@ -99,6 +99,17 @@ fn inspect_live_pid(
     }
 
     let name = foreground_name.unwrap_or_else(|| root_name.clone());
+    // A shell spawned as the foreground command (for example `sh -lc sh` or a
+    // nested interactive shell) is sitting at a prompt, not running a program.
+    if root_is_shell && name_is_shell(&name) {
+        return ProcessActivity {
+            state: ActivityState::Idle,
+            process,
+            foreground: None,
+            agent: None,
+            exit_code: None,
+        };
+    }
     let mut candidates = vec![name.clone(), root.comm.clone()];
     if let Some(fg_pid) = foreground_pid
         && let Some(argv0) = argv0_name(fg_pid)
