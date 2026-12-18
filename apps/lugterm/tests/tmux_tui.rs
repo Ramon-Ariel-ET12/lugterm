@@ -33,8 +33,8 @@ fn spawn_attach(
     }
     let ui = TmuxTui::spawn(env, session, cols, rows, config)?;
     assert!(
-        ui.wait_screen("NORMAL", WAIT),
-        "attach did not render NORMAL; screen:\n{}",
+        ui.wait_screen("NORMAL", WAIT) && ui.wait_screen(session, WAIT),
+        "attach did not render initial workspace snapshot; screen:\n{}",
         ui.capture()
     );
     Some(ui)
@@ -844,6 +844,11 @@ fn tmux_statusline_widths_long_unicode_names_and_many_windows() {
         return;
     };
     // Wide status: all short names and the long name fit without truncation.
+    assert!(
+        ui.wait_screen("[1:editor]", WAIT),
+        "initial window list not rendered:\n{}",
+        ui.capture()
+    );
     let wide_status = status_line(&ui);
     assert!(wide_status.contains("NORMAL"), "{wide_status}");
     assert!(wide_status.contains("dev"), "{wide_status}");
