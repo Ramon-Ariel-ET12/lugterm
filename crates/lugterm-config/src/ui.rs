@@ -350,7 +350,7 @@ impl Default for StatusConfig {
     fn default() -> Self {
         Self {
             position: StatusPosition::Bottom,
-            max_windows: 4,
+            max_windows: 8,
             compact: false,
             left: vec![
                 StatusComponent::Mode,
@@ -923,7 +923,7 @@ pub struct UiConfig {
     pub manager: ManagerConfig,
     /// Theme settings.
     pub theme: ThemeConfig,
-    /// Configurable leader-prefix keybindings and timeout.
+    /// Configurable leader-prefix keybindings.
     pub keybindings: KeybindingsConfig,
 }
 
@@ -976,7 +976,6 @@ impl UiConfig {
             "modes.resize" => self.modes.resize.clone(),
             "modes.session-select" => self.modes.session_select.clone(),
             "modes.window-select" => self.modes.window_select.clone(),
-            "keybindings.timeout-ms" => self.keybindings.timeout_ms.to_string(),
             "symbols.focused" => self.symbols.focused.clone(),
             "symbols.unfocused" => self.symbols.unfocused.clone(),
             "symbols.selected" => self.symbols.selected.clone(),

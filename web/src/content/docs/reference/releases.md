@@ -31,12 +31,15 @@ reading a future release, check that release's notes for behavior changes.
 - **Modern TUI:** rounded pane cards and responsive headers, OS-backed activity
   with configurable agent rules, transparent terminal-default appearance with
   theme presets and color overrides, responsive single-row status bar with a
-  navigable window list (`max-windows`, overflow, compact mode).
-- **Keyboard-first modes:** visible leader mode with feedback/timeout/cancel,
-  configurable leader-prefix keymap, Session Select, Window Select, prompts and
-  confirmations, resize mode, visual pane selection/swap, copy/scrollback mode,
-  command mode, Manager search, and scrollable help generated from the active
-  keymap.
+  flexible tab allocator (active priority, ellipsis/Unicode width, `+N`
+  overflow, compact mode, default `max-windows 8`).
+- **Keyboard-first modes:** visible leader mode with persistent feedback and no
+  keybinding timeout (Escape or a repeated leader cancels), 34 configurable
+  leader-prefix actions, direct window navigation/reorder/rename/close, pane
+  focus/cycle/move/grow, confirmed pane/window close, directional resize mode,
+  visual pane selection/swap/move, copy/scrollback mode, Session/Window Select,
+  prompts and confirmations, command mode, Manager search, and scrollable help
+  generated from the active keymap.
 - **Lugterm Manager:** optional floating control center with Sessions, Windows,
   Panes, and Actions sections, ranked fuzzy search, authoritative state sync,
   selection recovery, and focus ownership/restoration.

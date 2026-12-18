@@ -25,4 +25,4 @@
 │                                           ││                                           │
 │                                           ││                                           │
 ╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- NORMAL │ development │ +2 3:win3 [4:win4*] 5:win5 +1   1 running │ 2 panes │ ● connected
+NORMAL │ development │ +2 3:win3 [4:win4*] 5:win5 +1     1 running │ 2 panes │ ● connected

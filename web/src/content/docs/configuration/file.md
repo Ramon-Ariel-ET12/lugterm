@@ -87,7 +87,7 @@ scrollback 10000
 ui {
     status {
         position "bottom"
-        max-windows 4
+        max-windows 8
         compact #false
         left "mode" "session" "window-list"
         right "activity" "pane-count" "connection"
@@ -95,7 +95,9 @@ ui {
     keybindings {
         manager "m"
         help "?"
-        timeout-ms 1500
+        last-window "b"
+        move-window-left "<"
+        grow-right "L"
     }
     theme {
         preset "default"

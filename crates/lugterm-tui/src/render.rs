@@ -6,7 +6,7 @@ use lugterm_config::{BorderStyle, HeaderField, StatusComponent, StatusPosition, 
 use lugterm_layout::Rect;
 #[cfg(test)]
 use lugterm_protocol::ProcessActivity;
-use lugterm_protocol::{ActivityState, PaneView, Snapshot};
+use lugterm_protocol::{ActivityState, PaneView, Snapshot, WindowSummary};
 
 use crate::ansi::parse_ansi_line;
 use crate::canvas::{Canvas, center_offset, fit_text, text_width};
@@ -234,6 +234,22 @@ pub fn build_frame_with_state(
                 content_offset_y,
                 input_bar_visible,
             );
+        } else if let Some(text) = persistent_mode_hint(snapshot, workspace) {
+            let hint = FlashMessage {
+                kind: NoticeKind::Info,
+                text,
+                expires_at: None,
+            };
+            draw_flash(
+                &mut canvas,
+                &hint,
+                ui,
+                &theme,
+                cols,
+                content_rows,
+                content_offset_y,
+                input_bar_visible,
+            );
         }
     }
 
@@ -259,6 +275,49 @@ pub fn build_frame_with_state(
         cursor,
         status_visible: show_status,
     }
+}
+
+fn pane_display(snapshot: &Snapshot, id: &str) -> String {
+    snapshot
+        .panes
+        .iter()
+        .find(|pane| pane.id == id)
+        .map(|pane| format!("{}:{}", pane.index, pane.title))
+        .unwrap_or_else(|| id.to_owned())
+}
+
+fn persistent_mode_hint(snapshot: &Snapshot, workspace: &WorkspaceUi) -> Option<String> {
+    if let Some(visual) = workspace.visual() {
+        let original = pane_display(snapshot, &visual.original);
+        let selected = pane_display(snapshot, &visual.selected);
+        return Some(if visual.original == visual.selected {
+            format!(
+                "VISUAL: {selected} · hjkl/Tab move · s swap · Enter focus · m move · Esc cancel"
+            )
+        } else {
+            format!(
+                "VISUAL: {original} ↔ {selected} · hjkl/Tab · s swap · Enter · m move · Esc cancel"
+            )
+        });
+    }
+    if workspace.resizing() {
+        let active = snapshot
+            .active_pane
+            .as_deref()
+            .or_else(|| {
+                snapshot
+                    .panes
+                    .iter()
+                    .find(|pane| pane.active)
+                    .map(|pane| pane.id.as_str())
+            })
+            .map(|id| pane_display(snapshot, id))
+            .unwrap_or_else(|| "active pane".to_owned());
+        return Some(format!(
+            "RESIZE: {active} · h/j/k/l or arrows grow toward direction · H/J/K/L shrink · Esc/Enter done"
+        ));
+    }
+    None
 }
 
 /// Builds plain text for a frame without ANSI styling.
@@ -1481,6 +1540,133 @@ fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|item| text_width(&item.text)).sum()
 }
 
+#[derive(Clone)]
+struct StatusGroup {
+    component: StatusComponent,
+    spans: Vec<Span>,
+    flexible: bool,
+}
+
+fn status_separator(separator: &str) -> String {
+    let trimmed = separator.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(" {trimmed} ")
+    }
+}
+
+fn section_width(groups: &[StatusGroup], flex_width: usize, sep_width: usize) -> usize {
+    if groups.is_empty() {
+        return 0;
+    }
+    let content: usize = groups
+        .iter()
+        .map(|group| {
+            if group.flexible {
+                flex_width
+            } else {
+                spans_width(&group.spans)
+            }
+        })
+        .sum();
+    content + sep_width * groups.len().saturating_sub(1)
+}
+
+fn line_width(
+    left: &[StatusGroup],
+    center: &[StatusGroup],
+    right: &[StatusGroup],
+    flex_width: usize,
+    sep_width: usize,
+) -> usize {
+    let left_w = section_width(left, flex_width, sep_width);
+    let center_w = section_width(center, flex_width, sep_width);
+    let right_w = section_width(right, flex_width, sep_width);
+    let mut total = left_w.saturating_add(right_w);
+    if left_w > 0 && right_w > 0 {
+        total = total.saturating_add(1);
+    }
+    if center_w > 0 {
+        total = total.saturating_add(center_w);
+        if left_w > 0 {
+            total = total.saturating_add(1);
+        }
+        if right_w > 0 {
+            total = total.saturating_add(1);
+        }
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_status_groups(
+    components: &[StatusComponent],
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    mode: InteractionMode,
+    connected: bool,
+    bg: UiColor,
+) -> Vec<StatusGroup> {
+    let fg = Style::new(theme.status_fg, bg);
+    let muted = Style::new(theme.muted, bg);
+    let mut groups = Vec::new();
+    for &component in components {
+        if component == StatusComponent::WindowList {
+            let full = window_list_spans(snapshot, ui, theme, bg, fg, muted, usize::MAX);
+            if !full.is_empty() {
+                groups.push(StatusGroup {
+                    component,
+                    spans: full,
+                    flexible: true,
+                });
+            }
+        } else {
+            let spans = build_status_component(component, snapshot, ui, theme, mode, connected, bg);
+            if !spans.is_empty() {
+                groups.push(StatusGroup {
+                    component,
+                    spans,
+                    flexible: false,
+                });
+            }
+        }
+    }
+    groups
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_status_section(
+    groups: &[StatusGroup],
+    flex_width: usize,
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    bg: UiColor,
+    separator: &str,
+    separator_style: Style,
+) -> Vec<Span> {
+    let fg = Style::new(theme.status_fg, bg);
+    let muted = Style::new(theme.muted, bg);
+    let mut out: Vec<Span> = Vec::new();
+    for group in groups {
+        let spans = if group.flexible {
+            window_list_spans(snapshot, ui, theme, bg, fg, muted, flex_width)
+        } else {
+            group.spans.clone()
+        };
+        if spans.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !separator.is_empty() {
+            out.push(span(separator.to_owned(), separator_style));
+        }
+        out.extend(spans);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_status_bar(
     canvas: &mut Canvas,
@@ -1500,9 +1686,8 @@ fn draw_status_bar(
     canvas.fill_rect(0, row, width, 1, Style::new(base_fg, base_bg));
     let separator_style = Style::new(theme.muted, base_bg);
     let status = &ui.status;
-    let mut left =
-        build_status_section(&status.left, snapshot, ui, theme, mode, connected, base_bg);
-    let mut center = build_status_section(
+    let mut left = build_status_groups(&status.left, snapshot, ui, theme, mode, connected, base_bg);
+    let mut center = build_status_groups(
         &status.center,
         snapshot,
         ui,
@@ -1512,90 +1697,130 @@ fn draw_status_bar(
         base_bg,
     );
     let mut right =
-        build_status_section(&status.right, snapshot, ui, theme, mode, connected, base_bg);
-    let sep_width = {
-        let trimmed = status.separator.trim();
-        if trimmed.is_empty() {
-            0
-        } else {
-            text_width(trimmed) + 2
-        }
-    };
+        build_status_groups(&status.right, snapshot, ui, theme, mode, connected, base_bg);
+    let separator = status_separator(&status.separator);
+    let sep_width = text_width(&separator);
+    let flex_count = left
+        .iter()
+        .chain(center.iter())
+        .chain(right.iter())
+        .filter(|group| group.flexible)
+        .count();
+    let full_flex_width = left
+        .iter()
+        .chain(center.iter())
+        .chain(right.iter())
+        .filter(|group| group.flexible)
+        .map(|group| spans_width(&group.spans))
+        .max()
+        .unwrap_or(0);
+    // Reserve a fair share of the bar for window tabs (up to half the width
+    // plus their full natural size when everything fits). This makes lower
+    // priority right-hand badges disappear before tab names become useless.
+    let fair_flex_width = (usize::from(width) / 2).max(3).min(full_flex_width);
     loop {
-        let left_width = section_width(&left, sep_width);
-        let center_width = section_width(&center, sep_width);
-        let right_width = section_width(&right, sep_width);
-        let padding = usize::from(!left.is_empty()) + usize::from(!right.is_empty());
-        let total = left_width
-            .saturating_add(center_width)
-            .saturating_add(right_width)
-            .saturating_add(padding)
-            .saturating_add(if center_width > 0 { 2 } else { 0 });
-        if total <= usize::from(width) {
+        if line_width(&left, &center, &right, fair_flex_width, sep_width) <= usize::from(width) {
             break;
         }
-        if !right.is_empty() {
-            right.pop();
-        } else if !center.is_empty() {
-            center.pop();
-        } else if left.len() > 1 {
-            left.pop();
-        } else {
-            break;
+        if let Some(index) = right.iter().rposition(|group| !group.flexible) {
+            right.remove(index);
+            continue;
         }
+        if let Some(index) = center.iter().rposition(|group| !group.flexible) {
+            center.remove(index);
+            continue;
+        }
+        if let Some(index) = left
+            .iter()
+            .rposition(|group| !group.flexible && group.component != StatusComponent::Mode)
+        {
+            left.remove(index);
+            continue;
+        }
+        break;
     }
-    let left_spans = join_components(&left, &status.separator, separator_style);
-    let right_spans = join_components(&right, &status.separator, separator_style);
-    let center_spans = join_components(&center, &status.separator, separator_style);
+    let fixed_required = line_width(&left, &center, &right, 0, sep_width);
+    let available = usize::from(width).saturating_sub(fixed_required);
+    let flex_width = available
+        .checked_div(flex_count)
+        .map_or(0, |budget| budget.min(full_flex_width));
+    let left_spans = render_status_section(
+        &left,
+        flex_width,
+        snapshot,
+        ui,
+        theme,
+        base_bg,
+        &separator,
+        separator_style,
+    );
+    let right_spans = render_status_section(
+        &right,
+        flex_width,
+        snapshot,
+        ui,
+        theme,
+        base_bg,
+        &separator,
+        separator_style,
+    );
+    let center_spans = render_status_section(
+        &center,
+        flex_width,
+        snapshot,
+        ui,
+        theme,
+        base_bg,
+        &separator,
+        separator_style,
+    );
     let left_w = spans_width(&left_spans);
     let right_w = spans_width(&right_spans);
     let center_w = spans_width(&center_spans);
+    let left_clipped: Vec<Span> = if left_w > usize::from(width) {
+        truncate_spans(&left_spans, usize::from(width))
+    } else {
+        left_spans
+    };
 
-    let start_x = if width > 1 { 1u16 } else { 0u16 };
-    let x = draw_spans(canvas, start_x, row, width, &left_spans);
-    let right_x = u16::try_from(usize::from(width).saturating_sub(right_w + 1)).unwrap_or(0);
-    if !right_spans.is_empty() && usize::from(right_x) >= usize::from(x) {
+    let x = draw_spans(canvas, 0, row, width, &left_clipped);
+    let right_x = width.saturating_sub(u16::try_from(right_w).unwrap_or(u16::MAX));
+    if !right_spans.is_empty() && right_x >= x {
         draw_spans(canvas, right_x, row, width, &right_spans);
     }
     if !center_spans.is_empty() {
-        let gap_start = usize::from(start_x) + left_w + 1;
-        let gap_end = if right_spans.is_empty() {
-            usize::from(width)
+        let gap_start = if left_clipped.is_empty() {
+            0u16
         } else {
-            usize::from(right_x)
+            x.saturating_add(1)
         };
-        if gap_end > gap_start && center_w < gap_end.saturating_sub(gap_start) {
-            let center_x = gap_start + center_offset(gap_end - gap_start, center_w);
-            if let Ok(center_x) = u16::try_from(center_x) {
-                draw_spans(canvas, center_x, row, width, &center_spans);
-            }
+        let gap_end = if right_spans.is_empty() {
+            width
+        } else {
+            right_x.saturating_sub(1)
+        };
+        if gap_end > gap_start
+            && center_w <= usize::from(gap_end.saturating_sub(gap_start))
+            && let Ok(center_x) = u16::try_from(
+                usize::from(gap_start)
+                    + center_offset(usize::from(gap_end.saturating_sub(gap_start)), center_w),
+            )
+        {
+            draw_spans(canvas, center_x, row, width, &center_spans);
         }
     }
 }
 
-fn section_width(components: &[Vec<Span>], sep_width: usize) -> usize {
-    if components.is_empty() {
-        return 0;
+fn truncate_spans(spans: &[Span], max_width: usize) -> Vec<Span> {
+    if spans.is_empty() || max_width == 0 {
+        return Vec::new();
     }
-    let content: usize = components.iter().map(|group| spans_width(group)).sum();
-    content + sep_width * components.len().saturating_sub(1)
-}
-
-fn join_components(components: &[Vec<Span>], separator: &str, separator_style: Style) -> Vec<Span> {
-    let mut out = Vec::new();
-    let trimmed = separator.trim();
-    let display = if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!(" {trimmed} ")
-    };
-    for (index, group) in components.iter().enumerate() {
-        if index > 0 && !display.is_empty() {
-            out.push(span(display.clone(), separator_style));
-        }
-        out.extend(group.iter().cloned());
+    let text: String = spans.iter().map(|item| item.text.as_str()).collect();
+    if text_width(&text) <= max_width {
+        return spans.to_vec();
     }
-    out
+    let style = spans[0].style;
+    vec![span(fit_text(&text, max_width), style)]
 }
 
 fn draw_spans(canvas: &mut Canvas, mut x: u16, y: u16, clip_width: u16, spans: &[Span]) -> u16 {
@@ -1608,26 +1833,6 @@ fn draw_spans(canvas: &mut Canvas, mut x: u16, y: u16, clip_width: u16, spans: &
         x = x.saturating_add(used);
     }
     x
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_status_section(
-    components: &[StatusComponent],
-    snapshot: &Snapshot,
-    ui: &UiConfig,
-    theme: &Theme,
-    mode: InteractionMode,
-    connected: bool,
-    bg: UiColor,
-) -> Vec<Vec<Span>> {
-    let mut out = Vec::new();
-    for component in components {
-        let group = build_status_component(*component, snapshot, ui, theme, mode, connected, bg);
-        if !group.is_empty() {
-            out.push(group);
-        }
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1655,7 +1860,9 @@ fn build_status_component(
                 Vec::new()
             }
         }
-        StatusComponent::WindowList => window_list_spans(snapshot, ui, theme, bg, fg, fg),
+        // Window lists are built by the status layout solver, which treats
+        // them as flexible groups with a width budget.
+        StatusComponent::WindowList => Vec::new(),
         StatusComponent::Pane => {
             let active = snapshot
                 .active_pane
@@ -1729,57 +1936,110 @@ fn build_status_component(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn window_list_spans(
-    snapshot: &Snapshot,
+fn window_label(
+    window: &WindowSummary,
     ui: &UiConfig,
-    theme: &Theme,
-    bg: UiColor,
+    compact: bool,
+    inactive_cap: Option<usize>,
+    active_budget: Option<usize>,
+    active: bool,
+) -> String {
+    let marker = if window.running > 0 {
+        ui.status.labels.window_running.as_str()
+    } else {
+        ""
+    };
+    let base = if compact {
+        window.index.to_string()
+    } else {
+        format!("{}:{}", window.index, window.name)
+    };
+    if active {
+        let inner = format!("{base}{marker}");
+        let full = format!("[{inner}]");
+        let budget = active_budget.unwrap_or(usize::MAX);
+        if text_width(&full) <= budget {
+            return full;
+        }
+        // If the running marker is the only thing that does not fit, keep the
+        // complete active window name rather than truncating it.
+        let without_marker = format!("[{base}]");
+        if !compact && text_width(&without_marker) <= budget {
+            return without_marker;
+        }
+        if compact || budget < 3 {
+            return fit_text(&base, budget);
+        }
+        return format!("[{}]", fit_text(&base, budget - 2));
+    }
+    let inner = format!("{base}{marker}");
+    match inactive_cap {
+        Some(cap) => {
+            let marker_w = text_width(marker);
+            if marker_w == 0 || cap <= marker_w {
+                fit_text(&inner, cap)
+            } else {
+                format!("{}{marker}", fit_text(&base, cap - marker_w))
+            }
+        }
+        None => inner,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_window_list_subset(
+    snapshot: &Snapshot,
+    start: usize,
+    end: usize,
+    active_pos: usize,
+    compact: bool,
+    inactive_cap: Option<usize>,
+    active_budget: Option<usize>,
+    active_style: Style,
     fg: Style,
     muted: Style,
+    running_style: Style,
 ) -> Vec<Span> {
     let windows = &snapshot.windows;
-    if windows.is_empty() {
-        return Vec::new();
-    }
-    let limit = ui.status.max_windows.max(1).min(windows.len());
-    let active_pos = windows.iter().position(|window| window.active).unwrap_or(0);
-    let start = if windows.len() <= limit || active_pos < limit {
-        0
-    } else if active_pos + limit / 2 >= windows.len() {
-        windows.len() - limit
-    } else {
-        active_pos - limit / 2
-    };
-    let end = (start + limit).min(windows.len());
     let hidden_before = start;
     let hidden_after = windows.len().saturating_sub(end);
-    let active_style = Style::new(theme.primary, bg).bold();
-    let running_style = Style::new(theme.running, bg).bold();
     let mut spans = Vec::new();
     if hidden_before > 0 {
         spans.push(span(format!("+{hidden_before}"), muted));
     }
-    for (offset, window) in windows[start..end].iter().enumerate() {
-        if !spans.is_empty() && (offset > 0 || hidden_before > 0) {
+    for index in start..end {
+        let Some(window) = windows.get(index) else {
+            continue;
+        };
+        if !spans.is_empty() {
             spans.push(span(" ", fg));
         }
-        let label = if ui.status.compact {
-            window.index.to_string()
-        } else {
-            format!("{}:{}", window.index, window.name)
-        };
-        if window.active {
-            spans.push(span("[", active_style));
+        let active = index == active_pos;
+        let label = window_label(
+            window,
+            snapshot.ui.as_ref(),
+            compact,
+            inactive_cap,
+            if active { active_budget } else { None },
+            active,
+        );
+        if active {
             spans.push(span(label, active_style));
-            if window.running > 0 {
-                spans.push(span(ui.status.labels.window_running.clone(), running_style));
-            }
-            spans.push(span("]", active_style));
         } else {
-            spans.push(span(label, fg));
-            if window.running > 0 {
-                spans.push(span(ui.status.labels.window_running.clone(), running_style));
+            let marker = if window.running > 0 {
+                snapshot.ui.status.labels.window_running.as_str()
+            } else {
+                ""
+            };
+            if !marker.is_empty()
+                && let Some(base) = label.strip_suffix(marker)
+            {
+                if !base.is_empty() {
+                    spans.push(span(base.to_owned(), fg));
+                }
+                spans.push(span(marker.to_owned(), running_style));
+            } else {
+                spans.push(span(label, fg));
             }
         }
     }
@@ -1788,6 +2048,89 @@ fn window_list_spans(
         spans.push(span(format!("+{hidden_after}"), muted));
     }
     spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn window_list_spans(
+    snapshot: &Snapshot,
+    ui: &UiConfig,
+    theme: &Theme,
+    bg: UiColor,
+    fg: Style,
+    muted: Style,
+    max_width: usize,
+) -> Vec<Span> {
+    let windows = &snapshot.windows;
+    if windows.is_empty() || max_width == 0 {
+        return Vec::new();
+    }
+    let limit = ui.status.max_windows.max(1).min(windows.len());
+    let active_pos = windows.iter().position(|window| window.active).unwrap_or(0);
+    let (mut start, mut end) = if windows.len() <= limit || active_pos < limit {
+        (0, limit.min(windows.len()))
+    } else if active_pos + limit / 2 >= windows.len() {
+        (windows.len() - limit, windows.len())
+    } else {
+        (active_pos - limit / 2, active_pos - limit / 2 + limit)
+    };
+    let compact = ui.status.compact;
+    let active_style = Style::new(theme.primary, bg).bold();
+    let running_style = Style::new(theme.running, bg).bold();
+    let render =
+        |start: usize, end: usize, inactive_cap: Option<usize>, active_budget: Option<usize>| {
+            build_window_list_subset(
+                snapshot,
+                start,
+                end,
+                active_pos,
+                compact,
+                inactive_cap,
+                active_budget,
+                active_style,
+                fg,
+                muted,
+                running_style,
+            )
+        };
+    loop {
+        let spans = render(start, end, None, None);
+        if spans_width(&spans) <= max_width {
+            return spans;
+        }
+        if !compact {
+            for cap in [12, 8, 6, 4] {
+                let spans = render(start, end, Some(cap), None);
+                if spans_width(&spans) <= max_width {
+                    return spans;
+                }
+            }
+        }
+        if end.saturating_sub(start) <= 1 {
+            break;
+        }
+        let left_count = active_pos.saturating_sub(start);
+        let right_count = (end.saturating_sub(1)).saturating_sub(active_pos);
+        if left_count >= right_count && left_count > 0 {
+            start = start.saturating_add(1);
+        } else if right_count > 0 {
+            end = end.saturating_sub(1);
+        } else {
+            break;
+        }
+    }
+    // Only the active tab remains; truncate its name to the available budget.
+    let spans = render(active_pos, active_pos + 1, None, Some(max_width));
+    if spans_width(&spans) <= max_width {
+        return spans;
+    }
+    // Even hidden-count markers do not fit; keep the active tab alone.
+    let active = &windows[active_pos];
+    let label = window_label(active, ui, compact, None, Some(max_width), true);
+    if label.is_empty() {
+        Vec::new()
+    } else {
+        vec![span(label, active_style)]
+    }
 }
 
 fn style_span(text: impl Into<String>, style: Style) -> Span {
@@ -3166,6 +3509,117 @@ mod tests {
         assert!(!compact_status.contains("win4"), "{compact_status}");
     }
 
+    fn status_line_for(snapshot: &Snapshot, cols: u16) -> String {
+        let manager = Manager::new();
+        build_frame(snapshot, &manager, cols, 24, true, ColorMode::Mono)
+            .canvas
+            .to_plain_trimmed()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn status_bar_width_allocation_prioritizes_tabs_and_active_window() {
+        let mut snapshot = sample_snapshot();
+        let names = [
+            "editor",
+            "logs-build-and-deploy-very-long-name",
+            "日本語-界",
+            "short",
+        ];
+        snapshot.windows = names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| WindowSummary {
+                id: format!("w{}", position + 1),
+                index: position as u32 + 1,
+                name: (*name).to_owned(),
+                active: position == 0,
+                panes: 1,
+                running: 0,
+            })
+            .collect();
+        snapshot.ui.status.max_windows = 8;
+
+        let wide = status_line_for(&snapshot, 140);
+        assert!(wide.contains("NORMAL"), "{wide}");
+        assert!(wide.contains("[1:editor]"), "{wide}");
+        assert!(
+            wide.contains("2:logs-build-and-deploy-very-long-name"),
+            "{wide}"
+        );
+        assert!(wide.contains("3:日本語-界"), "{wide}");
+        assert!(wide.contains("4:short"), "{wide}");
+        assert!(text_width(&wide) <= 140);
+
+        // As space shrinks, right-hand badges disappear before the active tab,
+        // inactive names truncate with ellipses, and no line overflows.
+        for cols in [100u16, 80, 60, 40, 36, 30, 24, 20] {
+            let line = status_line_for(&snapshot, cols);
+            assert!(
+                text_width(&line) <= usize::from(cols),
+                "status overflow at {cols}: {line:?}"
+            );
+            assert!(line.contains("NORMAL"), "mode lost at {cols}: {line:?}");
+            assert!(
+                line.contains("editor"),
+                "active tab lost at {cols}: {line:?}"
+            );
+            if cols >= 30 {
+                assert!(
+                    line.contains("[1:editor]"),
+                    "active tab was unnecessarily truncated at {cols}: {line:?}"
+                );
+            }
+        }
+        let narrow = status_line_for(&snapshot, 36);
+        assert!(
+            narrow.contains("…"),
+            "inactive long names should truncate with ellipsis before overflowing: {narrow}"
+        );
+
+        // Active window priority: make a long Unicode-named window active and
+        // verify its name/tab stays visible even at narrow widths.
+        for window in &mut snapshot.windows {
+            window.active = window.index == 2;
+        }
+        let active = status_line_for(&snapshot, 64);
+        assert!(active.contains("[2:logs"), "{active}");
+        assert!(active.contains("[2:logs-build"), "{active}");
+        assert!(text_width(&active) <= 64, "{active}");
+        let tight = status_line_for(&snapshot, 36);
+        assert!(tight.contains("[2:logs"), "active long tab lost: {tight}");
+        assert!(text_width(&tight) <= 36, "{tight}");
+
+        // Many windows: default limit keeps active visible and summarizes the
+        // overflow with +N counts instead of silently dropping tabs.
+        snapshot.windows = (1..=12)
+            .map(|index| WindowSummary {
+                id: format!("w{index}"),
+                index,
+                name: format!("project-{index}"),
+                active: index == 10,
+                panes: 1,
+                running: usize::from(index == 10),
+            })
+            .collect();
+        let many_wide = status_line_for(&snapshot, 180);
+        assert!(many_wide.contains("[10:project-10*]"), "{many_wide}");
+        assert!(many_wide.contains('+'), "{many_wide}");
+        assert!(text_width(&many_wide) <= 180, "{many_wide}");
+        for cols in [100u16, 60, 36, 24] {
+            let line = status_line_for(&snapshot, cols);
+            assert!(text_width(&line) <= usize::from(cols), "{cols}: {line:?}");
+            assert!(
+                line.contains("project-10"),
+                "active hidden at {cols}: {line:?}"
+            );
+        }
+    }
+
     #[test]
     fn visual_selection_highlights_selected_pane_in_secondary_color() {
         let snapshot = sample_snapshot();
@@ -3173,7 +3627,7 @@ mod tests {
         let help = HelpOverlay::new();
         let now = std::time::Instant::now();
         let mut workspace = WorkspaceUi::new();
-        workspace.begin_leader(now, std::time::Duration::from_millis(1500));
+        workspace.begin_leader(now);
         let keymap = Keymap::default();
         let outcome =
             workspace.handle_leader_key(&key(KeyCode::Char('v')), Some(&snapshot), &keymap, now);
@@ -3202,7 +3656,7 @@ mod tests {
         assert!(selected_border.style.attrs & ATTR_BOLD != 0);
         let status = frame.canvas.to_plain_trimmed();
         assert!(status.contains("VISUAL"), "{status}");
-        assert!(status.contains("h/j/k/l"), "{status}");
+        assert!(status.contains("hjkl/Tab"), "{status}");
     }
 
     #[test]
@@ -3266,7 +3720,7 @@ mod tests {
 
         // Command bar and error feedback.
         let mut workspace = WorkspaceUi::new();
-        workspace.begin_leader(now, keymap.timeout);
+        workspace.begin_leader(now);
         workspace.handle_leader_key(&key(KeyCode::Char(':')), Some(&snapshot), &keymap, now);
         for ch in "bogus".chars() {
             workspace.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
@@ -3293,7 +3747,7 @@ mod tests {
 
         // Copy/scrollback overlay.
         let mut workspace = WorkspaceUi::new();
-        workspace.begin_leader(now, keymap.timeout);
+        workspace.begin_leader(now);
         let outcome =
             workspace.handle_leader_key(&key(KeyCode::Char('[')), Some(&snapshot), &keymap, now);
         assert!(matches!(outcome, WorkspaceOutcome::CapturePane { .. }));
@@ -3311,7 +3765,7 @@ mod tests {
 
         // Flash toast and leader mode.
         let mut workspace = WorkspaceUi::new();
-        workspace.begin_leader(now, keymap.timeout);
+        workspace.begin_leader(now);
         let mode = effective_mode(&help, &manager, &workspace);
         assert_eq!(mode, InteractionMode::Leader);
         let plain =

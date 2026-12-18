@@ -23,8 +23,10 @@ lugterm window select next -t dev
 Inside the TUI:
 
 - Leader `c` creates a new window.
-- Leader `n` / `p` selects the next / previous window.
+- Leader `n` / `p` selects the next / previous window; `b` returns to the previously active window.
 - Leader `1`–`9` selects a window by index.
+- Leader `<` / `>` moves the active window left / right in the window order.
+- Leader `t` renames the active window; leader `&` closes it after confirmation.
 - Leader `w` opens the Window Select overlay.
 
 ## Window list in the status bar
@@ -38,8 +40,11 @@ The status bar includes a live window list by default:
 - Active window: wrapped in `[brackets]` with primary emphasis.
 - Running activity: configured marker (`*` by default) when the window contains
   a pane with running activity.
-- Overflow: at most `status.max-windows` entries are shown (default 4); the
+- Overflow: at most `status.max-windows` entries are shown (default 8); the
   active window stays visible and hidden counts appear as `+N`.
+- In tight space, right-hand status badges drop before window tabs; long
+  inactive names are ellipsized while the active window keeps its full name
+  whenever possible.
 - `status.compact #true` shows indices only.
 
 The list updates from authoritative server snapshots, so external CLI changes
@@ -59,8 +64,11 @@ Window names cannot be numeric-only, contain control characters, `:` or `.`, or
 start with `@` or `%`.
 
 In Window Select (`leader w`), `[` / `]` reorder and `m` prompts for a
-destination session. The Manager supports selection, rename, close, reorder,
-and open/create workflows from its Windows section.
+destination session. In normal mode, leader `<` / `>` shifts the active window
+left/right and `t` opens the rename prompt. The Manager supports selection,
+rename, close, reorder, and open/create workflows from its Windows section.
+
+Window indices are always contiguous `1..=N` after close, reorder, and move.
 
 ## Close
 
@@ -70,7 +78,9 @@ lugterm window close -t dev --yes
 ```
 
 Closing a window terminates its pane processes. Closing the last window closes
-its session. The Window Select overlay requires confirmation (`x`, then `y`).
+its session. Leader `&` and the Window Select overlay require confirmation
+(`y`/`Enter` confirm, `n`/`Esc` cancel). Closing the active window selects the
+next window (or the previous one if it was last).
 
 ## Window CLI summary
 

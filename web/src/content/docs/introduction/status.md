@@ -19,7 +19,7 @@ This page summarizes the practical support picture.
 |---|---|---|
 | Core multiplexer runtime | Stable for source builds | Sessions, windows, panes, PTYs, IPC server/client, cleanup |
 | CLI | Stable for source builds | Nested help, aliases, JSON output, completions, `doctor` |
-| TUI and workspace modes | Stable for source builds | Cards, status bar, window list, leader feedback, selectors, copy, visual, resize, command, Manager, help |
+| TUI and workspace modes | Stable for source builds | Cards, adaptive status bar, window list, leader feedback without timeouts, selectors, copy, visual swap/move, directional resize, command, Manager, help |
 | Configuration | Stable for source builds | Strict KDL v2, validation with locations, live reload of UI/keymap policy |
 | Hooks and buffers | Stable for source builds | Config/runtime hooks, named text buffers, groups |
 | Session export/import | Stable for source builds | JSON topology export/import; spawns fresh processes on import |
@@ -27,7 +27,7 @@ This page summarizes the practical support picture.
 | Floating panes | Planned | Not available in this release |
 | Plugins | Planned | `lugterm-sdk` foundation exists; no host runtime yet |
 | Automatic session resurrection | Planned | Use export/import or keep the server running |
-| Configurable non-prefix modal keys | Planned | Leader-prefix actions and timeout are configurable now |
+| Configurable non-prefix modal keys | Planned | 34 leader-prefix actions are configurable; no keybinding timeout |
 
 ## Platform support
 
@@ -53,8 +53,9 @@ Notes:
 
 - No mouse support, which-key, command palette, or plugin interaction UI.
 - Floating panes and declarative KDL layout files are not implemented.
-- Only leader-prefix action keys and timeout are configurable; keys inside
+- Only the 34 leader-prefix action keys are configurable; keys inside
   selectors, copy/visual/resize/command modes, Manager, and help are fixed.
+  Legacy `timeout-ms` is accepted but ignored; leader state never times out.
 - Copy mode has no regex search or system clipboard integration; copied lines go
   to the server buffer named `copy`.
 - Status information format templates and refresh intervals are not

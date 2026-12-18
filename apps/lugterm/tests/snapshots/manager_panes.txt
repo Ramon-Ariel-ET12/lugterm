@@ -25,4 +25,4 @@
 │                                           ││                                           │
 │                                           ││                                           │
 ╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- MANAGER │ development │ [1:editor*] 2:logs             1 running │ 2 panes │ ● connected
+MANAGER │ development │ [1:editor*] 2:logs               1 running │ 2 panes │ ● connected

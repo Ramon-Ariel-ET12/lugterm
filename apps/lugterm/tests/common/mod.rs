@@ -9,6 +9,12 @@ use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_lugterm");
 
+/// Binary under test. Defaults to Cargo's debug binary; set `LUGTERM_TEST_BIN`
+/// to validate a Release build through the same integration harness.
+pub fn binary_path() -> String {
+    std::env::var("LUGTERM_TEST_BIN").unwrap_or_else(|_| BIN.to_owned())
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct TestEnv {
@@ -30,7 +36,7 @@ impl TestEnv {
     }
 
     pub fn base_command(&self) -> Command {
-        let mut command = Command::new(BIN);
+        let mut command = Command::new(binary_path());
         command
             .env_clear()
             .env("HOME", &self.root)
@@ -75,7 +81,7 @@ impl TestEnv {
     }
 
     pub fn run_with_config(&self, config: Option<&Path>, args: &[&str]) -> Output {
-        let mut command = Command::new(BIN);
+        let mut command = Command::new(binary_path());
         command
             .env_clear()
             .env("HOME", &self.root)

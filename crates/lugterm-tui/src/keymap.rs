@@ -1,7 +1,5 @@
 //! Runtime keymap for configurable leader-prefix actions.
 
-use std::time::Duration;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use lugterm_config::{KeybindingsConfig, UiConfig};
@@ -21,6 +19,16 @@ pub enum PrefixAction {
     NextWindow,
     /// Select the previous window.
     PreviousWindow,
+    /// Return to the previously active window.
+    LastWindow,
+    /// Close the active window.
+    CloseWindow,
+    /// Rename the active window.
+    RenameWindow,
+    /// Move the active window one position left.
+    MoveWindowLeft,
+    /// Move the active window one position right.
+    MoveWindowRight,
     /// Split right.
     SplitRight,
     /// Split down.
@@ -35,8 +43,20 @@ pub enum PrefixAction {
     FocusRight,
     /// Focus next pane.
     NextPane,
+    /// Focus previous pane.
+    PreviousPane,
     /// Focus last focused pane.
     LastPane,
+    /// Move the active pane to another window.
+    MovePane,
+    /// Grow the active pane toward the left.
+    GrowLeft,
+    /// Grow the active pane downward.
+    GrowDown,
+    /// Grow the active pane upward.
+    GrowUp,
+    /// Grow the active pane toward the right.
+    GrowRight,
     /// Close active pane.
     ClosePane,
     /// Toggle zoom on active pane.
@@ -61,8 +81,6 @@ pub enum PrefixAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     bindings: Vec<(PrefixAction, char)>,
-    /// Leader sequence timeout.
-    pub timeout: Duration,
 }
 
 impl Keymap {
@@ -81,6 +99,11 @@ impl Keymap {
                 (PrefixAction::NewWindow, config.new_window),
                 (PrefixAction::NextWindow, config.next_window),
                 (PrefixAction::PreviousWindow, config.previous_window),
+                (PrefixAction::LastWindow, config.last_window),
+                (PrefixAction::CloseWindow, config.close_window),
+                (PrefixAction::RenameWindow, config.rename_window),
+                (PrefixAction::MoveWindowLeft, config.move_window_left),
+                (PrefixAction::MoveWindowRight, config.move_window_right),
                 (PrefixAction::SplitRight, config.split_right),
                 (PrefixAction::SplitDown, config.split_down),
                 (PrefixAction::FocusLeft, config.focus_left),
@@ -88,7 +111,13 @@ impl Keymap {
                 (PrefixAction::FocusUp, config.focus_up),
                 (PrefixAction::FocusRight, config.focus_right),
                 (PrefixAction::NextPane, config.next_pane),
+                (PrefixAction::PreviousPane, config.previous_pane),
                 (PrefixAction::LastPane, config.last_pane),
+                (PrefixAction::MovePane, config.move_pane),
+                (PrefixAction::GrowLeft, config.grow_left),
+                (PrefixAction::GrowDown, config.grow_down),
+                (PrefixAction::GrowUp, config.grow_up),
+                (PrefixAction::GrowRight, config.grow_right),
                 (PrefixAction::ClosePane, config.close_pane),
                 (PrefixAction::ZoomPane, config.zoom_pane),
                 (PrefixAction::WindowSelect, config.window_select),
@@ -99,12 +128,12 @@ impl Keymap {
                 (PrefixAction::Command, config.command),
                 (PrefixAction::Search, config.search),
             ],
-            timeout: Duration::from_millis(u64::from(config.timeout_ms)),
         }
     }
 
     /// Resolves a key event to a prefix action. Shift is allowed for symbols
-    /// such as `?` and `%`; Ctrl/Alt-modified keys are not prefix bindings.
+    /// such as `?` and uppercase action keys; Ctrl/Alt-modified keys are not
+    /// prefix bindings.
     pub fn resolve(&self, key: &KeyEvent) -> Option<PrefixAction> {
         if key
             .modifiers
@@ -173,13 +202,17 @@ mod tests {
         let before = keys.len();
         keys.dedup();
         assert_eq!(before, keys.len());
+        assert_eq!(before, 34);
         let keymap = Keymap::from_config(&config);
         assert_eq!(keymap.key_for(PrefixAction::Manager), 'm');
         assert_eq!(keymap.key_for(PrefixAction::Help), '?');
         assert_eq!(keymap.key_for(PrefixAction::Command), ':');
         assert_eq!(keymap.key_for(PrefixAction::Copy), '[');
         assert_eq!(keymap.key_for(PrefixAction::Visual), 'v');
-        assert_eq!(keymap.timeout, Duration::from_millis(1500));
+        assert_eq!(keymap.key_for(PrefixAction::LastWindow), 'b');
+        assert_eq!(keymap.key_for(PrefixAction::MoveWindowLeft), '<');
+        assert_eq!(keymap.key_for(PrefixAction::GrowRight), 'L');
+        assert_eq!(keymap.bindings().len(), 34);
     }
 
     #[test]
@@ -201,6 +234,48 @@ mod tests {
         assert_eq!(
             keymap.resolve(&KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL)),
             None
+        );
+    }
+
+    #[test]
+    fn every_default_binding_resolves_to_its_action() {
+        let keymap = Keymap::default();
+        let bindings = keymap.bindings().to_vec();
+        assert_eq!(bindings.len(), 34);
+        for (action, ch) in bindings {
+            let modifiers = if ch.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            let event = KeyEvent::new(KeyCode::Char(ch), modifiers);
+            assert_eq!(
+                keymap.resolve(&event),
+                Some(action),
+                "binding {ch:?} did not resolve to {action:?}"
+            );
+            assert_eq!(keymap.key_for(action), ch);
+        }
+    }
+
+    #[test]
+    fn shifted_directional_actions_resolve_distinctly() {
+        let keymap = Keymap::default();
+        assert_eq!(
+            keymap.resolve(&KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
+            Some(PrefixAction::FocusRight)
+        );
+        assert_eq!(
+            keymap.resolve(&KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT)),
+            Some(PrefixAction::GrowRight)
+        );
+        assert_eq!(
+            keymap.resolve(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)),
+            Some(PrefixAction::NextPane)
+        );
+        assert_eq!(
+            keymap.resolve(&KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT)),
+            Some(PrefixAction::PreviousPane)
         );
     }
 }

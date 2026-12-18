@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{BIN, TestEnv, assert_success, stderr, stdout};
+use common::{TestEnv, assert_success, binary_path, stderr, stdout};
 use nix028::sys::termios::Termios;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use unicode_width::UnicodeWidthChar;
@@ -43,7 +43,7 @@ impl AttachPty {
                 pixel_height: 0,
             })
             .expect("openpty");
-        let mut builder = CommandBuilder::new(BIN);
+        let mut builder = CommandBuilder::new(binary_path());
         builder.arg("--socket");
         builder.arg(env.socket.to_str().unwrap());
         for arg in args {
@@ -1594,7 +1594,8 @@ fn status_window_list_navigates_and_reflects_external_changes() {
         pty.current_screen()
     );
 
-    // Overflow: default max-windows is 4, active window stays visible with +N.
+    // With the widened default tab budget, five short-named windows fit
+    // without hiding useful tabs or truncating names.
     for name in ["w4", "w5"] {
         let output = env.run(&["window", "new", name, "-t", "dev"]);
         assert_success(&output, &format!("window new {name}"));
@@ -1603,9 +1604,9 @@ fn status_window_list_navigates_and_reflects_external_changes() {
         env.wait_until(10000, || {
             let screen = pty.current_screen();
             let status = screen.lines().last().unwrap_or_default();
-            status.contains("+1") && status.contains("[5:w5]")
+            status.contains("[5:w5]") && status.contains("1:editors")
         }),
-        "window list overflow not handled: {}",
+        "window list did not reflect all tabs: {}",
         pty.current_screen()
     );
 
@@ -1631,7 +1632,7 @@ fn status_window_list_navigates_and_reflects_external_changes() {
 }
 
 #[test]
-fn leader_mode_feedback_invalid_timeout_and_valid_actions() {
+fn leader_mode_feedback_no_timeout_escape_and_valid_actions() {
     let env = TestEnv::new("tui-leader");
     let config = env.root.join("leader.kdl");
     fs::write(
@@ -1665,16 +1666,31 @@ fn leader_mode_feedback_invalid_timeout_and_valid_actions() {
         pty.current_screen()
     );
 
+    // No keybinding timeout: even longer than the legacy 300ms config value,
+    // the leader stays pending until an explicit Escape cancels it.
+    thread::sleep(Duration::from_millis(700));
+    let pending = pty.current_screen();
+    assert!(pending.contains("LEADER"), "leader timed out: {pending}");
+    assert!(
+        pending.contains("waiting for key"),
+        "leader hint disappeared: {pending}"
+    );
+    pty.write(b"\x1b");
+    assert!(
+        pty.wait_screen("Leader cancelled", Duration::from_secs(10)),
+        "Escape did not cancel leader: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+
     // Invalid sequence recovers to NORMAL and is not forwarded to the shell.
+    pty.write(b"\x1b ");
+    assert!(pty.wait_screen("LEADER", Duration::from_secs(10)));
     pty.write(b"Z");
     assert!(
         pty.wait_screen("Unknown leader key", Duration::from_secs(10)),
         "invalid leader feedback missing: {}",
         pty.current_screen()
-    );
-    assert!(
-        pty.wait_screen_absent("LEADER:", Duration::from_secs(10))
-            || pty.wait_screen("NORMAL", Duration::from_secs(5))
     );
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
     assert!(
@@ -1698,17 +1714,6 @@ fn leader_mode_feedback_invalid_timeout_and_valid_actions() {
     );
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
 
-    // Unfinished leader sequence expires with visible feedback.
-    pty.write(b"\x1b ");
-    assert!(pty.wait_screen("LEADER", Duration::from_secs(10)));
-    assert!(
-        pty.wait_screen("timed out", Duration::from_secs(10)),
-        "timeout feedback missing: {}",
-        pty.current_screen()
-    );
-    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
-    assert!(!pty.output_string().contains("panicked"));
-
     // Pressing the leader again cancels a pending sequence.
     pty.write(b"\x1b ");
     assert!(pty.wait_screen("LEADER", Duration::from_secs(10)));
@@ -1719,6 +1724,7 @@ fn leader_mode_feedback_invalid_timeout_and_valid_actions() {
         pty.current_screen()
     );
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(!pty.output_string().contains("panicked"));
 
     // Configurable leader binding: manager is bound to 'g' in this config.
     pty.write(b"\x1b g");

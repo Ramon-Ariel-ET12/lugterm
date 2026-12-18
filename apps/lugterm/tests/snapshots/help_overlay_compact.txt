@@ -7,6 +7,6 @@
 │Alt+Space  :              Enter c…│
 │Alt+Space  /              Search …│
 │Alt+Space  s              Select …│
-│↑↓ Scroll  Esc Close        1-6/45│
+│↑↓ Scroll  Esc Close        1-6/50│
 ╰──────────────────────────────────╯
- HELP │ development
+HELP │ [1:editor*] 2:logs

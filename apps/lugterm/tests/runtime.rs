@@ -13,7 +13,7 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use common::{BIN, TestEnv, assert_success, stderr, stdout};
+use common::{TestEnv, assert_success, binary_path, stderr, stdout};
 
 fn process_alive(pid: u32) -> bool {
     match kill(Pid::from_raw(pid as i32), None) {
@@ -45,7 +45,7 @@ impl AttachPty {
                 pixel_height: 0,
             })
             .expect("openpty");
-        let mut builder = CommandBuilder::new(BIN);
+        let mut builder = CommandBuilder::new(binary_path());
         builder.args(["--socket", env.socket.to_str().unwrap(), "attach", session]);
         builder.env("HOME", &env.root);
         builder.env("SHELL", "/bin/sh");

@@ -28,6 +28,21 @@ pub struct KeybindingsConfig {
     /// Select the previous window.
     #[serde(rename = "previous-window")]
     pub previous_window: char,
+    /// Return to the previously active window.
+    #[serde(rename = "last-window")]
+    pub last_window: char,
+    /// Close the active window.
+    #[serde(rename = "close-window")]
+    pub close_window: char,
+    /// Rename the active window.
+    #[serde(rename = "rename-window")]
+    pub rename_window: char,
+    /// Move the active window one position left in the window order.
+    #[serde(rename = "move-window-left")]
+    pub move_window_left: char,
+    /// Move the active window one position right in the window order.
+    #[serde(rename = "move-window-right")]
+    pub move_window_right: char,
     /// Split the active pane to the right.
     #[serde(rename = "split-right")]
     pub split_right: char,
@@ -49,9 +64,27 @@ pub struct KeybindingsConfig {
     /// Focus the next pane.
     #[serde(rename = "next-pane")]
     pub next_pane: char,
+    /// Focus the previous pane.
+    #[serde(rename = "previous-pane")]
+    pub previous_pane: char,
     /// Focus the last focused pane.
     #[serde(rename = "last-pane")]
     pub last_pane: char,
+    /// Move the active pane to another window.
+    #[serde(rename = "move-pane")]
+    pub move_pane: char,
+    /// Grow the active pane toward the left.
+    #[serde(rename = "grow-left")]
+    pub grow_left: char,
+    /// Grow the active pane downward.
+    #[serde(rename = "grow-down")]
+    pub grow_down: char,
+    /// Grow the active pane upward.
+    #[serde(rename = "grow-up")]
+    pub grow_up: char,
+    /// Grow the active pane toward the right.
+    #[serde(rename = "grow-right")]
+    pub grow_right: char,
     /// Close the active pane.
     #[serde(rename = "close-pane")]
     pub close_pane: char,
@@ -75,9 +108,6 @@ pub struct KeybindingsConfig {
     pub command: char,
     /// Open manager search.
     pub search: char,
-    /// Leader sequence timeout in milliseconds.
-    #[serde(rename = "timeout-ms")]
-    pub timeout_ms: u16,
 }
 
 impl Default for KeybindingsConfig {
@@ -89,6 +119,11 @@ impl Default for KeybindingsConfig {
             new_window: 'c',
             next_window: 'n',
             previous_window: 'p',
+            last_window: 'b',
+            close_window: '&',
+            rename_window: 't',
+            move_window_left: '<',
+            move_window_right: '>',
             split_right: '%',
             split_down: '"',
             focus_left: 'h',
@@ -96,7 +131,13 @@ impl Default for KeybindingsConfig {
             focus_up: 'k',
             focus_right: 'l',
             next_pane: 'o',
+            previous_pane: 'O',
             last_pane: ';',
+            move_pane: 'M',
+            grow_left: 'H',
+            grow_down: 'J',
+            grow_up: 'K',
+            grow_right: 'L',
             close_pane: 'x',
             zoom_pane: 'z',
             window_select: 'w',
@@ -106,14 +147,13 @@ impl Default for KeybindingsConfig {
             copy: '[',
             command: ':',
             search: '/',
-            timeout_ms: 1500,
         }
     }
 }
 
 impl KeybindingsConfig {
-    /// All key actions in stable order (excluding timeout).
-    pub fn actions(&self) -> [(&'static str, char); 23] {
+    /// All key actions in stable order.
+    pub fn actions(&self) -> [(&'static str, char); 34] {
         [
             ("manager", self.manager),
             ("help", self.help),
@@ -121,6 +161,11 @@ impl KeybindingsConfig {
             ("new-window", self.new_window),
             ("next-window", self.next_window),
             ("previous-window", self.previous_window),
+            ("last-window", self.last_window),
+            ("close-window", self.close_window),
+            ("rename-window", self.rename_window),
+            ("move-window-left", self.move_window_left),
+            ("move-window-right", self.move_window_right),
             ("split-right", self.split_right),
             ("split-down", self.split_down),
             ("focus-left", self.focus_left),
@@ -128,7 +173,13 @@ impl KeybindingsConfig {
             ("focus-up", self.focus_up),
             ("focus-right", self.focus_right),
             ("next-pane", self.next_pane),
+            ("previous-pane", self.previous_pane),
             ("last-pane", self.last_pane),
+            ("move-pane", self.move_pane),
+            ("grow-left", self.grow_left),
+            ("grow-down", self.grow_down),
+            ("grow-up", self.grow_up),
+            ("grow-right", self.grow_right),
             ("close-pane", self.close_pane),
             ("zoom-pane", self.zoom_pane),
             ("window-select", self.window_select),
@@ -143,14 +194,10 @@ impl KeybindingsConfig {
 
     /// Looks up a keybinding value by its configuration name.
     pub fn get_value(&self, key: &str) -> Option<String> {
-        match key {
-            "timeout-ms" => Some(self.timeout_ms.to_string()),
-            other => self
-                .actions()
-                .into_iter()
-                .find(|(name, _)| *name == other)
-                .map(|(_, ch)| ch.to_string()),
-        }
+        self.actions()
+            .into_iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, ch)| ch.to_string())
     }
 
     /// Renders the keybindings block for `config show`.
@@ -160,7 +207,6 @@ impl KeybindingsConfig {
         for (name, ch) in self.actions() {
             out.push_str(&format!("        {name} \"{}\"\n", escape(&ch.to_string())));
         }
-        out.push_str(&format!("        timeout-ms {}\n", self.timeout_ms));
         out.push_str("    }\n");
         out
     }
@@ -184,8 +230,9 @@ pub(crate) fn parse_keybindings(
         see_once(&mut seen, text, path, child)?;
         no_children(text, path, child)?;
         if name == "timeout-ms" {
-            let value = integer_argument(text, path, child, "timeout-ms", 200, 10_000)?;
-            config.timeout_ms = u16::try_from(value).unwrap_or(1500);
+            // Accepted for compatibility with pre-0.2 configuration files. Leader
+            // sequences no longer time out; the value is validated and ignored.
+            let _ = integer_argument(text, path, child, "timeout-ms", 0, 60_000)?;
             continue;
         }
         if !config.actions().iter().any(|(action, _)| *action == name) {
@@ -230,6 +277,11 @@ pub(crate) fn parse_keybindings(
             "new-window" => config.new_window = ch,
             "next-window" => config.next_window = ch,
             "previous-window" => config.previous_window = ch,
+            "last-window" => config.last_window = ch,
+            "close-window" => config.close_window = ch,
+            "rename-window" => config.rename_window = ch,
+            "move-window-left" => config.move_window_left = ch,
+            "move-window-right" => config.move_window_right = ch,
             "split-right" => config.split_right = ch,
             "split-down" => config.split_down = ch,
             "focus-left" => config.focus_left = ch,
@@ -237,7 +289,13 @@ pub(crate) fn parse_keybindings(
             "focus-up" => config.focus_up = ch,
             "focus-right" => config.focus_right = ch,
             "next-pane" => config.next_pane = ch,
+            "previous-pane" => config.previous_pane = ch,
             "last-pane" => config.last_pane = ch,
+            "move-pane" => config.move_pane = ch,
+            "grow-left" => config.grow_left = ch,
+            "grow-down" => config.grow_down = ch,
+            "grow-up" => config.grow_up = ch,
+            "grow-right" => config.grow_right = ch,
             "close-pane" => config.close_pane = ch,
             "zoom-pane" => config.zoom_pane = ch,
             "window-select" => config.window_select = ch,

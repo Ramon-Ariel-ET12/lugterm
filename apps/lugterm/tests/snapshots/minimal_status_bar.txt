@@ -21,4 +21,4 @@
 
 
 
- NORMAL │ development                                     2 panes │ ● connected
+NORMAL │ development                                       2 panes │ ● connected

@@ -8,19 +8,19 @@ is used.
 
 ### Unit tests (inside `crates/*` and `apps/lugterm/src`)
 
-Current tree: **164 unit tests** across packages:
+Current tree: **181 unit tests** across packages:
 
 | Package | Count | Focus |
 |---|---:|---|
 | `lugterm-terminal` | 8 | VT parsing, cursor/erase/scroll, scrollback, alt screen, SGR/ANSI rendering, DSR response, modes/title, resize |
-| `lugterm-layout` | 6 | Splits, geometry, focus navigation, resize/swap/remove, size parsing |
+| `lugterm-layout` | 8 | Splits, geometry, directional nested resize, minimum-cell clamps, geometry tiling invariants, focus navigation, swap/remove, size parsing |
 | `lugterm-config` | 21 | Strict KDL parsing/validation, UI/theme/status/manager/activity, keybindings/conflicts, get/show round-trips, default transparent theme |
 | `lugterm-protocol` | 2 | Request/response serialization round trips |
-| `lugterm-engine` | 17 | Sessions/windows/panes, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules, shell-descendant process-group inspection |
+| `lugterm-engine` | 22 | Sessions/windows/panes, window selection/reorder/relative shift/contiguous close renumbering, directional resize/swap/move-same-and-cross-window with process/pane identity, seeded 250-step invariant stress, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules, shell-descendant process-group inspection |
 | `lugterm-runtime` | 3 | IPC framing round trip/limits, socket path override |
-| `lugterm-tui` | 69 | Canvas/ANSI/theme fallback/transparency, renderer headers/window list/overlays/compact layouts, keymap, manager navigation/search/prompts/confirm/recovery, workspace modes (leader, selectors, commands, visual, copy, resize), help |
+| `lugterm-tui` | 78 | Canvas/ANSI/theme fallback/transparency, renderer headers/status allocation/window tabs at widths/overlays/compact layouts, 34-action keymap resolution, manager navigation/search/prompts/confirm/recovery, workspace modes (no-timeout leader, selectors, commands, visual swap/move/cancel/resize-snapshot safety, copy, directional resize, active-confirm snapshot refresh), help coverage |
 | `lugterm-sdk` | 19 | API version compatibility, IDs, capabilities, metadata, errors |
-| `apps/lugterm` | 19 | App error/exit/JSON rendering, doctor checks, logging filters |
+| `apps/lugterm` | 20 | App error/exit/JSON rendering, doctor checks, logging filters, leader parsing, normal key escape/control/arrow encoding |
 
 Unit tests avoid implementation-only assertions where possible: they exercise
 state transitions, rendered output invariants, parsing diagnostics, and protocol
@@ -28,7 +28,7 @@ shapes.
 
 ### Integration tests (`apps/lugterm/tests`)
 
-Current tree: **66 integration tests** (Unix-gated where noted):
+Current tree: **73 integration tests** (Unix-gated where noted):
 
 - `cli.rs` (12): no-arg help/exit 0, `--help`/`-h`, nested help, alias help
   equivalence, Clap usage and JSON errors, global option placement (Unix),
@@ -49,9 +49,9 @@ Current tree: **66 integration tests** (Unix-gated where noted):
   rapid interaction/external mutation stress, process exit while open, long/
   Unicode names in small terminals, help overlay focus ownership, attached
   session closure, `connect` PTY attach-or-create, window-list navigation/
-  external updates/running marker (Linux), leader feedback/timeout/cancel/custom
-  keymap, transparent vs explicit theme, visual/resize/command/copy/search,
-  session/window selectors, seeded mode/window stress.
+  external updates/running marker (Linux), no-timeout leader feedback/Escape/
+  cancel/custom keymap, transparent vs explicit theme, visual/resize/command/
+  copy/search, session/window selectors, seeded mode/window stress.
 - `snapshots.rs` (22): deterministic plain-text renderer snapshots stored in
   `apps/lugterm/tests/snapshots/*.txt`. Regenerate intentionally with
   `UPDATE_SNAPSHOTS=1 cargo test -p lugterm --test snapshots`.
@@ -59,6 +59,17 @@ Current tree: **66 integration tests** (Unix-gated where noted):
   an installed `tmux` (isolated `TMUX_TMPDIR`, unique `-L`, `-f /dev/null`,
   base indices set to 1). Skips cleanly when tmux is absent. Production code
   never invokes tmux.
+- `tmux_tui.rs` (7, `#![cfg(unix)]`): tmux-hosted black-box TUI workflows using
+  `tmux_harness`: starts the real binary inside isolated detached tmux sessions,
+  drives keys with `send-keys`, captures rendered frames with `capture-pane`,
+  resizes with `resize-window`, and cross-checks authoritative CLI state. Covers
+  pane lifecycle/focus/cycle/zoom/confirmed close; visual swap/move/cancel with
+  live-process PID checks; direct and resize-mode directional/nested resizing
+  plus terminal resize; window direct navigation/last/rename/relative reorder/
+  confirmed close/selector/pane move; no-timeout leader persistence, Escape
+  cancellation for every modal mode, invalid input isolation, and rapid key
+  sequences; statusline widths/long/Unicode/many windows; and mixed keyboard/
+  mode/resize/external-mutation stress. Skips cleanly when tmux is unavailable.
 
 ### Test harness isolation
 
@@ -71,7 +82,8 @@ compiled binary in a real PTY, capture output, and restore/verify termios state.
 
 ## Platform gating
 
-- `runtime.rs`, `tui.rs`, `tmux_compare.rs` are Unix-only (`#![cfg(unix)]`).
+- `runtime.rs`, `tui.rs`, `tmux_compare.rs`, and `tmux_tui.rs` are Unix-only
+  (`#![cfg(unix)]`); tmux-based suites additionally skip when tmux is absent.
 - CLI tests requiring a real server are `#[cfg(unix)]`; help/config/doctor/
   completion tests run everywhere.
 - Activity assertions requiring Linux `/proc` foreground detection are guarded
@@ -94,9 +106,13 @@ compiled binary in a real PTY, capture output, and restore/verify termios state.
   status, stdout/stderr, and JSON shape. Mark Unix-only tests explicitly.
 - Runtime/IPC/PTY: add to `runtime.rs` using `TestEnv` and real PTYs; verify
   cleanup and explicit timeouts (`wait_until`).
-- TUI/input modes: add to `tui.rs` with `AttachPty` and virtual screen; test
-  focus ownership, key routing, resize, and interaction with external CLI
-  mutations. Prefer event-based waits over fixed sleeps.
+- TUI/input modes: add to `tui.rs` with `AttachPty` and virtual screen or to
+  `tmux_tui.rs` for rendered-terminal workflows via isolated tmux; test focus
+  ownership, key routing, cancellation, resize, and interaction with external
+  CLI mutations. Prefer event-based waits over fixed sleeps.
+- Release validation: run `scripts/validate-release-tui.sh` after any Release
+  build; it stops/restarts an isolated server, verifies its PID/executable, and
+  runs the TUI suites with `LUGTERM_TEST_BIN`.
 - Deterministic layouts: add snapshot test/fixture and regenerate snapshots.
 - Stress/concurrency: use seeded loops with external CLI mutations and resize
   events; keep runtime bounded (<10 s) and deterministic.

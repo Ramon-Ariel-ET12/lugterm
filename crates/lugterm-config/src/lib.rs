@@ -634,7 +634,7 @@ mod tests {
                     window-select "WIN"
                 }
                 keybindings {
-                    manager "M"
+                    manager "G"
                     timeout-ms 600
                 }
             }
@@ -651,16 +651,12 @@ mod tests {
         assert_eq!(config.ui.modes.resize, "RSZ");
         assert_eq!(config.ui.modes.session_select, "SESS");
         assert_eq!(config.ui.modes.window_select, "WIN");
-        assert_eq!(config.ui.keybindings.manager, 'M');
-        assert_eq!(config.ui.keybindings.timeout_ms, 600);
+        assert_eq!(config.ui.keybindings.manager, 'G');
         assert_eq!(
             config.ui.get_value("keybindings.manager"),
-            Some("M".to_owned())
+            Some("G".to_owned())
         );
-        assert_eq!(
-            config.ui.get_value("keybindings.timeout-ms"),
-            Some("600".to_owned())
-        );
+        assert_eq!(config.ui.get_value("keybindings.timeout-ms"), None);
         assert_eq!(
             config.ui.get_value("status.max-windows"),
             Some("6".to_owned())
@@ -680,7 +676,8 @@ mod tests {
         assert!(parse("ui { keybindings { manager \"mm\" } }").is_err());
         assert!(parse("ui { keybindings { manager \" \" } }").is_err());
         assert!(parse("ui { keybindings { manager \"\" } }").is_err());
-        assert!(parse("ui { keybindings { timeout-ms 10 } }").is_err());
+        assert!(parse("ui { keybindings { timeout-ms 10 } }").is_ok());
+        assert!(parse("ui { keybindings { timeout-ms 999999 } }").is_err());
         assert!(parse("ui { keybindings { bogus \"k\" } }").is_err());
         assert!(parse("ui { status { max-windows 0 } }").is_err());
         assert!(parse("ui { status { max-windows 99 } }").is_err());

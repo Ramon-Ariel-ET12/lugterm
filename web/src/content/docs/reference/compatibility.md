@@ -37,8 +37,9 @@ ConPTY support are planned.
   additive; removing or renaming nodes is treated as a breaking change and noted
   in release notes.
 - Booleans use `#true`/`#false` (quoted `"true"`/`"false"` accepted).
-- `ui.keybindings` allows overriding leader-prefix actions; duplicate effective
-  bindings are rejected.
+- `ui.keybindings` allows overriding the 34 leader-prefix actions; duplicate
+  effective bindings are rejected. There is no keybinding timeout; legacy
+  `timeout-ms` is accepted and ignored for older configurations.
 
 ## Data formats
 
@@ -56,8 +57,9 @@ ConPTY support are planned.
 
 Lugterm is an independent implementation. It does not wrap, embed, or invoke
 tmux or Zellij at runtime. tmux is optional and used solely as a black-box
-behavioral comparison in isolated test environments when installed. No source
-code from either project is used as a reference.
+behavioral comparison and an isolated terminal test harness (`tmux_tui.rs`,
+`validate-release-tui.sh`) when installed. No source code from either project is
+used as a reference.
 
 ## Current compatibility caveats
 

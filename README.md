@@ -28,9 +28,11 @@ Highlights available now:
 - Card-based TUI with responsive headers, OS-backed activity/agent inspection,
   transparent terminal-default appearance, theme presets/overrides, and a
   live status bar with a navigable window list.
-- Visible leader mode (`Alt+Space` default), configurable leader-prefix keymap,
-  Session/Window selectors, visual pane selection/swap, resize mode, copy mode,
-  command mode, Manager search, help overlay, and the floating Lugterm Manager.
+- Visible leader mode (`Alt+Space` default) with no keybinding timeout and 34
+  configurable leader-prefix actions, direct window/pane navigation and reorder,
+  directional resize, confirmed close, visual selection/swap/move, Session/Window
+  selectors, copy mode, command mode, Manager search, help overlay, and the
+  floating Lugterm Manager.
 - CLI with `connect`/`c` attach-or-create, canonical commands, aliases, nested
   help, JSON output, stable exit codes, shell completions, and `doctor`.
 - Public documentation website in [`web/`](web/) (Astro + Starlight + Bun).
@@ -78,12 +80,16 @@ lugterm server stop --yes
 
 Inside the attach client, <kbd>Alt</kbd>+<kbd>Space</kbd> (`leader "M-space"`)
 is the default leader. Press it to see `LEADER` in the status bar, then:
-`?` help, `m` Lugterm Manager, `d` detach, `c` new window, `n`/`p` next/previous
-window, `1`–`9` select window, `%`/`"` split right/down, `h/j/k/l` focus,
-`x` close pane, `z` zoom, `r` resize mode, `v` visual selection, `[` copy mode,
+`?` help, `m` Lugterm Manager, `d` detach, `c` new window, `n`/`p`/`b`
+next/previous/last window, `1`–`9` select window, `<`/`>` move window,
+`t` rename window, `&` close window, `%`/`"` split right/down, `h/j/k/l` focus,
+`H/J/K/L` grow pane, `o/O/;` cycle panes, `M` move pane, `x` close pane
+(confirm), `z` zoom, `r` resize mode, `v` visual selection, `[` copy mode,
 `:` command mode, `/` Manager search, `s` Session Select, `w` Window Select.
-The status bar lists windows (`[active]` with brackets, `*` running, `+N`
-overflow). By default Lugterm leaves the terminal background transparent.
+Pending leader state has no timeout: press `Esc` to cancel. The status bar lists
+windows (`[active]` with brackets, `*` running, `+N` overflow) and keeps active
+names visible in tight widths. By default Lugterm leaves the terminal background
+transparent.
 
 ## Repository layout
 
@@ -98,6 +104,7 @@ crates/lugterm-engine/  authoritative state machine + activity inspection
 crates/lugterm-runtime/ PTY/process, IPC framing, server, client
 crates/lugterm-tui/     pure presentation: canvas, theme, renderer, Manager, modes
 docs/                   internal engineering documentation
+scripts/                developer validation (validate-release-tui.sh)
 web/                    public documentation website (Astro/Starlight/Bun)
 ```
 

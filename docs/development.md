@@ -7,7 +7,8 @@
 - Git.
 - **Bun 1.4.5** for the public documentation website in `web/` (matches CI;
   `web/package.json` also declares `packageManager`).
-- Optional: `tmux` for black-box comparison tests (skipped when absent).
+- Optional: `tmux` for black-box comparison and tmux-driven TUI tests (skipped
+  when absent), plus `python3` for the Release validation script.
 - Unix-like OS for server/PTY/attach development; Linux is the primary validated
   platform, macOS supported. Windows builds are check-tested and provide local
   commands only.
@@ -49,6 +50,7 @@ cargo test -p lugterm-config
 cargo test -p lugterm-tui
 cargo test -p lugterm --test runtime
 cargo test -p lugterm --test tui
+cargo test -p lugterm --test tmux_tui
 cargo test -p lugterm --test snapshots
 cargo test -p lugterm --test cli
 cargo test -p lugterm-sdk
@@ -57,8 +59,40 @@ cargo test -p lugterm-sdk
 UPDATE_SNAPSHOTS=1 cargo test -p lugterm --test snapshots
 ```
 
-Note: integration tests for the binary use `CARGO_BIN_EXE_lugterm` and therefore
-live in `apps/lugterm/tests/`.
+Note: integration tests for the binary use `CARGO_BIN_EXE_lugterm` by default and
+live in `apps/lugterm/tests/`. Set `LUGTERM_TEST_BIN=/absolute/path/to/lugterm` to
+run the PTY/TUI/tmux harnesses against a Release binary without rebuilding test
+helpers.
+
+## Release validation and tmux harness
+
+After building a Release binary, an already-running server still executes the
+old binary. Use the isolated validation script (never point it at your default
+server):
+
+```sh
+scripts/validate-release-tui.sh
+```
+
+It performs the explicit procedure:
+
+1. `cargo build --release -p lugterm --locked`.
+2. Stop any prior server listening on the dedicated validation socket under
+   `${TMPDIR:-/tmp}/lugterm-release-validation-$(id -u)`, and verify its PID
+   exited.
+3. Start a fresh Release server there with isolated XDG/HOME/socket values.
+4. Verify the server PID and executable path (`/proc/<pid>/exe` on Linux).
+5. Launch a real `tmux`-hosted attach client, drive splits/focus/zoom/visual/
+   window rename/reorder with `send-keys`, check `capture-pane` output and
+   authoritative CLI state, and detach.
+6. Run `LUGTERM_TEST_BIN=target/release/lugterm cargo test -p lugterm --test tui
+   --test tmux_tui --locked`.
+7. Gracefully stop the validation server, verify exit, and clean up.
+
+Repeat the script after every new Release build/fix. The tmux-driven suite
+(`tmux_tui.rs`) uses an isolated `TMUX_TMPDIR`, unique socket name, and
+`-f /dev/null`; it never reads the user's tmux config or touches unrelated
+tmux servers, and skips cleanly when tmux is unavailable.
 
 ## Formatting, lints, and docs
 

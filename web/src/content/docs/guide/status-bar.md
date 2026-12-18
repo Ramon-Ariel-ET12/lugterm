@@ -8,7 +8,7 @@ active mode and a navigable window list on the left, and activity, pane count,
 and connection state on the right.
 
 ```text
-NORMAL │ development │ [1:editor*] 2:logs    1 running │ 2 panes │ ● connected
+NORMAL │ development │ [1:editor*] 2:logs 1 running │ 2 panes │ ● connected
 ```
 
 ## Components
@@ -40,7 +40,7 @@ window-list behavior:
 ui {
     status {
         position "bottom"            // bottom | top | hidden
-        max-windows 4                // 1..=32
+        max-windows 8                // 1..=32; default 8
         compact #false               // index-only window list
         left "mode" "session" "window-list"
         center
@@ -69,20 +69,31 @@ The window list is a functional navigation element:
 - Entries show `index:name`; compact mode shows just `index`.
 - The active window is wrapped in `[brackets]` with primary emphasis.
 - A window with running activity gets the configured marker (`*` by default).
-- At most `max-windows` entries are shown. The active window stays visible while
-  hidden windows collapse into `+N` counts before/after the visible slice.
-- Navigate with leader `n` / `p`, leader `1`–`9`, or the Window Select overlay
-  (`leader w`).
+  If space is extremely tight, the active window's marker is dropped before its
+  name is truncated.
+- At most `max-windows` entries are shown (default 8). The active window always
+  stays visible; omitted windows collapse into `+N` counts before/after the
+  visible slice.
+- Navigate with leader `n` / `p` / `b`, leader `<` / `>`, leader `1`–`9`, or the
+  Window Select overlay (`leader w`).
 - Updates are event-driven from server snapshots: external CLI creation,
   rename, close, reorder, and move operations appear immediately.
 
 ## Responsive behavior
 
 - The bar hides automatically below 20 columns or 3 rows.
-- When horizontal space is tight, right-hand components are dropped first, then
-  center, preserving the mode indicator as long as possible.
-- At narrow widths, the active window and running marker remain visible in the
-  window list rather than blindly clipping the active window out of view.
+- There is no outer left/right margin padding; the bar uses the full width.
+- When horizontal space is tight, right-hand components drop first (from the
+  right), then center components, then non-mode left components. Mode stays
+  visible as long as the bar is shown.
+- Window tabs receive the flexible remainder with a fair baseline share. The
+  active window name is preserved first; long inactive names are truncated with
+  an ellipsis using Unicode display width; overflow is summarized with `+N`.
+  This avoids discarding the whole window list just to keep low-priority badges.
+- At narrow widths, the active window remains represented in the window list
+  rather than blindly clipping it out of view.
+- Unicode window and session names are measured by display cells so layout and
+  truncation do not corrupt wide characters.
 - The attach client advertises rows accounting for status visibility so terminal
   content never draws underneath the status row.
 

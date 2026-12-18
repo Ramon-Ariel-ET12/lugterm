@@ -46,7 +46,8 @@ in sync across the CLI, the status-bar window list, and the UI.
 
 The status bar shows the window list by default, for example
 `[1:editor*] 2:logs`: brackets mark the active window and `*` marks a window
-with a running foreground process.
+with a running foreground process. Window indices stay contiguous after close,
+reorder, and move.
 
 ## Panes
 
@@ -70,8 +71,9 @@ leader "C-a"
 
 Pressing the leader immediately switches the status bar to `LEADER` and shows a
 pending hint. A valid key performs the action; an unknown key shows feedback and
-returns to `NORMAL`; an unfinished sequence expires after the configured timeout.
-Leader sequences are never forwarded to the shell.
+returns to `NORMAL`; `Esc` or pressing the leader again cancels. Pending leader
+state never expires on a timer. Leader sequences are never forwarded to the
+shell.
 
 ## Modes
 

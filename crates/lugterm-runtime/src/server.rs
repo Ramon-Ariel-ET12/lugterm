@@ -500,6 +500,10 @@ impl ServerState {
                     .window_reorder(target.as_deref(), index, before, after);
                 self.finish(result)
             }
+            Request::WindowShift { target, offset } => {
+                let result = self.engine.window_shift(target.as_deref(), offset);
+                self.finish(result)
+            }
             Request::WindowMove {
                 target,
                 to_session,

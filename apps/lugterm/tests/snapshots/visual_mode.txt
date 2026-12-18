@@ -23,6 +23,6 @@
 │                                           ││                                           │
 │                                           ││                                           │
 │                                           ││                                           │
-│                               VISUAL: h/j/k/l move · Enter focus · s swap · Esc cancel │
+│           VISUAL: 1:editor ↔ 2:tests · hjkl/Tab · s swap · Enter · m move · Esc cancel │
 ╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- VISUAL │ development │ [1:editor*] 2:logs              1 running │ 2 panes │ ● connected
+VISUAL │ development │ [1:editor*] 2:logs                1 running │ 2 panes │ ● connected

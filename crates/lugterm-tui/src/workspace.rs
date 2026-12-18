@@ -89,6 +89,11 @@ pub enum PromptKind {
         /// Window target.
         target: String,
     },
+    /// Move a pane to another window.
+    MovePane {
+        /// Pane target.
+        target: String,
+    },
 }
 
 /// Active workspace text prompt.
@@ -113,6 +118,11 @@ pub enum ConfirmKind {
     /// Close a window.
     CloseWindow {
         /// Window target.
+        target: String,
+    },
+    /// Close a pane.
+    ClosePane {
+        /// Pane target.
         target: String,
     },
 }
@@ -168,8 +178,8 @@ pub struct FlashMessage {
     pub kind: NoticeKind,
     /// Message.
     pub text: String,
-    /// Expiration time.
-    pub expires_at: Instant,
+    /// Expiration time. `None` keeps the message visible until replaced.
+    pub expires_at: Option<Instant>,
 }
 
 /// Semantic workspace action mapped onto shared IPC requests by the attach loop.
@@ -254,6 +264,13 @@ pub enum WorkspaceAction {
         /// Move after this window.
         after: Option<String>,
     },
+    /// Shift a window by a relative offset, resolved server-side.
+    ShiftWindow {
+        /// Window/session target.
+        target: String,
+        /// Relative index offset.
+        offset: i32,
+    },
     /// Move a window to another session.
     MoveWindow {
         /// Window target.
@@ -276,6 +293,13 @@ pub enum WorkspaceAction {
     ClosePane {
         /// Pane/session target.
         target: String,
+    },
+    /// Move a pane to another window.
+    MovePane {
+        /// Pane target.
+        target: String,
+        /// Destination window target.
+        to_window: String,
     },
     /// Zoom or restore a pane.
     ZoomPane {
@@ -342,7 +366,7 @@ pub enum WorkspaceOutcome {
 /// Workspace mode state.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceUi {
-    leader_started: Option<Instant>,
+    leader_pending: bool,
     selector: Option<Selector>,
     prompt: Option<WorkspacePrompt>,
     confirm: Option<WorkspaceConfirm>,
@@ -423,7 +447,7 @@ impl WorkspaceUi {
                 SelectorKind::Sessions => WorkspaceMode::SessionSelect,
                 SelectorKind::Windows => WorkspaceMode::WindowSelect,
             }
-        } else if self.leader_started.is_some() {
+        } else if self.leader_pending {
             WorkspaceMode::Leader
         } else {
             WorkspaceMode::Normal
@@ -467,7 +491,7 @@ impl WorkspaceUi {
 
     /// Whether the leader is waiting for a key.
     pub const fn leader_pending(&self) -> bool {
-        self.leader_started.is_some()
+        self.leader_pending
     }
 
     /// Current transient message, if any.
@@ -491,7 +515,7 @@ impl WorkspaceUi {
         self.flash = Some(FlashMessage {
             kind,
             text: text.into(),
-            expires_at: now + FLASH_DURATION,
+            expires_at: Some(now + FLASH_DURATION),
         });
     }
 
@@ -500,40 +524,35 @@ impl WorkspaceUi {
         self.flash = None;
     }
 
-    /// Expires leader timeout and flash messages. Returns true when state changed.
-    pub fn expire(&mut self, now: Instant, timeout: Duration) -> bool {
-        let mut changed = false;
-        if let Some(started) = self.leader_started
-            && now.saturating_duration_since(started) >= timeout
-        {
-            self.leader_started = None;
-            self.show_flash(NoticeKind::Error, "Leader sequence timed out", now);
-            changed = true;
-        }
+    /// Expires transient flash messages. Leader state never expires on a timer;
+    /// it waits for a valid key, an explicit Escape, or another leader press.
+    /// Returns true when state changed.
+    pub fn expire(&mut self, now: Instant) -> bool {
         if self
             .flash
             .as_ref()
-            .is_some_and(|flash| now >= flash.expires_at)
+            .and_then(|flash| flash.expires_at)
+            .is_some_and(|expires_at| now >= expires_at)
         {
             self.flash = None;
-            changed = true;
+            return true;
         }
-        changed
+        false
     }
 
-    /// Enters leader-pending mode with immediate visible feedback.
-    pub fn begin_leader(&mut self, now: Instant, timeout: Duration) {
-        self.leader_started = Some(now);
+    /// Enters leader-pending mode with immediate persistent visible feedback.
+    pub fn begin_leader(&mut self, _now: Instant) {
+        self.leader_pending = true;
         self.flash = Some(FlashMessage {
             kind: NoticeKind::Info,
-            text: "LEADER: waiting for key (? for help)".to_owned(),
-            expires_at: now + timeout.max(Duration::from_millis(250)),
+            text: "LEADER: waiting for key (? for help · Esc cancel)".to_owned(),
+            expires_at: None,
         });
     }
 
     /// Cancels a pending leader without forwarding the key.
     pub fn cancel_leader(&mut self, now: Instant) {
-        self.leader_started = None;
+        self.leader_pending = false;
         self.show_flash(NoticeKind::Info, "Leader cancelled", now);
     }
 
@@ -545,14 +564,17 @@ impl WorkspaceUi {
         keymap: &Keymap,
         now: Instant,
     ) -> WorkspaceOutcome {
-        if self.leader_started.is_none() {
+        if !self.leader_pending {
             return WorkspaceOutcome::None;
         }
-        self.leader_started = None;
+        self.leader_pending = false;
         self.clear_flash();
+        if key.code == KeyCode::Esc {
+            self.show_flash(NoticeKind::Info, "Leader cancelled", now);
+            return WorkspaceOutcome::None;
+        }
         if let Some(action) = keymap.resolve(key) {
-            let action = prefix_to_action(action, snapshot);
-            return self.dispatch_action(action, snapshot, now, 0);
+            return self.activate_prefix(action, snapshot, now);
         }
         if let KeyCode::Char(ch) = key.code
             && ('1'..='9').contains(&ch)
@@ -687,6 +709,32 @@ impl WorkspaceUi {
                 selector.selected = len - 1;
             }
         }
+        // Active-target confirmations resolve their target server-side; keep
+        // their message in sync with the latest authoritative snapshot if the
+        // user drove focus changes quickly just before pressing close.
+        if let Some(confirm) = &mut self.confirm {
+            let refreshed = match &confirm.kind {
+                ConfirmKind::ClosePane { target } if target.starts_with('$') => {
+                    active_pane(Some(snapshot))
+                        .map(|pane| format!("Close pane {}: '{}'?", pane.index, pane.title))
+                }
+                ConfirmKind::CloseWindow { target } if target.starts_with('$') => snapshot
+                    .windows
+                    .iter()
+                    .find(|window| window.active)
+                    .or_else(|| snapshot.windows.first())
+                    .map(|window| {
+                        format!(
+                            "Close window {}: '{}' and its panes?",
+                            window.index, window.name
+                        )
+                    }),
+                _ => None,
+            };
+            if let Some(message) = refreshed {
+                confirm.message = message;
+            }
+        }
     }
 
     /// Applies fetched scrollback content to copy mode.
@@ -728,7 +776,7 @@ impl WorkspaceUi {
 
     /// Clears leader/modal state for a local overlay (Manager/Help).
     pub fn reset_for_overlay(&mut self) {
-        self.leader_started = None;
+        self.leader_pending = false;
         self.selector = None;
         self.prompt = None;
         self.confirm = None;
@@ -808,6 +856,17 @@ impl WorkspaceUi {
                     index: None,
                 }
             }
+            PromptKind::MovePane { target } => {
+                if trimmed.is_empty() {
+                    self.prompt = Some(prompt);
+                    self.show_flash(NoticeKind::Error, "Destination window cannot be empty", now);
+                    return WorkspaceOutcome::None;
+                }
+                WorkspaceAction::MovePane {
+                    target,
+                    to_window: raw,
+                }
+            }
         };
         let _ = snapshot;
         self.selector = None;
@@ -835,6 +894,7 @@ impl WorkspaceUi {
                         WorkspaceAction::CloseSession { target }
                     }
                     ConfirmKind::CloseWindow { target } => WorkspaceAction::CloseWindow { target },
+                    ConfirmKind::ClosePane { target } => WorkspaceAction::ClosePane { target },
                 };
                 WorkspaceOutcome::Action(action)
             }
@@ -914,6 +974,14 @@ impl WorkspaceUi {
                 self.move_visual(snapshot, FocusDirection::Right, now);
                 WorkspaceOutcome::None
             }
+            KeyCode::Tab => {
+                self.move_visual(snapshot, FocusDirection::Next, now);
+                WorkspaceOutcome::None
+            }
+            KeyCode::BackTab => {
+                self.move_visual(snapshot, FocusDirection::Prev, now);
+                WorkspaceOutcome::None
+            }
             KeyCode::Enter => {
                 let Some(visual) = self.visual.take() else {
                     return WorkspaceOutcome::None;
@@ -941,6 +1009,29 @@ impl WorkspaceUi {
                     with: pane_ref(&visual.selected),
                 })
             }
+            KeyCode::Char('m') => {
+                let Some(visual) = self.visual.take() else {
+                    return WorkspaceOutcome::None;
+                };
+                let title = snapshot
+                    .and_then(|snapshot| {
+                        snapshot
+                            .panes
+                            .iter()
+                            .find(|pane| pane.id == visual.selected)
+                            .map(|pane| pane.title.clone())
+                    })
+                    .unwrap_or_else(|| visual.selected.clone());
+                self.clear_flash();
+                self.open_prompt(
+                    PromptKind::MovePane {
+                        target: pane_ref(&visual.selected),
+                    },
+                    format!("Move pane '{title}' to window (target)"),
+                    "",
+                );
+                WorkspaceOutcome::None
+            }
             _ => WorkspaceOutcome::None,
         }
     }
@@ -954,35 +1045,70 @@ impl WorkspaceUi {
         let Some(snapshot) = snapshot else {
             return;
         };
-        let Some(visual) = &mut self.visual else {
+        let Some(visual) = &self.visual else {
             return;
         };
-        let rects: Vec<(PaneId, Rect)> = snapshot
-            .panes
-            .iter()
-            .filter_map(|pane| {
-                let raw = pane.id.strip_prefix('p')?.parse::<u64>().ok()?;
-                Some((
-                    PaneId::from_raw(raw),
-                    Rect::new(pane.x, pane.y, pane.width, pane.height),
-                ))
-            })
-            .collect();
-        let Some(current_raw) = visual
-            .selected
-            .strip_prefix('p')
-            .and_then(|raw| raw.parse::<u64>().ok())
-        else {
-            self.show_flash(
-                NoticeKind::Error,
-                "Selected pane is no longer available",
-                now,
-            );
-            return;
+        let selected = visual.selected.clone();
+        let next = match direction {
+            FocusDirection::Next | FocusDirection::Prev => {
+                let ids: Vec<&str> = snapshot.panes.iter().map(|pane| pane.id.as_str()).collect();
+                let Some(pos) = ids.iter().position(|id| *id == selected) else {
+                    self.show_flash(
+                        NoticeKind::Error,
+                        "Selected pane is no longer available",
+                        now,
+                    );
+                    return;
+                };
+                if ids.is_empty() {
+                    None
+                } else if direction == FocusDirection::Next {
+                    ids.get((pos + 1) % ids.len()).map(|id| (*id).to_owned())
+                } else {
+                    ids.get((pos + ids.len() - 1) % ids.len())
+                        .map(|id| (*id).to_owned())
+                }
+            }
+            other => {
+                let rects: Vec<(PaneId, Rect)> = snapshot
+                    .panes
+                    .iter()
+                    .filter_map(|pane| {
+                        let raw = pane.id.strip_prefix('p')?.parse::<u64>().ok()?;
+                        Some((
+                            PaneId::from_raw(raw),
+                            Rect::new(pane.x, pane.y, pane.width, pane.height),
+                        ))
+                    })
+                    .collect();
+                let Some(current_raw) = selected
+                    .strip_prefix('p')
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                else {
+                    self.show_flash(
+                        NoticeKind::Error,
+                        "Selected pane is no longer available",
+                        now,
+                    );
+                    return;
+                };
+                let current = PaneId::from_raw(current_raw);
+                find_focus(&rects, current, other).map(|id| id.to_string())
+            }
         };
-        let current = PaneId::from_raw(current_raw);
-        if let Some(next) = find_focus(&rects, current, direction) {
-            visual.selected = next.to_string();
+        if let Some(next) = next {
+            if let Some(visual) = &mut self.visual {
+                visual.selected = next;
+            }
+            self.clear_flash();
+        } else if matches!(
+            direction,
+            FocusDirection::Left
+                | FocusDirection::Right
+                | FocusDirection::Up
+                | FocusDirection::Down
+        ) {
+            self.show_flash(NoticeKind::Error, "No pane in that direction", now);
         }
     }
 
@@ -1073,23 +1199,25 @@ impl WorkspaceUi {
             return WorkspaceOutcome::None;
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let direction = match key.code {
-            KeyCode::Char('h') | KeyCode::Left | KeyCode::Char('H') => Direction::Left,
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('J') => Direction::Down,
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('K') => Direction::Up,
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('L') => Direction::Right,
+        let (direction, uppercase) = match key.code {
+            KeyCode::Char('h') | KeyCode::Left => (Direction::Left, false),
+            KeyCode::Char('j') | KeyCode::Down => (Direction::Down, false),
+            KeyCode::Char('k') | KeyCode::Up => (Direction::Up, false),
+            KeyCode::Char('l') | KeyCode::Right => (Direction::Right, false),
+            KeyCode::Char('H') => (Direction::Left, true),
+            KeyCode::Char('J') => (Direction::Down, true),
+            KeyCode::Char('K') => (Direction::Up, true),
+            KeyCode::Char('L') => (Direction::Right, true),
             _ => return WorkspaceOutcome::None,
         };
         let Some(snapshot) = snapshot else {
             self.show_flash(NoticeKind::Error, "No active session to resize", now);
             return WorkspaceOutcome::None;
         };
-        let target = snapshot
-            .active_pane
-            .as_deref()
-            .map(pane_ref)
-            .unwrap_or_else(|| session_ref(&snapshot.session_id));
-        let grow = !shift && !matches!(key.code, KeyCode::Char('H' | 'J' | 'K' | 'L'));
+        // Resolve the active pane on the server when the request executes so
+        // rapid successive focus + resize keys cannot target a stale pane.
+        let target = session_ref(&snapshot.session_id);
+        let grow = !(shift || uppercase);
         WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
             target,
             grow,
@@ -1421,7 +1549,7 @@ impl WorkspaceUi {
         self.resizing = true;
         self.show_flash(
             NoticeKind::Info,
-            "RESIZE: arrows/hjkl grow · Shift/uppercase shrink · Enter/Esc done",
+            "RESIZE: h/j/k/l or arrows grow toward direction · H/J/K/L or Shift+arrows shrink · Esc done",
             now,
         );
     }
@@ -1454,7 +1582,7 @@ impl WorkspaceUi {
     }
 
     fn clear_modes(&mut self) {
-        self.leader_started = None;
+        self.leader_pending = false;
         self.selector = None;
         self.prompt = None;
         self.confirm = None;
@@ -1479,81 +1607,288 @@ fn active_pane(snapshot: Option<&Snapshot>) -> Option<&PaneView> {
         .or_else(|| snapshot.panes.first())
 }
 
-fn prefix_to_action(action: PrefixAction, snapshot: Option<&Snapshot>) -> WorkspaceAction {
-    let session = snapshot
-        .map(|snapshot| session_ref(&snapshot.session_id))
-        .unwrap_or_default();
-    let active = snapshot
-        .and_then(|snapshot| {
-            snapshot
-                .active_pane
-                .as_deref()
-                .map(pane_ref)
-                .or_else(|| active_pane(Some(snapshot)).map(|pane| pane_ref(&pane.id)))
-        })
-        .unwrap_or_else(|| session.clone());
-    match action {
-        PrefixAction::Manager => WorkspaceAction::OpenManager,
-        PrefixAction::Help => WorkspaceAction::OpenHelp,
-        PrefixAction::Detach => WorkspaceAction::Detach,
-        PrefixAction::NewWindow => WorkspaceAction::NewWindow {
-            session,
-            name: None,
-        },
-        PrefixAction::NextWindow => WorkspaceAction::SelectWindow {
-            session,
-            selection: "next".to_owned(),
-        },
-        PrefixAction::PreviousWindow => WorkspaceAction::SelectWindow {
-            session,
-            selection: "prev".to_owned(),
-        },
-        PrefixAction::SplitRight => WorkspaceAction::SplitPane {
-            target: session,
-            direction: Direction::Right,
-            size: None,
-        },
-        PrefixAction::SplitDown => WorkspaceAction::SplitPane {
-            target: session,
-            direction: Direction::Down,
-            size: None,
-        },
-        PrefixAction::FocusLeft => WorkspaceAction::FocusPane {
-            target: session,
-            direction: FocusDirection::Left,
-        },
-        PrefixAction::FocusDown => WorkspaceAction::FocusPane {
-            target: session,
-            direction: FocusDirection::Down,
-        },
-        PrefixAction::FocusUp => WorkspaceAction::FocusPane {
-            target: session,
-            direction: FocusDirection::Up,
-        },
-        PrefixAction::FocusRight => WorkspaceAction::FocusPane {
-            target: session,
-            direction: FocusDirection::Right,
-        },
-        PrefixAction::NextPane => WorkspaceAction::FocusPane {
-            target: session,
-            direction: FocusDirection::Next,
-        },
-        PrefixAction::LastPane => WorkspaceAction::FocusPane {
-            target: session,
-            direction: FocusDirection::Last,
-        },
-        PrefixAction::ClosePane => WorkspaceAction::ClosePane { target: active },
-        PrefixAction::ZoomPane => WorkspaceAction::ZoomPane {
-            target: active,
-            mode: None,
-        },
-        PrefixAction::WindowSelect => WorkspaceAction::OpenWindowSelect,
-        PrefixAction::SessionSelect => WorkspaceAction::OpenSessionSelect,
-        PrefixAction::ResizePane => WorkspaceAction::EnterResize,
-        PrefixAction::Visual => WorkspaceAction::EnterVisual,
-        PrefixAction::Copy => WorkspaceAction::EnterCopy,
-        PrefixAction::Command => WorkspaceAction::EnterCommand,
-        PrefixAction::Search => WorkspaceAction::OpenManagerSearch,
+impl WorkspaceUi {
+    fn activate_prefix(
+        &mut self,
+        action: PrefixAction,
+        snapshot: Option<&Snapshot>,
+        now: Instant,
+    ) -> WorkspaceOutcome {
+        let session = snapshot
+            .map(|snapshot| session_ref(&snapshot.session_id))
+            .unwrap_or_default();
+        let active_pane_view = active_pane(snapshot);
+        let active_window = snapshot
+            .and_then(|snapshot| snapshot.windows.iter().find(|window| window.active))
+            .or_else(|| snapshot.and_then(|snapshot| snapshot.windows.first()));
+        let windows = snapshot
+            .map(|snapshot| snapshot.windows.as_slice())
+            .unwrap_or(&[]);
+        let direct_action = |action: WorkspaceAction, ui: &mut Self| {
+            let _ = ui;
+            WorkspaceOutcome::Action(action)
+        };
+        match action {
+            PrefixAction::Manager => {
+                self.dispatch_action(WorkspaceAction::OpenManager, snapshot, now, 0)
+            }
+            PrefixAction::Help => self.dispatch_action(WorkspaceAction::OpenHelp, snapshot, now, 0),
+            PrefixAction::Detach => self.dispatch_action(WorkspaceAction::Detach, snapshot, now, 0),
+            PrefixAction::NewWindow => direct_action(
+                WorkspaceAction::NewWindow {
+                    session,
+                    name: None,
+                },
+                self,
+            ),
+            PrefixAction::NextWindow => direct_action(
+                WorkspaceAction::SelectWindow {
+                    session,
+                    selection: "next".to_owned(),
+                },
+                self,
+            ),
+            PrefixAction::PreviousWindow => direct_action(
+                WorkspaceAction::SelectWindow {
+                    session,
+                    selection: "prev".to_owned(),
+                },
+                self,
+            ),
+            PrefixAction::LastWindow => {
+                if windows.len() <= 1 {
+                    self.show_flash(NoticeKind::Info, "No previous window", now);
+                    return WorkspaceOutcome::None;
+                }
+                direct_action(
+                    WorkspaceAction::SelectWindow {
+                        session,
+                        selection: "last".to_owned(),
+                    },
+                    self,
+                )
+            }
+            PrefixAction::CloseWindow => {
+                let Some(window) = active_window else {
+                    self.show_flash(NoticeKind::Error, "No active window", now);
+                    return WorkspaceOutcome::None;
+                };
+                self.confirm = Some(WorkspaceConfirm {
+                    // Resolve the active window on the server when the
+                    // confirmation executes so rapid key sequences never act
+                    // on a stale snapshot.
+                    kind: ConfirmKind::CloseWindow {
+                        target: session.clone(),
+                    },
+                    message: format!(
+                        "Close window {}: '{}' and its panes?",
+                        window.index, window.name
+                    ),
+                });
+                WorkspaceOutcome::None
+            }
+            PrefixAction::RenameWindow => {
+                let Some(window) = active_window else {
+                    self.show_flash(NoticeKind::Error, "No active window", now);
+                    return WorkspaceOutcome::None;
+                };
+                self.open_prompt(
+                    PromptKind::RenameWindow {
+                        target: session.clone(),
+                    },
+                    format!("Rename window '{}'", window.name),
+                    &window.name,
+                );
+                WorkspaceOutcome::None
+            }
+            PrefixAction::MoveWindowLeft => {
+                if active_window.is_none() {
+                    self.show_flash(NoticeKind::Error, "No active window", now);
+                    return WorkspaceOutcome::None;
+                }
+                direct_action(
+                    WorkspaceAction::ShiftWindow {
+                        target: session,
+                        offset: -1,
+                    },
+                    self,
+                )
+            }
+            PrefixAction::MoveWindowRight => {
+                if active_window.is_none() {
+                    self.show_flash(NoticeKind::Error, "No active window", now);
+                    return WorkspaceOutcome::None;
+                }
+                direct_action(
+                    WorkspaceAction::ShiftWindow {
+                        target: session,
+                        offset: 1,
+                    },
+                    self,
+                )
+            }
+            PrefixAction::SplitRight => direct_action(
+                WorkspaceAction::SplitPane {
+                    target: session,
+                    direction: Direction::Right,
+                    size: None,
+                },
+                self,
+            ),
+            PrefixAction::SplitDown => direct_action(
+                WorkspaceAction::SplitPane {
+                    target: session,
+                    direction: Direction::Down,
+                    size: None,
+                },
+                self,
+            ),
+            PrefixAction::FocusLeft => direct_action(
+                WorkspaceAction::FocusPane {
+                    target: session,
+                    direction: FocusDirection::Left,
+                },
+                self,
+            ),
+            PrefixAction::FocusDown => direct_action(
+                WorkspaceAction::FocusPane {
+                    target: session,
+                    direction: FocusDirection::Down,
+                },
+                self,
+            ),
+            PrefixAction::FocusUp => direct_action(
+                WorkspaceAction::FocusPane {
+                    target: session,
+                    direction: FocusDirection::Up,
+                },
+                self,
+            ),
+            PrefixAction::FocusRight => direct_action(
+                WorkspaceAction::FocusPane {
+                    target: session,
+                    direction: FocusDirection::Right,
+                },
+                self,
+            ),
+            PrefixAction::NextPane => direct_action(
+                WorkspaceAction::FocusPane {
+                    target: session,
+                    direction: FocusDirection::Next,
+                },
+                self,
+            ),
+            PrefixAction::PreviousPane => direct_action(
+                WorkspaceAction::FocusPane {
+                    target: session,
+                    direction: FocusDirection::Prev,
+                },
+                self,
+            ),
+            PrefixAction::LastPane => direct_action(
+                WorkspaceAction::FocusPane {
+                    target: session,
+                    direction: FocusDirection::Last,
+                },
+                self,
+            ),
+            PrefixAction::MovePane => {
+                let Some(pane) = active_pane_view else {
+                    self.show_flash(NoticeKind::Error, "No active pane to move", now);
+                    return WorkspaceOutcome::None;
+                };
+                self.open_prompt(
+                    PromptKind::MovePane {
+                        // Resolve the active pane server-side when the prompt
+                        // is submitted; the label still shows the captured
+                        // title for context.
+                        target: session.clone(),
+                    },
+                    format!("Move pane '{}' to window (target)", pane.title),
+                    "",
+                );
+                WorkspaceOutcome::None
+            }
+            PrefixAction::GrowLeft => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: true,
+                    direction: Direction::Left,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::GrowDown => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: true,
+                    direction: Direction::Down,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::GrowUp => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: true,
+                    direction: Direction::Up,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::GrowRight => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: true,
+                    direction: Direction::Right,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::ClosePane => {
+                let Some(pane) = active_pane_view else {
+                    self.show_flash(NoticeKind::Error, "No active pane to close", now);
+                    return WorkspaceOutcome::None;
+                };
+                self.confirm = Some(WorkspaceConfirm {
+                    kind: ConfirmKind::ClosePane {
+                        target: session.clone(),
+                    },
+                    message: format!("Close pane {}: '{}'?", pane.index, pane.title),
+                });
+                WorkspaceOutcome::None
+            }
+            PrefixAction::ZoomPane => direct_action(
+                WorkspaceAction::ZoomPane {
+                    target: session.clone(),
+                    mode: None,
+                },
+                self,
+            ),
+            PrefixAction::WindowSelect => {
+                self.open_window_selector(snapshot);
+                WorkspaceOutcome::None
+            }
+            PrefixAction::SessionSelect => {
+                self.open_session_selector(snapshot);
+                WorkspaceOutcome::None
+            }
+            PrefixAction::ResizePane => {
+                self.dispatch_action(WorkspaceAction::EnterResize, snapshot, now, 0)
+            }
+            PrefixAction::Visual => {
+                self.dispatch_action(WorkspaceAction::EnterVisual, snapshot, now, 0)
+            }
+            PrefixAction::Copy => {
+                self.dispatch_action(WorkspaceAction::EnterCopy, snapshot, now, 0)
+            }
+            PrefixAction::Command => {
+                self.dispatch_action(WorkspaceAction::EnterCommand, snapshot, now, 0)
+            }
+            PrefixAction::Search => {
+                self.dispatch_action(WorkspaceAction::OpenManagerSearch, snapshot, now, 0)
+            }
+        }
     }
 }
 
@@ -1693,6 +2028,13 @@ pub fn parse_command(input: &str, snapshot: Option<&Snapshot>) -> Result<Workspa
                 selection: "prev".to_owned(),
             })
         }
+        "last-window" => {
+            let snapshot = current_session(snapshot)?;
+            Ok(WorkspaceAction::SelectWindow {
+                session: session_ref(&snapshot.session_id),
+                selection: "last".to_owned(),
+            })
+        }
         "window" | "select-window" => {
             let snapshot = current_session(snapshot)?;
             let selection = require_arg(0, "a window index or selection")?.to_owned();
@@ -1703,10 +2045,12 @@ pub fn parse_command(input: &str, snapshot: Option<&Snapshot>) -> Result<Workspa
         }
         "rename-window" => {
             let snapshot = current_session(snapshot)?;
-            let target =
-                current_window_ref(snapshot).ok_or_else(|| "no active window".to_owned())?;
+            let _ = current_window_ref(snapshot).ok_or_else(|| "no active window".to_owned())?;
             let name = require_arg(0, "a new name")?.to_owned();
-            Ok(WorkspaceAction::RenameWindow { target, name })
+            Ok(WorkspaceAction::RenameWindow {
+                target: session_ref(&snapshot.session_id),
+                name,
+            })
         }
         "close-window" => {
             let snapshot = current_session(snapshot)?;
@@ -1746,6 +2090,13 @@ pub fn parse_command(input: &str, snapshot: Option<&Snapshot>) -> Result<Workspa
                 after: None,
             })
         }
+        "move-window-left" | "move-window-right" => {
+            let snapshot = current_session(snapshot)?;
+            Ok(WorkspaceAction::ShiftWindow {
+                target: session_ref(&snapshot.session_id),
+                offset: if command == "move-window-left" { -1 } else { 1 },
+            })
+        }
         "split" | "split-pane" | "split-window" => {
             let snapshot = current_session(snapshot)?;
             let direction = match args.first().map(String::as_str) {
@@ -1771,6 +2122,14 @@ pub fn parse_command(input: &str, snapshot: Option<&Snapshot>) -> Result<Workspa
                 target: current_pane_ref(snapshot),
             })
         }
+        "move-pane" => {
+            let snapshot = current_session(snapshot)?;
+            let to_window = require_arg(0, "a destination window")?.to_owned();
+            Ok(WorkspaceAction::MovePane {
+                target: current_pane_ref(snapshot),
+                to_window,
+            })
+        }
         "zoom" => {
             let snapshot = current_session(snapshot)?;
             let mode = match args.first().map(String::as_str) {
@@ -1784,7 +2143,7 @@ pub fn parse_command(input: &str, snapshot: Option<&Snapshot>) -> Result<Workspa
                 mode,
             })
         }
-        "resize" => {
+        "resize" | "grow" | "shrink" => {
             let snapshot = current_session(snapshot)?;
             let direction = match require_arg(0, "a direction")? {
                 "right" => Direction::Right,
@@ -1799,7 +2158,7 @@ pub fn parse_command(input: &str, snapshot: Option<&Snapshot>) -> Result<Workspa
             };
             Ok(WorkspaceAction::ResizePane {
                 target: current_pane_ref(snapshot),
-                grow: true,
+                grow: command != "shrink",
                 direction,
                 amount,
             })
@@ -2052,22 +2411,33 @@ mod tests {
     }
 
     #[test]
-    fn leader_mode_shows_timeout_and_unknown_feedback() {
+    fn leader_mode_persists_until_action_escape_or_invalid_key() {
         let now = Instant::now();
         let mut ui = WorkspaceUi::new();
         let keymap = Keymap::from_config(&KeybindingsConfig::default());
-        ui.begin_leader(now, keymap.timeout);
+        ui.begin_leader(now);
         assert_eq!(ui.mode(), WorkspaceMode::Leader);
         assert!(ui.leader_pending());
         assert!(ui.flash().is_some());
-        assert!(ui.expire(now + Duration::from_millis(1600), keymap.timeout));
+        // No arbitrary timeout: even a long idle wait keeps the leader pending.
+        assert!(!ui.expire(now + Duration::from_secs(3600)));
+        assert_eq!(ui.mode(), WorkspaceMode::Leader);
+        assert!(ui.leader_pending());
+        assert!(
+            ui.flash()
+                .is_some_and(|flash| flash.text.contains("waiting for key"))
+        );
+
+        // Escape explicitly cancels pending leader state.
+        let outcome = ui.handle_leader_key(&key(KeyCode::Esc), Some(&snapshot()), &keymap, now);
+        assert_eq!(outcome, WorkspaceOutcome::None);
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.flash()
-                .is_some_and(|flash| flash.text.contains("timed out"))
+                .is_some_and(|flash| flash.text.contains("Leader cancelled"))
         );
 
-        ui.begin_leader(now, keymap.timeout);
+        ui.begin_leader(now);
         let outcome =
             ui.handle_leader_key(&key(KeyCode::Char('Z')), Some(&snapshot()), &keymap, now);
         assert_eq!(outcome, WorkspaceOutcome::None);
@@ -2085,7 +2455,7 @@ mod tests {
         let mut ui = WorkspaceUi::new();
         let snapshot = snapshot();
         let keymap = Keymap::from_config(&KeybindingsConfig::default());
-        ui.begin_leader(now, keymap.timeout);
+        ui.begin_leader(now);
         let outcome = ui.handle_leader_key(&key(KeyCode::Char('1')), Some(&snapshot), &keymap, now);
         assert_eq!(
             outcome,
@@ -2094,7 +2464,7 @@ mod tests {
                 selection: "1".to_owned()
             })
         );
-        ui.begin_leader(now, keymap.timeout);
+        ui.begin_leader(now);
         let outcome = ui.handle_leader_key(&key(KeyCode::Char('s')), Some(&snapshot), &keymap, now);
         assert_eq!(outcome, WorkspaceOutcome::None);
         assert_eq!(ui.mode(), WorkspaceMode::SessionSelect);
@@ -2106,7 +2476,7 @@ mod tests {
                 target: "$1".to_owned()
             })
         );
-        ui.begin_leader(now, keymap.timeout);
+        ui.begin_leader(now);
         ui.handle_leader_key(&key(KeyCode::Char('w')), Some(&snapshot), &keymap, now);
         assert_eq!(ui.mode(), WorkspaceMode::WindowSelect);
     }
@@ -2271,7 +2641,7 @@ mod tests {
         assert_eq!(
             ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10),
             WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
-                target: "%1".to_owned(),
+                target: "$1".to_owned(),
                 grow: true,
                 direction: Direction::Right,
                 amount: PaneSize::Percent(5)
@@ -2281,7 +2651,7 @@ mod tests {
         assert_eq!(
             ui.handle_modal_key(&shift_h, Some(&snapshot), now, 10),
             WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
-                target: "%1".to_owned(),
+                target: "$1".to_owned(),
                 grow: false,
                 direction: Direction::Left,
                 amount: PaneSize::Percent(5)
@@ -2297,7 +2667,7 @@ mod tests {
         let snapshot = snapshot();
         let mut ui = WorkspaceUi::new();
         let keymap = Keymap::from_config(&KeybindingsConfig::default());
-        ui.begin_leader(now, keymap.timeout);
+        ui.begin_leader(now);
         let outcome = ui.handle_leader_key(&key(KeyCode::Char(':')), Some(&snapshot), &keymap, now);
         assert_eq!(outcome, WorkspaceOutcome::None);
         assert_eq!(ui.mode(), WorkspaceMode::Command);
@@ -2336,7 +2706,7 @@ mod tests {
         assert_eq!(
             action,
             WorkspaceAction::RenameWindow {
-                target: "@1".to_owned(),
+                target: "$1".to_owned(),
                 name: "my window".to_owned()
             }
         );
@@ -2356,6 +2726,36 @@ mod tests {
             WorkspaceAction::SwapPanes {
                 target: "%1".to_owned(),
                 with: "%2".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_command("move-pane 2", Some(&snapshot)).expect("move-pane"),
+            WorkspaceAction::MovePane {
+                target: "%1".to_owned(),
+                to_window: "2".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_command("shrink left 3", Some(&snapshot)).expect("shrink"),
+            WorkspaceAction::ResizePane {
+                target: "%1".to_owned(),
+                grow: false,
+                direction: Direction::Left,
+                amount: PaneSize::Cells(3)
+            }
+        );
+        assert_eq!(
+            parse_command("last-window", Some(&snapshot)).expect("last-window"),
+            WorkspaceAction::SelectWindow {
+                session: "$1".to_owned(),
+                selection: "last".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_command("move-window-right", Some(&snapshot)).expect("move-window-right"),
+            WorkspaceAction::ShiftWindow {
+                target: "$1".to_owned(),
+                offset: 1
             }
         );
         assert!(parse_command("bogus", Some(&snapshot)).is_err());
@@ -2383,6 +2783,279 @@ mod tests {
         assert!(
             ui.flash()
                 .is_some_and(|flash| flash.text.contains("copy mode"))
+        );
+    }
+
+    #[test]
+    fn window_management_bindings_cover_order_last_rename_and_confirmed_close() {
+        let now = Instant::now();
+        let snapshot = snapshot();
+        let keymap = Keymap::default();
+        let mut ui = WorkspaceUi::new();
+
+        ui.begin_leader(now);
+        assert_eq!(
+            ui.handle_leader_key(&key(KeyCode::Char('b')), Some(&snapshot), &keymap, now),
+            WorkspaceOutcome::Action(WorkspaceAction::SelectWindow {
+                session: "$1".to_owned(),
+                selection: "last".to_owned()
+            })
+        );
+
+        ui.begin_leader(now);
+        assert_eq!(
+            ui.handle_leader_key(&key(KeyCode::Char('>')), Some(&snapshot), &keymap, now),
+            WorkspaceOutcome::Action(WorkspaceAction::ShiftWindow {
+                target: "$1".to_owned(),
+                offset: 1
+            })
+        );
+        ui.begin_leader(now);
+        assert_eq!(
+            ui.handle_leader_key(&key(KeyCode::Char('<')), Some(&snapshot), &keymap, now),
+            WorkspaceOutcome::Action(WorkspaceAction::ShiftWindow {
+                target: "$1".to_owned(),
+                offset: -1
+            })
+        );
+        let mut second = snapshot.clone();
+        second.windows[0].active = false;
+        second.windows[1].active = true;
+        ui.begin_leader(now);
+        assert_eq!(
+            ui.handle_leader_key(&key(KeyCode::Char('<')), Some(&second), &keymap, now),
+            WorkspaceOutcome::Action(WorkspaceAction::ShiftWindow {
+                target: "$1".to_owned(),
+                offset: -1
+            })
+        );
+
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('t')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Prompt);
+        assert!(
+            ui.prompt()
+                .is_some_and(|prompt| prompt.label.contains("Rename window"))
+        );
+        ui.handle_modal_key(&key(KeyCode::Char('n')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('e')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('w')), Some(&snapshot), now, 10);
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::RenameWindow {
+                target: "$1".to_owned(),
+                name: "editornew".to_owned()
+            })
+        );
+
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('&')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Confirm);
+        assert!(
+            ui.confirm()
+                .is_some_and(|confirm| confirm.message.contains("Close window 1"))
+        );
+        ui.handle_modal_key(&key(KeyCode::Char('n')), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('&')), Some(&snapshot), &keymap, now);
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::CloseWindow {
+                target: "$1".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn direct_pane_bindings_cover_cycle_move_confirm_close_and_grow() {
+        let now = Instant::now();
+        let snapshot = snapshot();
+        let keymap = Keymap::default();
+        let mut ui = WorkspaceUi::new();
+
+        ui.begin_leader(now);
+        assert_eq!(
+            ui.handle_leader_key(&key(KeyCode::Char('o')), Some(&snapshot), &keymap, now),
+            WorkspaceOutcome::Action(WorkspaceAction::FocusPane {
+                target: "$1".to_owned(),
+                direction: FocusDirection::Next
+            })
+        );
+        ui.begin_leader(now);
+        assert_eq!(
+            ui.handle_leader_key(&key(KeyCode::Char('O')), Some(&snapshot), &keymap, now),
+            WorkspaceOutcome::Action(WorkspaceAction::FocusPane {
+                target: "$1".to_owned(),
+                direction: FocusDirection::Prev
+            })
+        );
+
+        for (ch, direction) in [
+            ('H', Direction::Left),
+            ('J', Direction::Down),
+            ('K', Direction::Up),
+            ('L', Direction::Right),
+        ] {
+            ui.begin_leader(now);
+            assert_eq!(
+                ui.handle_leader_key(&key(KeyCode::Char(ch)), Some(&snapshot), &keymap, now),
+                WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
+                    target: "$1".to_owned(),
+                    grow: true,
+                    direction,
+                    amount: PaneSize::Percent(5)
+                })
+            );
+        }
+
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('x')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Confirm);
+        assert!(
+            ui.confirm()
+                .is_some_and(|confirm| confirm.message.contains("Close pane 1"))
+        );
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('x')), Some(&snapshot), &keymap, now);
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::ClosePane {
+                target: "$1".to_owned()
+            })
+        );
+
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('M')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Prompt);
+        ui.handle_modal_key(&key(KeyCode::Char('2')), Some(&snapshot), now, 10);
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::MovePane {
+                target: "$1".to_owned(),
+                to_window: "2".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn visual_mode_supports_cycling_move_cancel_and_single_pane_safeguards() {
+        let now = Instant::now();
+        let snapshot = snapshot();
+        let mut ui = WorkspaceUi::new();
+        ui.enter_visual(Some(&snapshot), now);
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
+        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        ui.handle_modal_key(&key(KeyCode::BackTab), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
+        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        ui.handle_modal_key(&key(KeyCode::Char('m')), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Prompt);
+        assert!(
+            ui.prompt()
+                .is_some_and(|prompt| prompt.label.contains("tests"))
+        );
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+
+        ui.enter_visual(Some(&snapshot), now);
+        ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        assert!(
+            ui.flash()
+                .is_some_and(|flash| flash.text.contains("different pane"))
+        );
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert!(ui.visual().is_none());
+
+        let mut single = snapshot.clone();
+        single.panes.truncate(1);
+        single.active_pane = Some("p1".to_owned());
+        ui.enter_visual(Some(&single), now);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&single), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Enter), Some(&single), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::SelectPane {
+                target: "%1".to_owned()
+            })
+        );
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+    }
+
+    #[test]
+    fn visual_selection_survives_resize_and_reports_impossible_direction() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        let mut ui = WorkspaceUi::new();
+        ui.enter_visual(Some(&snapshot), now);
+        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        // Direction with no neighbor keeps the current selection and gives
+        // non-intrusive feedback instead of silently moving or cancelling.
+        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        assert!(
+            ui.flash()
+                .is_some_and(|flash| flash.text.contains("No pane in that direction"))
+        );
+        // A terminal resize / geometry-only snapshot update keeps both anchor
+        // and selected pane valid in visual mode.
+        snapshot.width = 120;
+        snapshot.height = 34;
+        snapshot.panes[0].width = 60;
+        snapshot.panes[0].height = 34;
+        snapshot.panes[1].x = 60;
+        snapshot.panes[1].width = 60;
+        snapshot.panes[1].height = 34;
+        ui.on_snapshot(&snapshot, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        assert_eq!(ui.visual().map(|v| v.original.as_str()), Some("p1"));
+        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::SwapPanes {
+                target: "%1".to_owned(),
+                with: "%2".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn active_close_confirmation_refreshes_message_from_latest_snapshot() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        let keymap = Keymap::default();
+        let mut ui = WorkspaceUi::new();
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('x')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Confirm);
+        assert!(
+            ui.confirm()
+                .is_some_and(|confirm| confirm.message.contains("Close pane 1"))
+        );
+        // A delayed focus snapshot changes the active pane while the confirm
+        // is open; the message tracks it while the server-side session target
+        // stays authoritative.
+        snapshot.panes[0].active = false;
+        snapshot.panes[1].active = true;
+        snapshot.active_pane = Some("p2".to_owned());
+        ui.on_snapshot(&snapshot, now);
+        assert!(
+            ui.confirm()
+                .is_some_and(|confirm| confirm.message.contains("Close pane 2"))
+        );
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::ClosePane {
+                target: "$1".to_owned()
+            })
         );
     }
 }

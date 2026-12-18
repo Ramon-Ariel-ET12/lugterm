@@ -36,6 +36,12 @@ names or disallowed separators/control characters). The CLI uses
 - Zoom limits layout interaction to the active pane and restores the tree when
   toggled off.
 - Hidden panes remain in state but are excluded from visible layout geometry.
+- Window indices are renumbered contiguously `1..=N` on close, reorder, relative
+  shift, and move; closing the active window selects the next window (or the
+  previous one when closing the last) without leaving orphaned indices.
+- `pane_move` supports both cross-window moves and same-window repositioning
+  (before/after or beside the window's active anchor), preserving pane IDs,
+  terminal buffers, and live processes.
 - Buffers/groups are server-lifetime; runtime hooks persist separately.
 - Export (`lugterm-v1` JSON) serializes windows/layout/panes/optional scrollback;
   import reconstructs topology and returns `SpawnPane` effects for fresh
@@ -44,7 +50,12 @@ names or disallowed separators/control characters). The CLI uses
 ### Content rectangles and geometry
 
 `lugterm-layout` owns the binary split tree (`Horizontal`/`Vertical` splits
-with proportional ratios clamped during resizing) and directional focus search.
+with proportional ratios clamped to at least one cell per side) and directional
+focus search. `LayoutNode::resize(target, direction, grow, amount, area)` moves
+the nearest matching boundary in the requested direction: `grow` expands the
+target toward that edge, `grow = false` contracts it from that edge. Missing
+boundaries return `false` without mutation, and geometry invariants (no overlap,
+panes tile the window, positive dimensions) hold under repeated adjustments.
 The engine computes each pane's outer card rectangle from the layout and then
 its inner content rectangle from `UiConfig`:
 
@@ -90,7 +101,9 @@ its inner content rectangle from `UiConfig`:
 
 `lugterm-config` splits parsing across `lib.rs` (top level, hooks, value
 get/show), `ui.rs` (UI schema, colors/presets, status/modes/symbols/manager/
-activity), and `keymap.rs` (leader-prefix actions and timeout). Shared strict
+activity, default `status.max-windows = 8`), and `keymap.rs` (34 configurable
+leader-prefix actions, no timeout; legacy `timeout-ms` is accepted as an
+ignored integer for pre-0.2 config compatibility). Shared strict
 helpers (`no_children`, `no_arguments`, `see_once`, typed argument parsers,
 `semantic_error`) produce `ConfigError::Invalid` messages with
 `path:line:column` from KDL spans. Booleans accept KDL v2 `#true`/`#false` and
@@ -109,34 +122,46 @@ and preserves reverse video for default/default cells.
   serializing to ANSI frames; `ansi` parses pane row SGR into cells.
 - `render`: computes layout-aware frames. Pane cards use rounded/square/minimal/
   hidden borders; headers prioritize focus/title and truncate with ellipsis;
-  visual selection uses secondary color; status bar is bottom/top/hidden with
-  component drop order right→center→left and window-list overflow logic
-  (`max-windows`, active-window visibility, `+N`, compact index-only). Overlays:
+  visual selection uses secondary color and a persistent mode hint showing the
+  swap target; status bar is bottom/top/hidden with a flexible layout solver:
+  it drops right badges, then center badges, then non-mode left components
+  before shrinking tabs, reserves a fair tab budget, prioritizes the active tab
+  (dropping its running marker before truncating its name), ellipsizes long
+  inactive names with Unicode width handling, and summarizes `max-windows`
+  overflow with `+N` counts. Overlays:
   Manager, help, selectors, copy view, command/prompt/confirm input bars, flash
   toast. Compact thresholds (e.g. manager compact under narrow widths, status
   hidden below 20 columns or 3 rows) are deterministic in the renderer.
 - `keymap`: maps configurable single-character keys after the leader to
-  `PrefixAction`; exposes timeout and generates human-readable key descriptions
-  for help.
+  `PrefixAction` (34 actions covering window, pane, resize, mode, and overlay
+  commands) and generates human-readable key descriptions for help. There is no
+  keybinding timeout state.
 - `manager`: pure state machine with Sessions/Windows/Panes/Actions sections,
   fuzzy ranked search, prompts with validation (`TextInput`), destructive
   confirmation requiring explicit `y`, window reorder, pane actions, selection
   recovery by stable IDs, and no state mutation outside emitted
   `ManagerCommand`s.
-- `workspace`: leader pending/timeout/cancel/flash feedback; session and window
-  selector state; prompt/confirm; command tokenizer/parser; visual selection
-  state; copy state (content, cursor, selection anchor, copy outcome); resize
-  state. It emits `WorkspaceAction`s mapped by the attach loop to shared IPC
-  requests. Snapshots prune stale visual/copy/selection state with feedback.
+- `workspace`: leader pending/cancel/invalid/flash feedback with no timeout;
+  session and window selector state; prompt/confirm (window and pane close ask
+  for explicit confirmation); command tokenizer/parser; visual selection state
+  (direction/Tab move, swap, move prompt, persistent hint, single-pane and
+  resize safety); copy state; directional resize state. It emits
+  `WorkspaceAction`s mapped by the attach loop to shared IPC requests. Active
+  pane/window actions use server-resolved session targets to avoid stale
+  snapshot races under rapid input. Snapshots prune stale visual/copy/selection
+  state with feedback.
 - `help`: generates sections/entries from the active keymap/config; scrolling is
   pure state.
 
 `attach.rs` owns the async event loop: terminal raw mode/alternate screen guard,
-dedicated IPC reader task with frame channel, crossterm event reader, status-row
-aware sizing, manager poll ticker (150 ms while open, 120 ms after action
-throttle), flash/timeout expiry tick, and response handling that updates local
-state and triggers redraws only when needed. Help/Manager/modal modes own input;
-paste routes only to active inputs; no pane input is sent while modal.
+dedicated IPC reader task with frame channel, resilient crossterm event reader
+(transient poll/read errors do not kill keyboard input), status-row aware
+sizing, manager poll ticker (150 ms while open, 120 ms after action throttle),
+flash expiry tick (no keybinding timeout), and response handling that updates
+local state and triggers redraws only when needed. Help/Manager/modal modes own
+input; paste routes only to active inputs; no pane input is sent while modal.
+Normal input encoding preserves Escape (`0x1b`), control bytes, and application
+cursor key sequences.
 
 ## CLI composition (`apps/lugterm`)
 

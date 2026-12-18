@@ -9,4 +9,4 @@
 │                                  │
 │↑↓ Enter n r x / Tab Esc          │
 ╰──────────────────────────────────╯
- MANAGER │ development
+MANAGER │ [1:editor*] 2:logs

@@ -30,8 +30,8 @@ lugterm pane focus last
 ```
 
 Directions: `left`, `right`, `up`, `down`, `next`, `prev`, `last`. In the TUI,
-leader `h` `j` `k` `l` or the arrow keys focus a pane, `o` focuses the next
-pane, and `;` returns to the previously focused pane.
+leader `h` `j` `k` `l` focus a pane, `o` focuses the next pane, `O` focuses the
+previous pane, and `;` returns to the previously focused pane.
 
 ## Move and swap
 
@@ -41,11 +41,17 @@ lugterm pane move -t dev:1.2 --to dev:2 --before dev:2.1
 ```
 
 `--with` names another pane. `pane move` accepts `--to WINDOW`, an optional
-`--index`, and optional `--before` / `--after` anchors.
+`--index`, and optional `--before` / `--after` anchors. Moving to the same
+window repositions the pane beside the window's active anchor (or the explicit
+before/after anchor), preserving its pane ID, terminal buffer, and process.
+Leader `M` opens a prompt to move the active pane to a destination window.
 
-Visual pane selection (`leader v`) highlights another pane in the active
-window; `Enter` focuses it, `s` swaps it with the originally focused pane, and
-`Esc` cancels.
+Visual pane selection (`leader v`) highlights another pane and shows a
+persistent hint naming the original and selected panes. `h/j/k/l` or arrows move
+directionally, `Tab` / `Shift-Tab` cycle layout order, `Enter` focuses the
+selected pane, `s` swaps it with the originally focused pane, `m` prompts to
+move the selected pane to a window, and `Esc` cancels. Swaps and moves keep
+running processes and stable pane IDs intact; only layout positions change.
 
 ## Zoom and resize
 
@@ -57,9 +63,12 @@ lugterm pane resize -t dev:1.1 --shrink down --by 4
 ```
 
 Resize accepts `--grow DIRECTION` or `--shrink DIRECTION` with `--by` in cells or
-percent. In the TUI, leader `z` toggles zoom; leader `r` enters **RESIZE** mode,
-where arrows or `h/j/k/l` grow the active pane by 5% and uppercase
-`H/J/K/L` or Shift+arrows shrink it. `Enter` or `Esc` exits.
+percent, moving the nearest split boundary in that direction. In the TUI,
+leader `z` toggles zoom; leader `H`/`J`/`K`/`L` grows the active pane one 5% step
+toward left/down/up/right directly; leader `r` enters **RESIZE** mode where
+arrows or `h/j/k/l` grow toward that direction and uppercase `H/J/K/L` or
+Shift+arrows shrink from that side. Impossible boundaries show clear feedback
+without changing geometry. `Enter` or `Esc` exits resize mode.
 
 ## Capture and send input
 
@@ -98,8 +107,9 @@ lugterm pane close dev:1.2 dev:1.3 --yes
 
 Closing the last pane closes its window, and closing the last window closes its
 session. PTY processes are terminated with process-group cleanup. In the TUI,
-leader `x` closes the active pane; the Manager and command mode also support
-closing panes.
+leader `x` asks for confirmation before closing the active pane (`y`/`Enter`
+confirm, `n`/`Esc` cancel); the Manager also requires confirmation. Command mode
+`close-pane` closes the active pane directly.
 
 ## Content insets and small panes
 

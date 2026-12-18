@@ -4,6 +4,71 @@ All notable changes to Lugterm are documented here.
 
 ## [Unreleased]
 
+### Keyboard UX, workspace management, and integration hardening
+
+#### Added
+
+- Coherent 34-action leader keymap: direct window last/rename/reorder/close
+  (`b`, `t`, `<`/`>`, `&`), pane previous/move (`O`, `M`), and direct directional
+  pane growth (`H`/`J`/`K`/`L`); all configurable under `ui.keybindings` with
+  duplicate validation and help overlay entries.
+- Directional pane resize: grow expands the active pane toward the pressed edge
+  and shrink contracts from that edge, choosing the nearest matching boundary in
+  nested layouts; impossible boundaries report clear feedback without mutation.
+- Visual mode enhancements: persistent swap-target/help hint, Tab/Shift-Tab
+  layout-order cycling, move-selected-pane prompt, single-pane safeguards, and
+  selection preservation across terminal resize snapshots.
+- Same-window pane repositioning in `pane_move` alongside cross-window moves,
+  preserving pane IDs, terminal buffers, and running processes.
+- Contiguous window renumbering on close/reorder/shift/move and next/previous
+  active-window selection when closing the active window.
+- `Request::WindowShift` for server-resolved relative window reordering and
+  `WindowShift` workspace action; active pane/window actions resolve targets
+  server-side so rapid sequences cannot act on stale snapshots.
+- Tmux-driven TUI integration suite (`apps/lugterm/tests/tmux_tui.rs`) using an
+  isolated tmux server as a black-box terminal harness: pane lifecycle, visual
+  swap/move process liveness, directional/nested resize and terminal resize,
+  window workflows, no-timeout/escape/rapid keys, statusline widths/long/Unicode/
+  many windows, and mixed stress.
+- Isolated Release validation script (`scripts/validate-release-tui.sh`): builds
+  Release, stops the previous isolated validation server and verifies exit,
+  starts the fresh binary, verifies `/proc/<pid>/exe` (with fallback), drives a
+  tmux-hosted workflow against that server, and runs TUI suites with
+  `LUGTERM_TEST_BIN`.
+
+#### Changed
+
+- Removed the leader/keybinding timeout entirely. Pending leader state persists
+  until a valid action, Escape cancellation, invalid-key feedback, or another
+  leader press. Legacy `timeout-ms` is accepted as an ignored compatibility node;
+  terminal escape-sequence decoding remains in crossterm.
+- Close-pane (leader `x`) and close-window (leader `&`) now require explicit
+  confirmation from normal mode.
+- Status bar redesign: removed outer padding, added a flexible allocation solver
+  (right badges drop first, then center, then non-mode left; fair tab budget),
+  active tab name priority (running marker drops before name truncation),
+  Unicode-aware ellipsis truncation for inactive tabs, `+N` overflow, and default
+  `status.max-windows = 8`.
+- Attach input reader survives transient poll/read errors instead of silently
+  killing keyboard input.
+
+#### Fixed
+
+- Resizing now respects left/right/up/down boundaries and nested layouts instead
+  of ignoring direction; geometry clamps to at least one cell per side.
+- Rapid active-pane/window operations (zoom, resize, grow, close, rename, move,
+  relative reorder) no longer target stale pane/window IDs captured from a
+  previous client snapshot.
+- Status bar no longer discards the whole window list before shrinking low-
+  priority right-hand badges, and no longer truncates active tab names early.
+
+#### Testing
+
+- New engine/layout/workspace/render unit tests for directional resize geometry
+  invariants, visual lifecycle, window reordering/renumbering, pane move/swap
+  identity, statusline allocation, and normal key encoding.
+- New tmux-driven black-box tests and Release server restart/identity validation.
+
 ### Added
 
 - Public documentation platform and release infrastructure:

@@ -1701,11 +1701,56 @@ impl Engine {
         Ok((ResponseData::Ok, effects))
     }
 
+    fn window_close_replacement(
+        &self,
+        session_id: SessionId,
+        closed_id: WindowId,
+        closed_index: u32,
+    ) -> Option<WindowId> {
+        let mut ordered: Vec<WindowId> = self
+            .sessions
+            .get(&session_id)
+            .map(|session| {
+                let mut ids = session.windows.clone();
+                ids.sort_by_key(|id| self.windows.get(id).map_or(u32::MAX, |w| w.index));
+                ids
+            })
+            .unwrap_or_default();
+        let pos = ordered.iter().position(|id| *id == closed_id)?;
+        ordered.retain(|id| *id != closed_id);
+        if pos < ordered.len() {
+            ordered.get(pos).copied()
+        } else if pos > 0 {
+            ordered.get(pos - 1).copied()
+        } else {
+            let _ = closed_index;
+            None
+        }
+    }
+
+    fn renumber_session_windows(&mut self, session_id: SessionId) {
+        let mut ordered: Vec<WindowId> = self
+            .sessions
+            .get(&session_id)
+            .map(|session| session.windows.clone())
+            .unwrap_or_default();
+        ordered.sort_by_key(|id| self.windows.get(id).map_or(u32::MAX, |w| w.index));
+        for (index, id) in ordered.iter().enumerate() {
+            if let Some(window) = self.windows.get_mut(id) {
+                window.index = index as u32 + 1;
+            }
+        }
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            session.windows = ordered;
+        }
+    }
+
     fn close_window(&mut self, window_id: WindowId, effects: &mut Vec<Effect>, kill: bool) {
         let Some(window) = self.windows.get(&window_id).cloned() else {
             return;
         };
         let session_id = window.session;
+        let replacement = self.window_close_replacement(session_id, window_id, window.index);
         for pane_id in window.layout.leaves() {
             if self.panes.contains_key(&pane_id) {
                 effects.extend(self.hook_effects(
@@ -1723,26 +1768,27 @@ impl Engine {
         }
         effects.extend(self.hook_effects("window-closed", Some(session_id), Some(window_id), None));
         self.windows.remove(&window_id);
-        let Some(session) = self.sessions.get_mut(&session_id) else {
+        let empty = if let Some(session) = self.sessions.get_mut(&session_id) {
+            session.windows.retain(|id| *id != window_id);
+            if session.windows.is_empty() {
+                true
+            } else {
+                if session.active_window == Some(window_id) {
+                    session.active_window = replacement;
+                }
+                if session.last_window == Some(window_id) {
+                    session.last_window = None;
+                }
+                false
+            }
+        } else {
             return;
         };
-        session.windows.retain(|id| *id != window_id);
-        if session.windows.is_empty() {
+        if empty {
             self.close_session(session_id, effects, false);
             return;
         }
-        if session.active_window == Some(window_id) {
-            let replacement = session
-                .windows
-                .iter()
-                .copied()
-                .min_by_key(|id| self.windows.get(id).map_or(u32::MAX, |w| w.index));
-            session.last_window = session.active_window;
-            session.active_window = replacement;
-        }
-        if session.last_window == Some(window_id) {
-            session.last_window = None;
-        }
+        self.renumber_session_windows(session_id);
     }
 
     /// Reorders a window.
@@ -1804,6 +1850,62 @@ impl Engine {
             0
         };
         ordered.insert(position.min(ordered.len()), window_id);
+        for (idx, id) in ordered.iter().enumerate() {
+            if let Some(window) = self.windows.get_mut(id) {
+                window.index = idx as u32 + 1;
+            }
+        }
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            session.windows = ordered;
+        }
+        Ok((
+            ResponseData::Window {
+                window: self
+                    .window_info(window_id)
+                    .ok_or_else(|| EngineError::NotFound("window was not found".to_owned()))?,
+            },
+            Vec::new(),
+        ))
+    }
+
+    /// Shifts a window left or right in its session's window order.
+    pub fn window_shift(&mut self, target: Option<&str>, offset: i32) -> EngineResult {
+        let window_id = self.resolve_window(target)?;
+        let window = self
+            .windows
+            .get(&window_id)
+            .ok_or_else(|| EngineError::NotFound("window was not found".to_owned()))?;
+        let session_id = window.session;
+        let mut ordered: Vec<WindowId> = self
+            .sessions
+            .get(&session_id)
+            .map(|session| session.windows.clone())
+            .unwrap_or_default();
+        ordered.sort_by_key(|id| self.windows.get(id).map_or(u32::MAX, |w| w.index));
+        let Some(position) = ordered.iter().position(|id| *id == window_id) else {
+            return Err(EngineError::NotFound("window was not found".to_owned()));
+        };
+        if offset < 0 && position == 0 {
+            return Err(EngineError::Invalid("window is already first".to_owned()));
+        }
+        if offset > 0 && position + 1 >= ordered.len() {
+            return Err(EngineError::Invalid("window is already last".to_owned()));
+        }
+        if offset == 0 {
+            return Ok((
+                ResponseData::Window {
+                    window: self
+                        .window_info(window_id)
+                        .ok_or_else(|| EngineError::NotFound("window was not found".to_owned()))?,
+                },
+                Vec::new(),
+            ));
+        }
+        let target_position = (position as isize + offset as isize)
+            .clamp(0, ordered.len().saturating_sub(1) as isize)
+            as usize;
+        let moved = ordered.remove(position);
+        ordered.insert(target_position, moved);
         for (idx, id) in ordered.iter().enumerate() {
             if let Some(window) = self.windows.get_mut(id) {
                 window.index = idx as u32 + 1;
@@ -2048,6 +2150,7 @@ impl Engine {
         };
         let window_id = window.id;
         let session_id = window.session;
+        let replacement = self.window_close_replacement(session_id, window_id, window.index);
         effects.extend(self.hook_effects(
             "pane-closed",
             Some(session_id),
@@ -2072,11 +2175,10 @@ impl Engine {
                     let empty = if let Some(session) = self.sessions.get_mut(&session_id) {
                         session.windows.retain(|id| *id != window_id);
                         if session.active_window == Some(window_id) {
-                            session.last_window = session.active_window;
-                            session.active_window =
-                                session.windows.iter().copied().min_by_key(|id| {
-                                    self.windows.get(id).map_or(u32::MAX, |w| w.index)
-                                });
+                            session.active_window = replacement;
+                        }
+                        if session.last_window == Some(window_id) {
+                            session.last_window = None;
                         }
                         session.windows.is_empty()
                     } else {
@@ -2084,6 +2186,8 @@ impl Engine {
                     };
                     if empty {
                         self.close_session(session_id, effects, false);
+                    } else {
+                        self.renumber_session_windows(session_id);
                     }
                     return;
                 }
@@ -2244,7 +2348,7 @@ impl Engine {
         Ok((ResponseData::Ok, effects))
     }
 
-    /// Moves a pane to another window.
+    /// Moves a pane to another window or repositions it within the same window.
     pub fn pane_move(
         &mut self,
         target: Option<&str>,
@@ -2266,9 +2370,76 @@ impl Engine {
             ));
         }
         if source_window == destination_window {
-            return Err(EngineError::Conflict(
-                "pane is already in that window".to_owned(),
-            ));
+            let leaves = self
+                .windows
+                .get(&source_window)
+                .map(|window| window.layout.leaves())
+                .unwrap_or_default();
+            if leaves.len() <= 1 {
+                return Err(EngineError::Conflict(
+                    "pane has no other position in a single-pane window".to_owned(),
+                ));
+            }
+            let anchor_pane = if let Some(anchor) = before.as_ref().or(after.as_ref()) {
+                let (anchor_id, anchor_window, _) = self.resolve_pane(Some(anchor))?;
+                if anchor_window != source_window {
+                    return Err(EngineError::Invalid(
+                        "anchor pane must be in the destination window".to_owned(),
+                    ));
+                }
+                if anchor_id == pane_id {
+                    return Err(EngineError::Invalid(
+                        "cannot move a pane relative to itself".to_owned(),
+                    ));
+                }
+                anchor_id
+            } else {
+                let active = self
+                    .windows
+                    .get(&source_window)
+                    .and_then(|window| window.active_pane);
+                match active {
+                    Some(active) if active != pane_id => active,
+                    _ => leaves
+                        .iter()
+                        .copied()
+                        .find(|id| *id != pane_id)
+                        .ok_or_else(|| {
+                            EngineError::NotFound(
+                                "destination window has no anchor pane".to_owned(),
+                            )
+                        })?,
+                }
+            };
+            let direction = if before.is_some() {
+                Direction::Left
+            } else {
+                Direction::Right
+            };
+            let area = self.window_area(source_session);
+            if let Some(window) = self.windows.get_mut(&source_window) {
+                match window.layout.remove_leaf(pane_id) {
+                    RemoveResult::Removed => {}
+                    RemoveResult::RemovedSingle | RemoveResult::NotFound => {
+                        return Err(EngineError::NotFound("pane was not found".to_owned()));
+                    }
+                }
+                window.zoomed = None;
+                if !window
+                    .layout
+                    .split(anchor_pane, pane_id, direction, None, area)
+                {
+                    return Err(EngineError::NotFound(
+                        "anchor pane was not found".to_owned(),
+                    ));
+                }
+            }
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.window = source_window;
+                pane.hidden = false;
+            }
+            let effects = self.recompute_window_sizes(source_window);
+            return Ok((ResponseData::Ok, effects));
         }
         let anchor_pane = if let Some(before) = &before {
             self.resolve_pane(Some(before))?.0
@@ -2315,6 +2486,12 @@ impl Engine {
             }
             effects.extend(self.recompute_window_sizes(source_window));
         } else {
+            let source_index = self
+                .windows
+                .get(&source_window)
+                .map_or(0, |window| window.index);
+            let replacement =
+                self.window_close_replacement(source_session, source_window, source_index);
             if let Some(window) = self.windows.get_mut(&source_window) {
                 window.layout.remove_leaf(pane_id);
             }
@@ -2328,12 +2505,10 @@ impl Engine {
             let empty = if let Some(session) = self.sessions.get_mut(&source_session) {
                 session.windows.retain(|id| *id != source_window);
                 if session.active_window == Some(source_window) {
-                    session.last_window = session.active_window;
-                    session.active_window = session
-                        .windows
-                        .iter()
-                        .copied()
-                        .min_by_key(|id| self.windows.get(id).map_or(u32::MAX, |w| w.index));
+                    session.active_window = replacement;
+                }
+                if session.last_window == Some(source_window) {
+                    session.last_window = None;
                 }
                 session.windows.is_empty()
             } else {
@@ -2341,6 +2516,8 @@ impl Engine {
             };
             if empty {
                 self.close_session(source_session, &mut effects, false);
+            } else {
+                self.renumber_session_windows(source_session);
             }
         }
         let direction = if before.is_some() {
@@ -2417,14 +2594,12 @@ impl Engine {
                 .windows
                 .get_mut(&window_id)
                 .ok_or_else(|| EngineError::NotFound("window was not found".to_owned()))?;
-            window
-                .layout
-                .resize(pane_id, direction.orientation(), grow, amount, area)
+            window.layout.resize(pane_id, direction, grow, amount, area)
         };
         if !changed {
-            return Err(EngineError::Invalid(
-                "no matching split boundary is available to resize".to_owned(),
-            ));
+            return Err(EngineError::Invalid(format!(
+                "pane cannot be resized further toward '{direction}'"
+            )));
         }
         let effects = self.recompute_window_sizes(window_id);
         Ok((
@@ -3429,5 +3604,460 @@ mod tests {
         }
         let id = engine.hooks[0].id.clone();
         engine.hook_remove(&id).unwrap();
+    }
+
+    fn window_entries(engine: &Engine, session: &str) -> Vec<(u32, String, bool)> {
+        let (response, _) = engine.window_list(Some(session)).unwrap();
+        match response {
+            ResponseData::Windows { windows } => windows
+                .into_iter()
+                .map(|window| (window.index, window.name, window.active))
+                .collect(),
+            _ => panic!("unexpected response"),
+        }
+    }
+
+    #[test]
+    fn window_reorder_last_and_close_keep_active_state_consistent() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("a".to_owned()), None, None)
+            .unwrap();
+        for name in ["two", "three"] {
+            engine
+                .window_new(Some("a"), Some(name.to_owned()), None, None, None, false)
+                .unwrap();
+        }
+        assert_eq!(
+            window_entries(&engine, "a"),
+            vec![
+                (1, "shell".to_owned(), false),
+                (2, "two".to_owned(), false),
+                (3, "three".to_owned(), true),
+            ]
+        );
+        engine.window_select(Some("a"), "1").unwrap();
+        assert!(window_entries(&engine, "a")[0].2);
+        engine.window_select(Some("a"), "last").unwrap();
+        assert!(window_entries(&engine, "a")[2].2);
+        engine.window_select(Some("a"), "next").unwrap();
+        assert!(window_entries(&engine, "a")[0].2);
+        engine.window_select(Some("a"), "prev").unwrap();
+        assert!(window_entries(&engine, "a")[2].2);
+
+        // Reorder window 3 before window 1 and reindex deterministically.
+        engine
+            .window_reorder(Some("a:3"), None, Some("a:1".to_owned()), None)
+            .unwrap();
+        assert_eq!(
+            window_entries(&engine, "a"),
+            vec![
+                (1, "three".to_owned(), true),
+                (2, "shell".to_owned(), false),
+                (3, "two".to_owned(), false),
+            ]
+        );
+        // Reorder the middle window after the last; active window stays active
+        // while every index is renumbered 1..=N.
+        engine
+            .window_reorder(Some("a:2"), None, None, Some("a:3".to_owned()))
+            .unwrap();
+        assert_eq!(
+            window_entries(&engine, "a"),
+            vec![
+                (1, "three".to_owned(), true),
+                (2, "two".to_owned(), false),
+                (3, "shell".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            window_entries(&engine, "a")
+                .iter()
+                .filter(|(_, _, active)| *active)
+                .count(),
+            1
+        );
+        engine.window_rename(Some("a:1"), "renamed").unwrap();
+        engine.window_close(Some("a:1"), Vec::new()).unwrap();
+        assert_eq!(
+            window_entries(&engine, "a"),
+            vec![(1, "two".to_owned(), true), (2, "shell".to_owned(), false),]
+        );
+    }
+
+    fn pane_rect(engine: &Engine, pane_id: PaneId) -> Rect {
+        let pane = engine.panes.get(&pane_id).expect("pane");
+        engine
+            .visible_rects(pane.window)
+            .into_iter()
+            .find(|(id, _)| *id == pane_id)
+            .map(|(_, rect)| rect)
+            .expect("pane rect")
+    }
+
+    fn assert_rects_tile(engine: &Engine, window_id: WindowId) {
+        let window = engine.windows.get(&window_id).expect("window");
+        let area = engine.window_area(window.session);
+        let rects = engine.visible_rects(window_id);
+        let mut cells = HashSet::new();
+        for (id, rect) in &rects {
+            assert!(rect.width > 0 && rect.height > 0, "empty rect for {id}");
+            assert!(
+                rect.x >= area.x
+                    && rect.y >= area.y
+                    && rect.x + rect.width <= area.x + area.width
+                    && rect.y + rect.height <= area.y + area.height,
+                "out of bounds rect for {id}: {rect:?}"
+            );
+            for y in rect.y..rect.y + rect.height {
+                for x in rect.x..rect.x + rect.width {
+                    assert!(cells.insert((x, y)), "overlap at {x},{y}");
+                }
+            }
+        }
+        assert_eq!(
+            cells.len(),
+            usize::from(area.width) * usize::from(area.height),
+            "panes must tile the window"
+        );
+    }
+
+    #[test]
+    fn directional_resize_and_swap_preserve_layout_and_pane_identity() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("dev".to_owned()), None, None)
+            .unwrap();
+        engine
+            .pane_split(Some("dev"), Direction::Right, None, None, None, false)
+            .unwrap();
+        engine
+            .pane_split(Some("dev:1.2"), Direction::Down, None, None, None, false)
+            .unwrap();
+        let window_id = *engine.windows.keys().next().expect("window");
+        let session_id = *engine.sessions.keys().next().expect("session");
+        assert_rects_tile(&engine, window_id);
+        let p1 = PaneId::from_raw(1);
+        let p2 = PaneId::from_raw(2);
+        let p3 = PaneId::from_raw(3);
+        let p2_before = pane_rect(&engine, p2);
+        let p3_before = pane_rect(&engine, p3);
+        engine
+            .pane_resize(Some("dev:1.3"), true, Direction::Up, PaneSize::Percent(10))
+            .unwrap();
+        assert!(pane_rect(&engine, p3).height > p3_before.height);
+        assert_eq!(pane_rect(&engine, p2).width, p2_before.width);
+        assert_rects_tile(&engine, window_id);
+
+        let p2_width = pane_rect(&engine, p2).width;
+        engine
+            .pane_resize(Some("dev:1.2"), true, Direction::Left, PaneSize::Cells(4))
+            .unwrap();
+        assert!(pane_rect(&engine, p2).width > p2_width);
+        assert_eq!(pane_rect(&engine, p2).width, pane_rect(&engine, p3).width);
+        assert_rects_tile(&engine, window_id);
+
+        // Boundaries that do not exist in the requested direction fail clearly
+        // and leave geometry untouched; the opposite side still works.
+        let before_fail = pane_rect(&engine, p2);
+        assert!(
+            engine
+                .pane_resize(Some("dev:1.2"), true, Direction::Right, PaneSize::Cells(2))
+                .is_err()
+        );
+        assert_eq!(pane_rect(&engine, p2), before_fail);
+        let p1_width = pane_rect(&engine, p1).width;
+        engine
+            .pane_resize(Some("dev:1.1"), true, Direction::Right, PaneSize::Cells(3))
+            .unwrap();
+        assert!(pane_rect(&engine, p1).width > p1_width);
+        assert_rects_tile(&engine, window_id);
+        let _ = session_id;
+
+        for _ in 0..40 {
+            let _ = engine.pane_resize(
+                Some("dev:1.1"),
+                true,
+                Direction::Right,
+                PaneSize::Percent(25),
+            );
+            let _ = engine.pane_resize(
+                Some("dev:1.1"),
+                false,
+                Direction::Right,
+                PaneSize::Percent(25),
+            );
+            assert_rects_tile(&engine, window_id);
+        }
+
+        // Visual-mode swap: pane ids, terminal buffers, and processes are kept;
+        // only layout positions change.
+        let p3_before_swap = pane_rect(&engine, p3);
+        let p1_before_swap = pane_rect(&engine, p1);
+        engine.pane_swap(Some("dev:1.1"), "dev:1.3").unwrap();
+        assert_eq!(engine.windows[&window_id].layout.leaves(), vec![p3, p2, p1]);
+        assert_eq!(pane_rect(&engine, p3), p1_before_swap);
+        assert_eq!(pane_rect(&engine, p1), p3_before_swap);
+        assert!(engine.terminals.contains_key(&p1));
+        assert!(engine.terminals.contains_key(&p2));
+        assert!(engine.terminals.contains_key(&p3));
+        assert_rects_tile(&engine, window_id);
+        // Swapping a pane with itself is rejected without mutation.
+        assert!(engine.pane_swap(Some("dev:1.1"), "dev:1.1").is_err());
+        assert_eq!(engine.windows[&window_id].layout.leaves(), vec![p3, p2, p1]);
+    }
+
+    #[test]
+    fn pane_move_repositions_within_window_and_moves_across_windows() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("dev".to_owned()), None, None)
+            .unwrap();
+        engine
+            .pane_split(Some("dev"), Direction::Right, None, None, None, false)
+            .unwrap();
+        let first = *engine.windows.keys().next().expect("window");
+        let p1 = PaneId::from_raw(1);
+        let p2 = PaneId::from_raw(2);
+        // Move pane 1 after pane 2 inside the same window -> order [p2, p1].
+        engine
+            .pane_move(Some("dev:1.1"), "dev:1", None, None, None)
+            .unwrap();
+        assert_eq!(engine.windows[&first].layout.leaves(), vec![p2, p1]);
+        assert_rects_tile(&engine, first);
+        // Invalid same-window anchors leave layout intact.
+        assert!(
+            engine
+                .pane_move(
+                    Some("dev:1.1"),
+                    "dev:1",
+                    None,
+                    None,
+                    Some("dev:1.1".to_owned())
+                )
+                .is_err()
+        );
+        assert_eq!(engine.windows[&first].layout.leaves(), vec![p2, p1]);
+        // Move pane 1 across windows; process identity (pane id/terminal) stays.
+        engine
+            .window_new(
+                Some("dev"),
+                Some("other".to_owned()),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let destination = *engine
+            .windows
+            .keys()
+            .find(|id| **id != first)
+            .expect("second window");
+        engine
+            .pane_move(Some("dev:1.2"), "dev:2", None, None, None)
+            .unwrap();
+        assert_eq!(engine.windows[&first].layout.leaves(), vec![p2]);
+        assert_eq!(engine.windows[&destination].layout.leaves().len(), 2);
+        assert_eq!(engine.panes[&p1].window, destination);
+        assert!(engine.terminals.contains_key(&p1));
+        assert_rects_tile(&engine, first);
+        assert_rects_tile(&engine, destination);
+        // A single-pane window cannot reposition within itself.
+        assert!(
+            engine
+                .pane_move(Some("dev:1.1"), "dev:1", None, None, None)
+                .is_err()
+        );
+    }
+
+    fn assert_engine_invariants(engine: &Engine) {
+        for session in engine.sessions.values() {
+            assert!(!session.windows.is_empty());
+            let mut indices: Vec<u32> = session
+                .windows
+                .iter()
+                .filter_map(|id| engine.windows.get(id).map(|window| window.index))
+                .collect();
+            indices.sort_unstable();
+            assert_eq!(
+                indices,
+                (1..=indices.len() as u32).collect::<Vec<_>>(),
+                "window indices must be contiguous"
+            );
+            let mut sorted = session.windows.clone();
+            sorted.sort_by_key(|id| engine.windows.get(id).map_or(u32::MAX, |w| w.index));
+            assert_eq!(session.windows, sorted);
+            for window_id in &session.windows {
+                let window = engine.windows.get(window_id).expect("window");
+                assert_eq!(window.session, session.id);
+                let leaves = window.layout.leaves();
+                assert!(!leaves.is_empty());
+                let unique: HashSet<PaneId> = leaves.iter().copied().collect();
+                assert_eq!(unique.len(), leaves.len(), "duplicate panes in layout");
+                for pane_id in &leaves {
+                    let pane = engine.panes.get(pane_id).expect("pane exists");
+                    assert_eq!(pane.window, *window_id);
+                    assert!(engine.terminals.contains_key(pane_id));
+                }
+                let active = window.active_pane.expect("active pane");
+                assert!(unique.contains(&active));
+                if let Some(zoomed) = window.zoomed {
+                    assert!(unique.contains(&zoomed));
+                }
+                assert_rects_tile(engine, *window_id);
+            }
+        }
+        for (pane_id, pane) in &engine.panes {
+            let window = engine.windows.get(&pane.window).expect("pane window");
+            assert!(window.layout.leaves().contains(pane_id));
+        }
+    }
+
+    #[test]
+    fn seeded_workspace_operations_preserve_engine_invariants() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("dev".to_owned()), None, None)
+            .unwrap();
+        engine
+            .window_new(
+                Some("dev"),
+                Some("extra".to_owned()),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        engine.window_select(Some("dev"), "1").unwrap();
+        let mut seed = 0x51ee_d00d_1234_5678u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let directions = [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ];
+        for _ in 0..250 {
+            let pane_ids: Vec<PaneId> = {
+                let mut ids: Vec<PaneId> = engine.panes.keys().copied().collect();
+                ids.sort_by_key(|id| id.raw());
+                ids
+            };
+            let window_ids: Vec<WindowId> = {
+                let mut ids: Vec<WindowId> = engine
+                    .sessions
+                    .values()
+                    .find(|session| session.name == "dev")
+                    .map(|session| session.windows.clone())
+                    .unwrap_or_default();
+                ids.sort_by_key(|id| engine.windows.get(id).map_or(u32::MAX, |w| w.index));
+                ids
+            };
+            match next() % 11 {
+                0 if pane_ids.len() < 7 => {
+                    let direction = directions[(next() % 4) as usize];
+                    let _ = engine.pane_split(Some("dev"), direction, None, None, None, false);
+                }
+                1 if pane_ids.len() > 2 => {
+                    let id = pane_ids[(next() as usize) % pane_ids.len()];
+                    let _ = engine.pane_close(Some(&format!("%{}", id.raw())), Vec::new());
+                }
+                2 => {
+                    let direction = directions[(next() % 4) as usize];
+                    let grow = next() % 2 == 0;
+                    let _ = engine.pane_resize(Some("dev"), grow, direction, PaneSize::Percent(5));
+                }
+                3 if pane_ids.len() >= 2 => {
+                    let first = pane_ids[(next() as usize) % pane_ids.len()];
+                    let second = pane_ids[(next() as usize) % pane_ids.len()];
+                    if first != second {
+                        let _ = engine.pane_swap(
+                            Some(&format!("%{}", first.raw())),
+                            &format!("%{}", second.raw()),
+                        );
+                    }
+                }
+                4 if pane_ids.len() >= 2 && window_ids.len() >= 2 => {
+                    let pane = pane_ids[(next() as usize) % pane_ids.len()];
+                    let destination = window_ids[(next() as usize) % window_ids.len()];
+                    let destination_index = engine.windows[&destination].index;
+                    let _ = engine.pane_move(
+                        Some(&format!("%{}", pane.raw())),
+                        &format!("dev:{destination_index}"),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                5 if window_ids.len() < 5 => {
+                    let name = format!("w{}", next() % 10_000);
+                    let _ = engine.window_new(Some("dev"), Some(name), None, None, None, false);
+                }
+                6 if window_ids.len() > 2 => {
+                    let index =
+                        engine.windows[&window_ids[(next() as usize) % window_ids.len()]].index;
+                    let _ = engine.window_close(Some(&format!("dev:{index}")), Vec::new());
+                }
+                7 => {
+                    let offset = if next() % 2 == 0 { 1 } else { -1 };
+                    let _ = engine.window_shift(Some("dev"), offset);
+                }
+                8 => {
+                    let focus = match next() % 6 {
+                        0 => FocusDirection::Left,
+                        1 => FocusDirection::Right,
+                        2 => FocusDirection::Up,
+                        3 => FocusDirection::Down,
+                        4 => FocusDirection::Next,
+                        _ => FocusDirection::Last,
+                    };
+                    let _ = engine.pane_focus(Some("dev"), focus);
+                }
+                9 => {
+                    let _ = engine.pane_zoom(Some("dev"), None);
+                }
+                _ => {
+                    let selection = match next() % 4 {
+                        0 => "next".to_owned(),
+                        1 => "prev".to_owned(),
+                        2 => "last".to_owned(),
+                        _ => (1 + next() % 4).to_string(),
+                    };
+                    let _ = engine.window_select(Some("dev"), &selection);
+                }
+            }
+            assert_engine_invariants(&engine);
+        }
+    }
+
+    #[test]
+    fn closing_active_pane_updates_focus_and_geometry() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("dev".to_owned()), None, None)
+            .unwrap();
+        engine
+            .pane_split(Some("dev"), Direction::Right, None, None, None, false)
+            .unwrap();
+        let window = *engine.windows.keys().next().expect("window");
+        let leaves = engine.windows[&window].layout.leaves();
+        let active = engine.windows[&window].active_pane.expect("active");
+        assert_eq!(leaves.len(), 2);
+        engine.pane_close(Some("dev:1.2"), Vec::new()).unwrap();
+        assert!(!engine.panes.contains_key(&active));
+        let remaining = engine.windows[&window].layout.leaves();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            engine.windows[&window].active_pane,
+            remaining.first().copied()
+        );
+        assert_rects_tile(&engine, window);
     }
 }

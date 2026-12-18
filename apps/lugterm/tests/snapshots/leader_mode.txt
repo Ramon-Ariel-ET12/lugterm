@@ -23,6 +23,6 @@
 │                                           ││                                           │
 │                                           ││                                           │
 │                                           ││                                           │
-│                                           ││      LEADER: waiting for key (? for help) │
+│                                      LEADER: waiting for key (? for help · Esc cancel) │
 ╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- LEADER │ development │ [1:editor*] 2:logs              1 running │ 2 panes │ ● connected
+LEADER │ development │ [1:editor*] 2:logs                1 running │ 2 panes │ ● connected

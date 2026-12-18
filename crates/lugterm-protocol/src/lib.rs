@@ -303,6 +303,13 @@ pub enum Request {
         /// Place after this window target.
         after: Option<String>,
     },
+    /// Shift a window by a relative offset in the window order.
+    WindowShift {
+        /// Window/session target; session targets resolve the active window.
+        target: Option<String>,
+        /// Relative index offset (-1 moves left, +1 moves right).
+        offset: i32,
+    },
     /// Move a window to another session.
     WindowMove {
         /// Window target.

@@ -166,10 +166,18 @@ pub async fn attach(
                                 break;
                             }
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            // A transient read interruption must not silently
+                            // kill keyboard input for the rest of the attach.
+                            tracing::debug!(%err, "input read failed");
+                            thread::sleep(Duration::from_millis(20));
+                        }
                     },
                     Ok(false) => continue,
-                    Err(_) => break,
+                    Err(err) => {
+                        tracing::debug!(%err, "input poll failed");
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
         });
@@ -406,7 +414,7 @@ pub async fn attach(
                             .as_ref()
                             .map(|snap| Keymap::from_ui(&snap.ui))
                             .unwrap_or_default();
-                        if workspace.expire(now, keymap.timeout)
+                        if workspace.expire(now)
                             && render_frame(
                                 snapshot.as_ref(),
                                 &manager,
@@ -438,6 +446,10 @@ pub async fn attach(
                                 help_prefix_pending = false;
                                 if matches!(key.code, KeyCode::Char('?')) {
                                     help.close();
+                                }
+                                if key.code == KeyCode::Esc {
+                                    // Escape cancels the pending leader chord
+                                    // without closing the help overlay itself.
                                 }
                                 if render_frame(
                                     snapshot.as_ref(),
@@ -637,7 +649,7 @@ pub async fn attach(
                             continue;
                         }
                         if leader_matches(leader, &key) {
-                            workspace.begin_leader(now, keymap.timeout);
+                            workspace.begin_leader(now);
                             if render_frame(
                                 snapshot.as_ref(),
                                 &manager,
@@ -680,11 +692,7 @@ pub async fn attach(
             }
             _ = manager_tick.tick() => {
                 let now = Instant::now();
-                let keymap = snapshot
-                    .as_ref()
-                    .map(|snap| Keymap::from_ui(&snap.ui))
-                    .unwrap_or_default();
-                if workspace.expire(now, keymap.timeout)
+                if workspace.expire(now)
                     && render_frame(
                         snapshot.as_ref(),
                         &manager,
@@ -1052,6 +1060,14 @@ fn workspace_action_request(
             "Window reordered",
             "Reordering window…",
         ),
+        WorkspaceAction::ShiftWindow { target, offset } => (
+            Request::WindowShift {
+                target: Some(target.clone()),
+                offset: *offset,
+            },
+            "Window reordered",
+            "Reordering window…",
+        ),
         WorkspaceAction::MoveWindow {
             target,
             to_session,
@@ -1088,6 +1104,17 @@ fn workspace_action_request(
             },
             "Pane closed",
             "Closing pane…",
+        ),
+        WorkspaceAction::MovePane { target, to_window } => (
+            Request::PaneMove {
+                target: Some(target.clone()),
+                to_window: to_window.clone(),
+                index: None,
+                before: None,
+                after: None,
+            },
+            "Pane moved",
+            "Moving pane…",
         ),
         WorkspaceAction::ZoomPane { target, mode } => (
             Request::PaneZoom {
@@ -1458,6 +1485,7 @@ async fn execute_manager_command(
             .await?;
         }
         ManagerCommand::ResizePane { target, grow } => {
+            let direction = resize_direction_for(snapshot, &target, grow);
             send_action(
                 writer,
                 next_id,
@@ -1466,7 +1494,7 @@ async fn execute_manager_command(
                 Request::PaneResize {
                     target: Some(pane_target(&target)),
                     grow,
-                    direction: Direction::Right,
+                    direction,
                     amount: PaneSize::Percent(5),
                 },
             )
@@ -1539,6 +1567,56 @@ fn window_target(id: &str) -> String {
     }
     let raw = id.strip_prefix('w').unwrap_or(id);
     format!("@{raw}")
+}
+
+/// Picks a horizontal boundary when one exists, otherwise a vertical one.
+/// Manager `+`/`-` have no direction key, so use the selected pane's geometry
+/// from the latest snapshot and fall back to right for off-window panes.
+fn resize_direction_for(snapshot: Option<&Snapshot>, pane_id: &str, grow: bool) -> Direction {
+    let Some(pane) =
+        snapshot.and_then(|snapshot| snapshot.panes.iter().find(|pane| pane.id == pane_id))
+    else {
+        return Direction::Right;
+    };
+    let width = snapshot.map_or(0, |snapshot| snapshot.width);
+    let height = snapshot.map_or(0, |snapshot| snapshot.height);
+    let has_right = pane.x.saturating_add(pane.width) < width;
+    let has_left = pane.x > 0;
+    let has_down = pane.y.saturating_add(pane.height) < height;
+    let has_up = pane.y > 0;
+    let horizontal = if grow {
+        if has_right {
+            Some(Direction::Right)
+        } else if has_left {
+            Some(Direction::Left)
+        } else {
+            None
+        }
+    } else if has_right {
+        Some(Direction::Right)
+    } else if has_left {
+        Some(Direction::Left)
+    } else {
+        None
+    };
+    if let Some(direction) = horizontal {
+        return direction;
+    }
+    if grow {
+        if has_down {
+            Direction::Down
+        } else if has_up {
+            Direction::Up
+        } else {
+            Direction::Right
+        }
+    } else if has_down {
+        Direction::Down
+    } else if has_up {
+        Direction::Up
+    } else {
+        Direction::Right
+    }
 }
 
 fn pane_target(id: &str) -> String {
@@ -1747,6 +1825,41 @@ mod tests {
         assert!(!leader_matches(leader, &ctrl_space));
         let plain_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
         assert!(!leader_matches(leader, &plain_space));
+    }
+
+    #[test]
+    fn normal_key_encoding_preserves_escape_and_terminal_sequences() {
+        assert_eq!(
+            encode_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false),
+            vec![0x1b]
+        );
+        assert_eq!(
+            encode_key(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                false
+            ),
+            vec![0x03]
+        );
+        assert_eq!(
+            encode_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), false),
+            vec![0x1b, b'x']
+        );
+        assert_eq!(
+            encode_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), false),
+            b"\x1b[A".to_vec()
+        );
+        assert_eq!(
+            encode_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true),
+            b"\x1bOA".to_vec()
+        );
+        assert_eq!(
+            encode_key(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), false),
+            b"\x1b[5~".to_vec()
+        );
+        assert_eq!(
+            encode_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false),
+            vec![b'\r']
+        );
     }
 
     #[test]

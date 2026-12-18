@@ -40,7 +40,7 @@ lugterm config validate [FILE]
   `--effective` is accepted and matches the default behavior.
 - `config get KEY` accepts `leader`, `shell`, `scrollback`, `hooks`, `ui`, and
   dotted UI keys such as `ui.status.position`, `ui.theme.preset`,
-  `ui.manager.width`, `ui.keybindings.manager`, and `ui.keybindings.timeout-ms`.
+  `ui.manager.width`, `ui.keybindings.manager`, and `ui.keybindings.last-window`.
 - `config validate [FILE]` validates syntax and values. Errors include
   `file:line:column` and exit with code `8`.
 

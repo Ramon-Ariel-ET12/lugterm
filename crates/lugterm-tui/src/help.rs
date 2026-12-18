@@ -73,7 +73,24 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
         row(p(PrefixAction::NewWindow), "Create a new window"),
         row(p(PrefixAction::NextWindow), "Select next window"),
         row(p(PrefixAction::PreviousWindow), "Select previous window"),
+        row(
+            p(PrefixAction::LastWindow),
+            "Return to previously active window",
+        ),
         row(format!("{prefix}  1-9"), "Select window by index"),
+        row(
+            p(PrefixAction::CloseWindow),
+            "Close active window (confirm)",
+        ),
+        row(p(PrefixAction::RenameWindow), "Rename active window"),
+        row(
+            format!(
+                "{prefix}  {} / {}",
+                keymap.key_for(PrefixAction::MoveWindowLeft),
+                keymap.key_for(PrefixAction::MoveWindowRight)
+            ),
+            "Move active window left / right",
+        ),
         row(p(PrefixAction::SplitRight), "Split pane right"),
         row(p(PrefixAction::SplitDown), "Split pane down"),
         row(
@@ -88,33 +105,48 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
         ),
         row(
             format!(
-                "{prefix}  {} / {}",
-                keymap.key_for(PrefixAction::NextPane),
-                keymap.key_for(PrefixAction::LastPane)
+                "{prefix}  {} {} {} {}",
+                keymap.key_for(PrefixAction::GrowLeft),
+                keymap.key_for(PrefixAction::GrowDown),
+                keymap.key_for(PrefixAction::GrowUp),
+                keymap.key_for(PrefixAction::GrowRight)
             ),
-            "Focus next / previous focused pane",
+            "Grow active pane left / down / up / right (5%)",
         ),
-        row(p(PrefixAction::ClosePane), "Close active pane"),
+        row(
+            format!(
+                "{prefix}  {} {} {} / {}",
+                keymap.key_for(PrefixAction::NextPane),
+                keymap.key_for(PrefixAction::PreviousPane),
+                keymap.key_for(PrefixAction::LastPane),
+                keymap.key_for(PrefixAction::MovePane)
+            ),
+            "Next / previous / last pane; move pane to window",
+        ),
+        row(p(PrefixAction::ClosePane), "Close active pane (confirm)"),
         row(p(PrefixAction::ZoomPane), "Toggle pane zoom"),
         row(
             p(PrefixAction::ResizePane),
-            "Enter resize mode (+/- boundary)",
+            "Enter resize mode (repeatable arrow adjustments)",
         ),
         row(p(PrefixAction::Visual), "Enter visual pane selection"),
         row(p(PrefixAction::Copy), "Enter copy / scrollback mode"),
         HelpEntry::Section("Mode keys".to_owned()),
-        row("VISUAL: h j k l / arrows".to_owned(), "Move pane selection"),
         row(
-            "VISUAL: Enter / s / Esc".to_owned(),
-            "Focus / swap / cancel",
+            "VISUAL: h j k l / arrows / Tab / Shift-Tab".to_owned(),
+            "Move pane selection",
+        ),
+        row(
+            "VISUAL: Enter / s / m / Esc".to_owned(),
+            "Focus / swap with original / move to window / cancel",
         ),
         row(
             "RESIZE: arrows h j k l".to_owned(),
-            "Grow active pane by 5%",
+            "Grow active pane toward direction by 5%",
         ),
         row(
             "RESIZE: Shift+arrows / H J K L".to_owned(),
-            "Shrink active pane by 5%",
+            "Shrink active pane from that side by 5%",
         ),
         row("RESIZE: Enter / Esc".to_owned(), "Leave resize mode"),
         row("COPY: ↑ ↓ / PgUp PgDn".to_owned(), "Scroll captured lines"),
@@ -124,7 +156,7 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
         ),
         row(
             "COMMAND: :".to_owned(),
-            "Commands: split, close-pane, zoom, resize, focus, new-window, rename-window, move-window, session, detach, help",
+            "Commands: new-window, next/prev/last-window, move-window-left/right, split, close-pane, move-pane, zoom, resize/shrink, focus, rename-window, move-window, session, detach, help",
         ),
         row(
             "PROMPT: Enter / Esc / Ctrl-U".to_owned(),
@@ -293,6 +325,49 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn entries_cover_every_configured_prefix_action_and_new_mode_hints() {
+        let keymap = Keymap::default();
+        let entries = help_entries("M-space", &keymap);
+        let all_keys: String = entries
+            .iter()
+            .map(|entry| match entry {
+                HelpEntry::Shortcut { keys, description } => {
+                    format!("{keys} :: {description}")
+                }
+                HelpEntry::Section(title) => title.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for action in [
+            PrefixAction::LastWindow,
+            PrefixAction::CloseWindow,
+            PrefixAction::RenameWindow,
+            PrefixAction::MoveWindowLeft,
+            PrefixAction::MoveWindowRight,
+            PrefixAction::PreviousPane,
+            PrefixAction::MovePane,
+            PrefixAction::GrowLeft,
+            PrefixAction::GrowDown,
+            PrefixAction::GrowUp,
+            PrefixAction::GrowRight,
+            PrefixAction::ClosePane,
+            PrefixAction::ZoomPane,
+            PrefixAction::Visual,
+        ] {
+            let key = keymap.key_for(action);
+            assert!(
+                all_keys.contains(&format!("Alt+Space  {key}"))
+                    || all_keys.contains(&key.to_string()),
+                "help missing binding for {action:?} key {key}"
+            );
+        }
+        assert!(all_keys.contains("Close active pane (confirm)"));
+        assert!(all_keys.contains("VISUAL: Enter / s / m / Esc"));
+        assert!(all_keys.contains("RESIZE: Shift+arrows / H J K L"));
+        assert!(all_keys.contains("move-window-left/right"));
     }
 
     #[test]

@@ -38,7 +38,7 @@ ui {
 
     status {
         position "bottom"            // bottom | top | hidden
-        max-windows 4                // 1..=32 visible window entries
+        max-windows 8                // 1..=32 visible window entries
         compact #false               // index-only window list when #true
         left "mode" "session" "window-list"
         center
@@ -99,6 +99,11 @@ ui {
         new-window "c"
         next-window "n"
         previous-window "p"
+        last-window "b"
+        close-window "&"
+        rename-window "t"
+        move-window-left "<"
+        move-window-right ">"
         split-right "%"
         split-down "\""
         focus-left "h"
@@ -106,7 +111,13 @@ ui {
         focus-up "k"
         focus-right "l"
         next-pane "o"
+        previous-pane "O"
         last-pane ";"
+        move-pane "M"
+        grow-left "H"
+        grow-down "J"
+        grow-up "K"
+        grow-right "L"
         close-pane "x"
         zoom-pane "z"
         window-select "w"
@@ -116,7 +127,6 @@ ui {
         copy "["
         command ":"
         search "/"
-        timeout-ms 1500              // 200..=10000 ms
     }
 
     theme {
@@ -174,7 +184,7 @@ exact basenames only. See [Activity](/lugterm/advanced/activity/).
 | Node | Arguments | Default |
 |---|---|---|
 | `position` | `"bottom"`, `"top"`, or `"hidden"` | `"bottom"` |
-| `max-windows` | integer 1..=32 | `4` |
+| `max-windows` | integer 1..=32 | `8` |
 | `compact` | boolean | `#false` |
 | `left` / `center` / `right` | zero or more component names | see below |
 | `separator` | one string | `"│"` |
@@ -188,8 +198,11 @@ The window list shows `index:name`, wraps the active window in `[brackets]`
 with primary emphasis, appends the configured `window-running` marker (default
 `*`) when a window has a running pane, keeps the active window visible, and
 limits entries to `max-windows` with `+N` overflow counts. `compact #true` shows
-indices only. The bar hides below 20 columns or 3 rows; narrow layouts drop
-right-hand components first while preserving the mode indicator.
+indices only. The bar hides below 20 columns or 3 rows. With tight width, right
+components drop first, then center, then non-mode left components; tabs receive
+the flexible remainder, long inactive names ellipsize with Unicode width, and
+the active window name is preserved ahead of truncation (its running marker may
+drop first if needed).
 
 ### Modes and symbols
 
@@ -204,15 +217,20 @@ right-hand components first while preserving the mode indicator.
 
 `keybindings` configures the single character pressed after the leader prefix.
 Each value must be one printable non-space character; every effective binding
-across all actions must be unique. `timeout-ms` (200..=10000, default 1500)
-controls how long a pending leader sequence waits before expiring with feedback.
+across all 34 actions must be unique. There is **no keybinding timeout**: a
+pending leader waits until a valid action, `Esc`, invalid-key feedback, or a
+second leader press. Legacy `timeout-ms` (integer `0`–`60000`) is accepted and
+ignored for older configs; it has no effect and is omitted by `config show`.
 
 Actions: `manager`, `help`, `detach`, `new-window`, `next-window`,
-`previous-window`, `split-right`, `split-down`, `focus-left`, `focus-down`,
-`focus-up`, `focus-right`, `next-pane`, `last-pane`, `close-pane`, `zoom-pane`,
-`window-select`, `session-select`, `resize-pane`, `visual`, `copy`, `command`,
-`search`. Window index shortcuts `1`–`9` are fixed, as are keys inside
-selectors, prompts, command/copy/visual/resize modes, the Manager, and help.
+`previous-window`, `last-window`, `close-window`, `rename-window`,
+`move-window-left`, `move-window-right`, `split-right`, `split-down`,
+`focus-left`, `focus-down`, `focus-up`, `focus-right`, `next-pane`,
+`previous-pane`, `last-pane`, `move-pane`, `grow-left`, `grow-down`, `grow-up`,
+`grow-right`, `close-pane`, `zoom-pane`, `window-select`, `session-select`,
+`resize-pane`, `visual`, `copy`, `command`, `search`. Window index shortcuts
+`1`–`9` are fixed, as are keys inside selectors, prompts, command/copy/visual/
+resize modes, the Manager, and help.
 
 ### Floating manager and help
 
@@ -236,7 +254,7 @@ Not parsed by the current build (unknown nodes are rejected):
 
 - Declarative KDL layout files (tabs, splits, floating/stacked panes,
   parameters/templates).
-- Mode/manager keybinding tables beyond leader-prefix actions and timeout.
+- Mode/manager keybinding tables beyond the configurable leader-prefix actions.
 - Which-key or command palette settings.
 - Status format templates and refresh intervals.
 - Project/session/window/pane scopes, modular imports, and variables.

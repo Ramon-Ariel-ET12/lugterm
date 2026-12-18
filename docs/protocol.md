@@ -33,6 +33,11 @@ After handshake:
   `ServerMessage::Closed { reason }`.
 - Request correlation is by `id`; responses on a connection preserve request
   order because each connection task processes requests serially.
+- Session targets in pane/window requests (`$N`) are resolved against the
+  authoritative active window/pane at execution time. TUI actions that mean
+  "active pane/window" use these targets rather than stale snapshot IDs.
+- `WindowShift { target, offset }` moves a window by a relative order offset;
+  session targets resolve the active window server-side.
 
 ## DTO ownership
 
@@ -59,7 +64,7 @@ After handshake:
 |---|---|
 | Server | `Status`, `Ping`, `ServerStop`, `ReloadConfig` |
 | Sessions | `SessionNew`, `SessionList`, `SessionAttach`, `SessionDetach`, `SessionSwitch`, `SessionRename`, `SessionClose`, `SessionExport`, `SessionImport`, group add/remove/list/delete |
-| Windows | `WindowNew`, `WindowList`, `WindowSelect`, `WindowRename`, `WindowClose`, `WindowReorder`, `WindowMove` |
+| Windows | `WindowNew`, `WindowList`, `WindowSelect`, `WindowRename`, `WindowClose`, `WindowReorder`, `WindowShift`, `WindowMove` |
 | Panes | `PaneSplit`, `PaneClose`, `PaneFocus`, `PaneSelect`, `PaneSwap`, `PaneMove`, `PaneZoom`, `PaneResize`, `PaneList`, `PaneHide`, `PaneShow`, `PaneMark`, `PaneCapture`, `PaneSend` |
 | Buffers | list/show/set/paste/delete |
 | Hooks | list/add/remove/test |

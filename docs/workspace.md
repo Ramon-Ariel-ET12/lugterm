@@ -26,6 +26,7 @@ lugterm/
 │   ├── lugterm-runtime/        PTY, framing, Unix server, client
 │   └── lugterm-tui/            pure TUI renderer, themes, Manager, modes
 ├── docs/                       internal engineering documentation (this directory)
+├── scripts/                    developer validation (validate-release-tui.sh)
 └── web/                        public documentation site (Astro/Starlight/Bun)
 ```
 
@@ -120,15 +121,18 @@ Pure presentation layer with no I/O, runtime, or tokio dependency:
 - `ansi.rs`: parses server-rendered ANSI lines into canvas cells.
 - `theme.rs`: preset/override palette resolution and color-capability fallback
   (truecolor/256/16/mono); preserves terminal-default transparency.
-- `keymap.rs`: configurable leader-prefix `Keymap`, `PrefixAction`, timeout.
+- `keymap.rs`: configurable 34-action leader-prefix `Keymap`/`PrefixAction` with no keybinding timeout.
 - `manager.rs`: pure Lugterm Manager state machine, fuzzy search, prompts,
   confirmations, selection recovery.
-- `workspace.rs`: non-Manager modes — leader pending/expiry, flash feedback,
-  session/window selectors, prompts, confirmations, command parser, visual
-  selection, copy/scrollback state, resize mode.
+- `workspace.rs`: non-Manager modes — persistent leader pending/cancel, flash
+  feedback, session/window selectors, prompts, confirmations (including pane and
+  window close confirmation), command parser, visual selection with swap/move
+  feedback, copy/scrollback state, directional resize mode.
 - `help.rs`: scrollable shortcut overlay generated from the active keymap.
-- `render.rs`: composes pane cards, visual highlights, status bar/window list,
-  overlays/input bars, flash toasts, Manager and help.
+- `render.rs`: composes pane cards, visual highlights/persistent mode hints,
+  adaptive status bar/window list (flexible tab budget, active priority,
+  ellipsis/Unicode, `+N` overflow), overlays/input bars, flash toasts, Manager
+  and help.
 
 ## Dependency graph
 

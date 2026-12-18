@@ -582,7 +582,7 @@ fn workspace_with_leader(snapshot: &Snapshot, key: KeyCode) -> (WorkspaceUi, std
     let now = std::time::Instant::now();
     let keymap = Keymap::default();
     let mut workspace = WorkspaceUi::new();
-    workspace.begin_leader(now, keymap.timeout);
+    workspace.begin_leader(now);
     let _ = workspace.handle_leader_key(&leader_key(key), Some(snapshot), &keymap, now);
     (workspace, now)
 }
@@ -627,7 +627,7 @@ fn leader_mode_snapshot() {
     let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
     let now = std::time::Instant::now();
     let mut workspace = WorkspaceUi::new();
-    workspace.begin_leader(now, std::time::Duration::from_millis(1500));
+    workspace.begin_leader(now);
     let manager = Manager::new();
     let help = HelpOverlay::new();
     let mode = effective_mode(&help, &manager, &workspace);

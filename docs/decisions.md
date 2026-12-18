@@ -61,12 +61,82 @@ portable API, so leaving them untouched is the only cross-terminal solution.
 **Context:** Leader chords need discoverability and must never leak to shells.
 
 **Decision:** Default leader is `Alt+Space` (`M-space`); pressing it shows a
-`LEADER` status label and pending toast, with configurable timeout, invalid-key
-feedback, and second-leader cancellation. Leader-prefix actions are configurable
-in `ui.keybindings`.
+`LEADER` status label and persistent pending hint. Pending leader state has no
+application-level timeout: it waits until a valid action, explicit `Esc`
+cancellation, invalid-key feedback, or another leader press. The prefix map
+exposes 34 configurable actions in `ui.keybindings`; the legacy `timeout-ms`
+node is accepted and ignored for configuration compatibility.
 
-**Consequences:** Users get immediate feedback and safe input routing. Keys
-inside modes/Manager remain fixed in this release (documented limitation).
+**Consequences:** Users never wait for arbitrary expiry and can pause after the
+leader as long as needed. crossterm remains responsible for decoding terminal
+escape sequences, so removing the leader timeout does not break Escape or arrow
+key handling. Keys inside modes/Manager remain fixed in this release.
+
+## ADR-012 — Coherent keyboard hierarchy, directional resize, and statusline allocation
+
+**Context:** The earlier keymap lacked direct access to several window and pane
+operations, resizing ignored direction, visual mode feedback was transient, and
+the status bar discarded whole tab lists before shrinking badges. Rapid key
+sequences could also send stale explicit pane/window targets from client
+snapshots.
+
+**Decision:**
+
+- Organize leader actions by domain: window creation/navigation/order/rename/
+  close (`c`, `n`/`p`/`b`, `1`–`9`, `<`/`>`, `&`, `t`, `w`), pane focus/cycle/
+  move/grow (`h`/`j`/`k`/`l`, `o`/`O`/`;`, `M`, `H`/`J`/`K`/`L`), pane close
+  with confirmation (`x`), split (`%`/`"`), resize mode (`r`), visual (`v`),
+  copy (`[`), command (`:`), search (`/`), manager (`m`), help (`?`), detach
+  (`d`). Lowercase focus vs uppercase direct grow mirrors the resize-mode
+  lowercase grow / uppercase shrink convention.
+- Layout resize moves the nearest boundary in the pressed direction; grow
+  expands toward that direction, shrink contracts from it. Impossible
+  boundaries return a clear error without mutating geometry.
+- Visual mode supports arrows/`h/j/k/l` and `Tab`/`Shift-Tab`, shows a persistent
+  hint naming both original and selected panes, swaps (`s`), moves (`m` to a
+  window prompt), focuses (`Enter`), and cancels (`Esc`).
+- Close pane/window direct actions always confirm. Window indices are contiguous
+  after close/reorder/shift/move, closing the active window prefers the next
+  window then the previous one.
+- Active pane/window actions without an explicit visual/selector target use
+  server-resolved session targets; `WindowShift` handles relative reordering
+  server-side. Explicit targets remain for confirmed selector operations and
+  visual selections.
+- Status bar uses a flexible solver: right badges drop first, then center, then
+  non-mode left components; a fair share is reserved for tabs; active tab name is
+  preserved (running marker may drop first); inactive names ellipsize with
+  Unicode width; overflow is summarized with `+N`. Default `max-windows` is 8,
+  outer padding is removed, and tabs are navigation-first.
+
+**Consequences:** Operations are easier to discover and remember, resizing is
+predictable in nested layouts, visual swaps/moves preserve live processes, and
+rapid input cannot easily act on stale pane/window identities. Mode-internal
+keys remain fixed in this release.
+
+## ADR-013 — Tmux-driven TUI harness and isolated Release validation
+
+**Context:** PTY unit harnesses are useful but do not exercise rendered
+terminal output through an external terminal multiplexer. Release binaries can
+also be confused with an older running server, invalidating manual validation.
+
+**Decision:** Keep tmux only as an isolated black-box terminal harness
+(`TMUX_TMPDIR`, unique `-L`, `-f /dev/null`): `apps/lugterm/tests/tmux_tui.rs`
+launches the real binary inside detached tmux sessions, drives keys with
+`send-keys`, inspects frames with `capture-pane`, resizes with `resize-window`,
+and verifies authoritative CLI state alongside rendered output. Production code
+never invokes tmux.
+
+`scripts/validate-release-tui.sh` builds Release, stops any prior server on a
+dedicated isolated validation socket and verifies exit, starts the fresh
+Release binary, verifies `/proc/<pid>/exe` (with a limited fallback elsewhere),
+runs a tmux-hosted attach workflow against that exact server, runs the full TUI
+suites with `LUGTERM_TEST_BIN`, then stops the server and verifies exit. It
+never uses the user's default socket, XDG state, or tmux server.
+
+**Consequences:** Interaction regressions are reproducible at both engine and
+rendered-terminal levels, and Release validation cannot silently test an old
+running server. tmux and python3 are optional developer/test tools; tmux tests
+skip when tmux is unavailable.
 
 ## ADR-006 — Linux `/proc` activity with portable fallback
 
