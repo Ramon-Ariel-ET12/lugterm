@@ -479,19 +479,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn shell_descendant_sharing_process_group_reports_running() {
-        use std::os::unix::process::CommandExt as _;
         use std::process::{Command, Stdio};
 
-        let mut command = Command::new("/bin/sh");
+        // `setsid` gives the shell a fresh session and process group without a
+        // controlling terminal, mirroring a real PTY pane and isolating the
+        // test from the surrounding runner session.
+        let mut command = Command::new("setsid");
         command
-            .args(["-lc", "sleep 0.4"])
+            .args(["/bin/sh", "-lc", "sleep 0.4"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
-        let mut child = command
-            .spawn()
-            .expect("spawn shell in its own process group");
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("spawn shell in a new session");
         let mut activity = ProcessActivity::default();
         for _ in 0..50 {
             activity = inspect_pane(Some(child.id()), Some("sleep 0.4"), false, None, &config());
