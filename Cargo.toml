@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "lugterm-sdk"]
+members = ["apps/lugterm", "crates/*"]
 resolver = "3"
 
 [workspace.package]
@@ -10,40 +10,12 @@ license = "MIT"
 repository = "https://github.com/Ramon-Ariel-ET12/lugterm"
 authors = ["Ramon-Ariel-ET12 <128050805+Ramon-Ariel-ET12@users.noreply.github.com>"]
 
-[workspace.lints.rust]
-unsafe_code = "forbid"
-
-[workspace.lints.clippy]
-dbg_macro = "deny"
-todo = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-
-[package]
-name = "lugterm"
-description = "A modern, keyboard-first terminal multiplexer with a powerful CLI and Rust-native plugin SDK"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-authors.workspace = true
-
-[lib]
-name = "lugterm"
-path = "src/lib.rs"
-
-[[bin]]
-name = "lugterm"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 clap_complete_nushell = "4.6"
 crossterm = "0.29"
 kdl = "6"
-lugterm-sdk = { path = "lugterm-sdk", version = "0.1.0" }
 portable-pty = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -54,12 +26,26 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-width = "0.2"
 vte = "0.15"
 
-[target.'cfg(unix)'.dependencies]
+# Unix-only dependencies
 nix = { version = "0.32", features = ["signal"] }
-
-[target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 nix028 = { package = "nix", version = "0.28", features = ["term"] }
 
-[lints]
-workspace = true
+# Internal workspace crates
+lugterm-sdk = { path = "crates/lugterm-sdk", version = "0.1.0" }
+lugterm-terminal = { path = "crates/lugterm-terminal", version = "0.1.0" }
+lugterm-layout = { path = "crates/lugterm-layout", version = "0.1.0" }
+lugterm-config = { path = "crates/lugterm-config", version = "0.1.0" }
+lugterm-protocol = { path = "crates/lugterm-protocol", version = "0.1.0" }
+lugterm-engine = { path = "crates/lugterm-engine", version = "0.1.0" }
+lugterm-runtime = { path = "crates/lugterm-runtime", version = "0.1.0" }
+lugterm-tui = { path = "crates/lugterm-tui", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "deny"

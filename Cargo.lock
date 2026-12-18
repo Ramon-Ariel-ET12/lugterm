@@ -350,9 +350,13 @@ dependencies = [
  "clap_complete",
  "clap_complete_nushell",
  "crossterm",
- "kdl",
  "libc",
+ "lugterm-config",
+ "lugterm-layout",
+ "lugterm-protocol",
+ "lugterm-runtime",
  "lugterm-sdk",
+ "lugterm-tui",
  "nix 0.28.0",
  "nix 0.32.0",
  "portable-pty",
@@ -363,7 +367,65 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width 0.2.3",
- "vte",
+]
+
+[[package]]
+name = "lugterm-config"
+version = "0.1.0"
+dependencies = [
+ "kdl",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lugterm-engine"
+version = "0.1.0"
+dependencies = [
+ "lugterm-config",
+ "lugterm-layout",
+ "lugterm-protocol",
+ "lugterm-sdk",
+ "lugterm-terminal",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "lugterm-layout"
+version = "0.1.0"
+dependencies = [
+ "lugterm-sdk",
+ "serde",
+]
+
+[[package]]
+name = "lugterm-protocol"
+version = "0.1.0"
+dependencies = [
+ "lugterm-config",
+ "lugterm-layout",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lugterm-runtime"
+version = "0.1.0"
+dependencies = [
+ "lugterm-config",
+ "lugterm-engine",
+ "lugterm-protocol",
+ "lugterm-sdk",
+ "nix 0.32.0",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -372,6 +434,27 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "lugterm-terminal"
+version = "0.1.0"
+dependencies = [
+ "unicode-width 0.2.3",
+ "vte",
+]
+
+[[package]]
+name = "lugterm-tui"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "lugterm-config",
+ "lugterm-layout",
+ "lugterm-protocol",
+ "lugterm-sdk",
+ "lugterm-terminal",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]

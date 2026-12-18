@@ -1,0 +1,21 @@
+[package]
+name = "lugterm-tui"
+description = "Pure terminal UI renderer, themes, keymap, Manager, and workspace modes for Lugterm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crossterm = { workspace = true }
+lugterm-config = { workspace = true }
+lugterm-layout = { workspace = true }
+lugterm-protocol = { workspace = true }
+lugterm-sdk = { workspace = true }
+lugterm-terminal = { workspace = true }
+unicode-width = { workspace = true }

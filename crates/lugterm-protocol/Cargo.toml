@@ -1,0 +1,20 @@
+[package]
+name = "lugterm-protocol"
+description = "Versioned IPC request, response, snapshot, and activity data types for Lugterm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lugterm-config = { workspace = true }
+lugterm-layout = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

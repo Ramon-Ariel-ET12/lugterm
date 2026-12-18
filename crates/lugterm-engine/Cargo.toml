@@ -1,0 +1,22 @@
+[package]
+name = "lugterm-engine"
+description = "Authoritative session, window, pane, buffer, hook, and layout state machine for Lugterm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lugterm-config = { workspace = true }
+lugterm-layout = { workspace = true }
+lugterm-protocol = { workspace = true }
+lugterm-sdk = { workspace = true }
+lugterm-terminal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
