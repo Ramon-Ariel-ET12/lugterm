@@ -15,5 +15,6 @@ pub mod help;
 pub mod keymap;
 pub mod manager;
 pub mod render;
+pub mod text;
 pub mod theme;
 pub mod workspace;

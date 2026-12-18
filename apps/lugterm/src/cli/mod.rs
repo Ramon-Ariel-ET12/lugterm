@@ -1098,6 +1098,23 @@ fn render_human(response: &ResponseData) -> String {
             )
         }
         ResponseData::Capture { content } => content.clone(),
+        ResponseData::PaneHistory { history } => {
+            let mut out: Vec<&str> = history
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect();
+            while out.last().is_some_and(|line| line.trim_end().is_empty()) {
+                out.pop();
+            }
+            if out.is_empty() {
+                String::new()
+            } else {
+                let mut text = out.join("\n");
+                text.push('\n');
+                text
+            }
+        }
         ResponseData::Buffers { buffers } => {
             if buffers.is_empty() {
                 return "no buffers\n".to_owned();

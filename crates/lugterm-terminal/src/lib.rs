@@ -44,6 +44,8 @@ pub struct Cell {
     pub bg: Color,
     /// Attribute bits.
     pub attrs: u8,
+    /// Whether the cell was explicitly written rather than left blank.
+    pub used: bool,
 }
 
 impl Cell {
@@ -54,8 +56,23 @@ impl Cell {
             fg: Color::Default,
             bg: Color::Default,
             attrs: 0,
+            used: false,
         }
     }
+}
+
+/// One terminal row in scrollback order, including styling and wrap metadata.
+///
+/// `wrapped` means this row is a continuation of the previous row because the
+/// logical line exceeded the terminal width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    /// Plain text with trailing blank cells removed (or full row when wrapped).
+    pub text: String,
+    /// ANSI SGR styled rendering of the row.
+    pub ansi: String,
+    /// Whether this row continues the previous row.
+    pub wrapped: bool,
 }
 
 /// Full terminal state plus escape parser.
@@ -75,12 +92,16 @@ impl Terminal {
 
     /// Feeds bytes from the PTY and returns response bytes to write back.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if !bytes.is_empty() {
+            self.screen.revision = self.screen.revision.wrapping_add(1);
+        }
         self.parser.advance(&mut self.screen, bytes);
         self.screen.take_responses()
     }
 
-    /// Resizes the terminal grid.
+    /// Resizes the terminal grid, reflowing main-screen history when width changes.
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.screen.revision = self.screen.revision.wrapping_add(1);
         self.screen.resize(cols, rows);
     }
 
@@ -137,6 +158,21 @@ impl Terminal {
         self.screen.capture(include_scrollback, lines)
     }
 
+    /// Returns all history rows (scrollback oldest first, then the visible grid).
+    pub fn history_rows(&self) -> Vec<HistoryRow> {
+        self.screen.history_rows()
+    }
+
+    /// Number of rows currently retained in scrollback.
+    pub fn scrollback_len(&self) -> usize {
+        self.screen.scrollback.len()
+    }
+
+    /// Monotonic terminal content revision, bumped on feed, resize, and reset.
+    pub fn revision(&self) -> u64 {
+        self.screen.revision
+    }
+
     /// Renders every row as an ANSI-styled string.
     pub fn render_ansi_lines(&self) -> Vec<String> {
         self.screen.render_ansi_lines()
@@ -144,22 +180,27 @@ impl Terminal {
 
     /// Resets the terminal state.
     pub fn reset(&mut self) {
+        let revision = self.screen.revision.wrapping_add(1);
         self.screen = Screen::new(
             self.screen.cols,
             self.screen.rows,
             self.screen.scrollback_limit,
         );
+        self.screen.revision = revision;
     }
 }
 
-type SavedScreen = Option<(Vec<Vec<Cell>>, (usize, usize), u64)>;
+type SavedScreen = Option<(Vec<Vec<Cell>>, Vec<bool>, (usize, usize), u64)>;
 
 struct Screen {
     cols: usize,
     rows: usize,
     grid: Vec<Vec<Cell>>,
+    grid_wrapped: Vec<bool>,
     scrollback: VecDeque<Vec<Cell>>,
+    scrollback_wrapped: VecDeque<bool>,
     scrollback_limit: usize,
+    revision: u64,
     /// Absolute line number at visible row zero.
     viewport_top_line: u64,
     cursor_x: usize,
@@ -190,8 +231,11 @@ impl Screen {
             cols,
             rows,
             grid: vec![vec![Cell::blank(); cols]; rows],
+            grid_wrapped: vec![false; rows],
             scrollback: VecDeque::new(),
+            scrollback_wrapped: VecDeque::new(),
             scrollback_limit,
+            revision: 0,
             viewport_top_line: 0,
             cursor_x: 0,
             cursor_y: 0,
@@ -224,25 +268,140 @@ impl Screen {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        self.grid.resize_with(rows, || vec![Cell::blank(); cols]);
-        for row in &mut self.grid {
-            row.resize(cols, Cell::blank());
+        if self.alt_screen {
+            self.grid.resize_with(rows, || vec![Cell::blank(); cols]);
+            for row in &mut self.grid {
+                row.resize(cols, Cell::blank());
+            }
+            self.grid_wrapped.resize(rows, false);
+            self.grid_wrapped.truncate(rows);
+            self.grid_wrapped.fill(false);
+            self.cols = cols;
+            self.rows = rows;
+            self.cursor_x = self.cursor_x.min(cols - 1);
+            self.cursor_y = self.cursor_y.min(rows - 1);
+            self.scroll_top = 0;
+            self.scroll_bottom = rows - 1;
+            self.wrap_pending = false;
+            if let Some((main_grid, main_wrapped, cursor, top_line)) = &mut self.main_saved {
+                let (mut reflowed, mut reflowed_wrapped) =
+                    reflow_rows(main_grid, main_wrapped, cols);
+                if reflowed.len() > rows {
+                    let start = reflowed.len().saturating_sub(rows);
+                    reflowed.drain(..start);
+                    reflowed_wrapped.drain(..start);
+                    *top_line = top_line.saturating_add(start as u64);
+                }
+                *main_grid = reflowed;
+                *main_wrapped = reflowed_wrapped;
+                cursor.0 = cursor.0.min(cols - 1);
+                cursor.1 = cursor.1.min(rows - 1);
+            }
+            return;
         }
+
+        let old_base = self
+            .viewport_top_line
+            .saturating_sub(self.scrollback.len() as u64);
+        let old_cursor_row = self.scrollback.len() + self.cursor_y;
+        let old_cursor_x = self.cursor_x;
+        let mut old_rows: Vec<Vec<Cell>> = Vec::with_capacity(old_cursor_row + self.rows);
+        let mut old_wrapped: Vec<bool> = Vec::with_capacity(old_cursor_row + self.rows);
+        for index in 0..self.scrollback.len() {
+            if let Some(row) = self.scrollback.get(index) {
+                old_rows.push(row.clone());
+                old_wrapped.push(self.scrollback_wrapped.get(index).copied().unwrap_or(false));
+            }
+        }
+        old_rows.extend(self.grid.iter().cloned());
+        old_wrapped.extend(self.grid_wrapped.iter().copied());
+
+        // Group historical rows into logical lines using continuation flags.
+        let mut groups: Vec<Vec<(Vec<Cell>, bool)>> = Vec::new();
+        let mut row_group: Vec<(usize, usize)> = Vec::with_capacity(old_rows.len());
+        for (index, row) in old_rows.into_iter().enumerate() {
+            let wrapped = old_wrapped.get(index).copied().unwrap_or(false);
+            if wrapped && !groups.is_empty() {
+                let group_index = groups.len() - 1;
+                let row_index = groups[group_index].len();
+                groups[group_index].push((row, wrapped));
+                row_group.push((group_index, row_index));
+            } else {
+                groups.push(vec![(row, false)]);
+                row_group.push((groups.len() - 1, 0));
+            }
+        }
+
+        let mut new_rows: Vec<Vec<Cell>> = Vec::new();
+        let mut new_wrapped: Vec<bool> = Vec::new();
+        let mut mapped_cursor = 0usize;
+        let mut mapped_cursor_x = 0usize;
+        let mut cursor_found = false;
+        let cursor_group = row_group.get(old_cursor_row).copied();
+
+        for (group_index, group) in groups.iter().enumerate() {
+            let mut flat: Vec<Cell> = Vec::new();
+            let mut row_offsets: Vec<usize> = Vec::with_capacity(group.len());
+            for (row, _) in group {
+                row_offsets.push(flat.len());
+                let keep = row_used_len(row);
+                flat.extend(row.iter().take(keep).copied());
+            }
+            let (wrapped_rows, offset_map) = wrap_cells(&flat, cols);
+            let row_base = new_rows.len();
+            if let Some((target_group, target_row)) = cursor_group
+                && target_group == group_index
+                && !cursor_found
+            {
+                let offset = row_offsets.get(target_row).copied().unwrap_or(0) + old_cursor_x;
+                let (local_row, local_col) = offset_map
+                    .get(offset)
+                    .copied()
+                    .unwrap_or((wrapped_rows.len().saturating_sub(1), 0));
+                mapped_cursor = row_base + local_row;
+                mapped_cursor_x = local_col.min(cols - 1);
+                cursor_found = true;
+            }
+            for (row_index, row) in wrapped_rows.into_iter().enumerate() {
+                new_rows.push(row);
+                new_wrapped.push(row_index > 0);
+            }
+        }
+
+        let new_total = new_rows.len();
+        let desired_start = mapped_cursor.saturating_sub(self.cursor_y);
+        let max_start = new_total.saturating_sub(rows);
+        let start = desired_start.min(max_start);
+        let mut new_scrollback = VecDeque::new();
+        let mut new_scrollback_wrapped = VecDeque::new();
+        for (index, row) in new_rows.iter().take(start).cloned().enumerate() {
+            new_scrollback.push_back(row);
+            new_scrollback_wrapped.push_back(new_wrapped.get(index).copied().unwrap_or(false));
+        }
+        let mut new_grid: Vec<Vec<Cell>> = new_rows.into_iter().skip(start).take(rows).collect();
+        let mut new_grid_wrapped: Vec<bool> =
+            new_wrapped.iter().skip(start).take(rows).copied().collect();
+        while new_grid.len() < rows {
+            new_grid.push(vec![Cell::blank(); cols]);
+            new_grid_wrapped.push(false);
+        }
+
         self.cols = cols;
         self.rows = rows;
-        self.cursor_x = self.cursor_x.min(cols - 1);
-        self.cursor_y = self.cursor_y.min(rows - 1);
+        self.grid = new_grid;
+        self.grid_wrapped = new_grid_wrapped;
+        self.scrollback = new_scrollback;
+        self.scrollback_wrapped = new_scrollback_wrapped;
+        self.viewport_top_line = old_base.saturating_add(start as u64);
+        while self.scrollback.len() > self.scrollback_limit {
+            self.scrollback.pop_front();
+            self.scrollback_wrapped.pop_front();
+        }
+        self.cursor_y = mapped_cursor.saturating_sub(start).min(rows - 1);
+        self.cursor_x = mapped_cursor_x.min(cols - 1);
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.wrap_pending = false;
-        if let Some((main_grid, cursor, _top_line)) = &mut self.main_saved {
-            main_grid.resize_with(rows, || vec![Cell::blank(); cols]);
-            for row in main_grid.iter_mut() {
-                row.resize(cols, Cell::blank());
-            }
-            cursor.0 = cursor.0.min(cols - 1);
-            cursor.1 = cursor.1.min(rows - 1);
-        }
     }
 
     fn blank_row(&self) -> Vec<Cell> {
@@ -255,6 +414,7 @@ impl Screen {
         }
         self.main_saved = Some((
             self.grid.clone(),
+            self.grid_wrapped.clone(),
             (self.cursor_x, self.cursor_y),
             self.viewport_top_line,
         ));
@@ -262,6 +422,7 @@ impl Screen {
         self.viewport_top_line = 0;
         if clear {
             self.grid = vec![self.blank_row(); self.rows];
+            self.grid_wrapped = vec![false; self.rows];
         }
         self.cursor_x = 0;
         self.cursor_y = 0;
@@ -274,13 +435,17 @@ impl Screen {
         if !self.alt_screen {
             return;
         }
-        if let Some((grid, (x, y), top_line)) = self.main_saved.take() {
+        if let Some((grid, wrapped, (x, y), top_line)) = self.main_saved.take() {
             self.grid = grid;
+            self.grid_wrapped = wrapped;
+            self.grid_wrapped.resize(self.rows, false);
+            self.grid_wrapped.truncate(self.rows);
             self.viewport_top_line = top_line;
             self.cursor_x = x.min(self.cols - 1);
             self.cursor_y = y.min(self.rows - 1);
         } else {
             self.grid = vec![self.blank_row(); self.rows];
+            self.grid_wrapped = vec![false; self.rows];
             self.viewport_top_line = 0;
         }
         self.alt_screen = false;
@@ -299,16 +464,23 @@ impl Screen {
                 && self.scrollback_limit > 0
                 && let Some(row) = self.grid.first().cloned()
             {
+                let wrapped = self.grid_wrapped.first().copied().unwrap_or(false);
                 self.scrollback.push_back(row);
+                self.scrollback_wrapped.push_back(wrapped);
                 while self.scrollback.len() > self.scrollback_limit {
                     self.scrollback.pop_front();
+                    self.scrollback_wrapped.pop_front();
                 }
             }
         }
         for y in top..bottom {
             self.grid[y] = self.grid[y + 1].clone();
+            self.grid_wrapped[y] = self.grid_wrapped.get(y + 1).copied().unwrap_or(false);
         }
         self.grid[bottom] = self.blank_row();
+        if let Some(flag) = self.grid_wrapped.get_mut(bottom) {
+            *flag = false;
+        }
     }
 
     fn scroll_down(&mut self, top: usize, bottom: usize) {
@@ -320,8 +492,12 @@ impl Screen {
         }
         for y in (top + 1..=bottom).rev() {
             self.grid[y] = self.grid[y - 1].clone();
+            self.grid_wrapped[y] = self.grid_wrapped.get(y - 1).copied().unwrap_or(false);
         }
         self.grid[top] = self.blank_row();
+        if let Some(flag) = self.grid_wrapped.get_mut(top) {
+            *flag = false;
+        }
     }
 
     fn line_feed(&mut self) {
@@ -330,6 +506,16 @@ impl Screen {
             self.scroll_up(self.scroll_top, self.scroll_bottom);
         } else if self.cursor_y + 1 < self.rows {
             self.cursor_y += 1;
+        }
+        if let Some(flag) = self.grid_wrapped.get_mut(self.cursor_y) {
+            *flag = false;
+        }
+    }
+
+    fn wrap_line(&mut self) {
+        self.line_feed();
+        if let Some(flag) = self.grid_wrapped.get_mut(self.cursor_y) {
+            *flag = true;
         }
     }
 
@@ -340,12 +526,12 @@ impl Screen {
         }
         if self.wrap_pending && self.auto_wrap {
             self.cursor_x = 0;
-            self.line_feed();
+            self.wrap_line();
         }
         if width > 1 && self.cursor_x + 1 >= self.cols {
             if self.auto_wrap {
                 self.cursor_x = 0;
-                self.line_feed();
+                self.wrap_line();
             } else {
                 return;
             }
@@ -357,6 +543,7 @@ impl Screen {
             fg: self.current_fg,
             bg: self.current_bg,
             attrs: self.current_attrs,
+            used: true,
         };
         self.grid[y][x] = cell;
         if width > 1 && x + 1 < self.cols {
@@ -382,11 +569,17 @@ impl Screen {
                 }
                 for y in self.cursor_y + 1..self.rows {
                     self.grid[y] = self.blank_row();
+                    if let Some(flag) = self.grid_wrapped.get_mut(y) {
+                        *flag = false;
+                    }
                 }
             }
             1 => {
                 for y in 0..self.cursor_y {
                     self.grid[y] = self.blank_row();
+                    if let Some(flag) = self.grid_wrapped.get_mut(y) {
+                        *flag = false;
+                    }
                 }
                 for x in 0..=self.cursor_x.min(self.cols - 1) {
                     self.grid[self.cursor_y][x] = Cell::blank();
@@ -395,9 +588,13 @@ impl Screen {
             2 | 3 => {
                 for y in 0..self.rows {
                     self.grid[y] = self.blank_row();
+                    if let Some(flag) = self.grid_wrapped.get_mut(y) {
+                        *flag = false;
+                    }
                 }
                 if mode == 3 {
                     self.scrollback.clear();
+                    self.scrollback_wrapped.clear();
                 }
             }
             _ => {}
@@ -419,6 +616,9 @@ impl Screen {
             }
             2 => {
                 self.grid[y] = self.blank_row();
+                if let Some(flag) = self.grid_wrapped.get_mut(y) {
+                    *flag = false;
+                }
             }
             _ => {}
         }
@@ -433,8 +633,12 @@ impl Screen {
         for _ in 0..count.max(1) {
             for y in (top + 1..=bottom).rev() {
                 self.grid[y] = self.grid[y - 1].clone();
+                self.grid_wrapped[y] = self.grid_wrapped.get(y - 1).copied().unwrap_or(false);
             }
             self.grid[top] = self.blank_row();
+            if let Some(flag) = self.grid_wrapped.get_mut(top) {
+                *flag = false;
+            }
         }
     }
 
@@ -447,8 +651,12 @@ impl Screen {
         for _ in 0..count.max(1) {
             for y in top..bottom {
                 self.grid[y] = self.grid[y + 1].clone();
+                self.grid_wrapped[y] = self.grid_wrapped.get(y + 1).copied().unwrap_or(false);
             }
             self.grid[bottom] = self.blank_row();
+            if let Some(flag) = self.grid_wrapped.get_mut(bottom) {
+                *flag = false;
+            }
         }
     }
 
@@ -540,6 +748,36 @@ impl Screen {
         self.current_attrs = 0;
     }
 
+    fn history_rows(&self) -> Vec<HistoryRow> {
+        let mut source: Vec<(&Vec<Cell>, bool)> =
+            Vec::with_capacity(self.scrollback.len() + self.grid.len());
+        for (index, row) in self.scrollback.iter().enumerate() {
+            source.push((
+                row,
+                self.scrollback_wrapped.get(index).copied().unwrap_or(false),
+            ));
+        }
+        for (index, row) in self.grid.iter().enumerate() {
+            source.push((row, self.grid_wrapped.get(index).copied().unwrap_or(false)));
+        }
+        let mut rows = Vec::with_capacity(source.len());
+        for (index, (row, wrapped)) in source.iter().enumerate() {
+            let followed_by_wrap = source
+                .get(index + 1)
+                .is_some_and(|(_, next_wrapped)| *next_wrapped);
+            rows.push(HistoryRow {
+                text: if followed_by_wrap {
+                    row_text_preserve(row)
+                } else {
+                    row_text(row)
+                },
+                ansi: render_row_ansi(row, ""),
+                wrapped: *wrapped,
+            });
+        }
+        rows
+    }
+
     fn capture(&self, include_scrollback: bool, lines: Option<usize>) -> String {
         let mut all: Vec<String> = Vec::new();
         if include_scrollback {
@@ -573,6 +811,81 @@ impl Screen {
             .map(|row| render_row_ansi(row, &self.title))
             .collect()
     }
+}
+
+fn row_used_len(row: &[Cell]) -> usize {
+    row.iter()
+        .rposition(|cell| cell.used)
+        .map_or(0, |index| index + 1)
+}
+
+/// Wraps a flat stream of cells into `cols`-wide rows while preserving wide
+/// character pairing, returning per-cell destination offsets for cursor maps.
+fn wrap_cells(cells: &[Cell], cols: usize) -> (Vec<Vec<Cell>>, Vec<(usize, usize)>) {
+    let cols = cols.max(1);
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut map = vec![(0usize, 0usize); cells.len() + 1];
+    let mut current = vec![Cell::blank(); cols];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for (index, cell) in cells.iter().enumerate() {
+        if cell.ch == '\0' {
+            map[index] = (row, col.saturating_sub(1));
+            continue;
+        }
+        let width = UnicodeWidthChar::width(cell.ch)
+            .unwrap_or(1)
+            .max(1)
+            .min(cols);
+        if col.saturating_add(width) > cols && col > 0 {
+            rows.push(std::mem::replace(&mut current, vec![Cell::blank(); cols]));
+            row = rows.len();
+            col = 0;
+        }
+        map[index] = (row, col);
+        current[col] = *cell;
+        if width > 1 && col + 1 < cols {
+            let mut continuation = *cell;
+            continuation.ch = '\0';
+            current[col + 1] = continuation;
+        }
+        col = (col + width).min(cols);
+    }
+    rows.push(current);
+    map[cells.len()] = (row, col.saturating_sub(1).min(cols - 1));
+    (rows, map)
+}
+
+fn reflow_rows(rows: &[Vec<Cell>], wrapped: &[bool], cols: usize) -> (Vec<Vec<Cell>>, Vec<bool>) {
+    if rows.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut groups: Vec<Vec<(Vec<Cell>, bool)>> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let flag = wrapped.get(index).copied().unwrap_or(false);
+        if flag && !groups.is_empty() {
+            if let Some(group) = groups.last_mut() {
+                group.push((row.clone(), true));
+            }
+        } else {
+            groups.push(vec![(row.clone(), false)]);
+        }
+    }
+    let mut out_rows = Vec::new();
+    let mut out_wrapped = Vec::new();
+    for group in groups {
+        let mut flat = Vec::new();
+        for (row, _) in &group {
+            let keep = row_used_len(row);
+            flat.extend(row.iter().take(keep).copied());
+        }
+        let (wrapped_rows, _) = wrap_cells(&flat, cols);
+        for (index, row) in wrapped_rows.into_iter().enumerate() {
+            out_rows.push(row);
+            out_wrapped.push(index > 0);
+        }
+    }
+    (out_rows, out_wrapped)
 }
 
 fn parse_extended_color(groups: &[&[u16]], index: &mut usize, group: &[u16]) -> Option<Color> {
@@ -618,6 +931,16 @@ fn row_text(row: &[Cell]) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+fn row_text_preserve(row: &[Cell]) -> String {
+    let mut out = String::new();
+    for cell in row.iter().take(row_used_len(row)) {
+        if cell.ch != '\0' {
+            out.push(cell.ch);
+        }
+    }
+    out
 }
 
 fn render_row_ansi(row: &[Cell], _title: &str) -> String {
@@ -986,5 +1309,46 @@ mod tests {
         term.feed(b"hello");
         term.resize(5, 3);
         assert!(term.capture(false, None).contains("hello"));
+    }
+
+    #[test]
+    fn history_rows_include_scrollback_wraps_and_revision() {
+        let mut term = Terminal::new(6, 2, 10);
+        let before = term.revision();
+        term.feed(b"abcdefghij");
+        assert!(term.revision() > before);
+        let rows = term.history_rows();
+        assert!(rows.iter().any(|row| row.text.starts_with("abcdef")));
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains("ghij") && row.wrapped)
+        );
+        term.feed(b"\r\nline3\r\nline4");
+        assert!(term.scrollback_len() >= 1);
+        let rows = term.history_rows();
+        assert_eq!(rows.len(), term.scrollback_len() + term.rows());
+        assert!(rows.iter().any(|row| row.text == "line3"));
+    }
+
+    #[test]
+    fn resize_reflows_wrapped_logical_lines_and_wide_characters() {
+        let mut term = Terminal::new(6, 3, 20);
+        term.feed("abcdefghij 世界".as_bytes());
+        assert!(term.history_rows().iter().any(|row| row.wrapped));
+        term.resize(12, 4);
+        let rows = term.history_rows();
+        let mut logical = String::new();
+        for row in &rows {
+            if !logical.is_empty() && !row.wrapped {
+                logical.push('\n');
+            }
+            logical.push_str(&row.text);
+        }
+        assert!(!rows.iter().any(|row| row.text.contains('\0')));
+        assert!(rows.iter().all(|row| row.text.chars().count() <= 12));
+        assert!(
+            logical.contains("abcdefghij 世界"),
+            "logical={logical:?} rows={rows:?}"
+        );
     }
 }

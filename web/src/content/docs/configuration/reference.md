@@ -68,8 +68,7 @@ ui {
         leader "LEADER"
         command "COMMAND"
         visual "VISUAL"
-        copy "COPY"
-        resize "RESIZE"
+        scroll "SCROLL"
         session-select "SESSION SELECT"
         window-select "WINDOW SELECT"
     }
@@ -124,9 +123,14 @@ ui {
         session-select "s"
         resize-pane "r"
         visual "v"
-        copy "["
+        scroll "["
         command ":"
         search "/"
+        shrink-left "{"
+        shrink-down "("
+        shrink-up ")"
+        shrink-right "}"
+        swap-pane "S"
     }
 
     theme {
@@ -206,9 +210,9 @@ drop first if needed).
 
 ### Modes and symbols
 
-`modes` accepts `normal`, `manager`, `search`, `prompt`, `confirm`, `help`,
-`leader`, `command`, `visual`, `copy`, `resize`, `session-select`, and
-`window-select`.
+`modes` accepts `normal`, `leader`, `scroll`, `visual`, `search`, plus overlay
+labels `manager`, `prompt`, `confirm`, `help`, `command`, `session-select`, and
+`window-select`. Obsolete `copy` and `resize` labels are no longer accepted.
 
 `symbols` accepts `focused`, `unfocused`, `selected`, `header-separator`,
 `marked`, `zoomed`, `active`, and `inactive`.
@@ -217,7 +221,7 @@ drop first if needed).
 
 `keybindings` configures the single character pressed after the leader prefix.
 Each value must be one printable non-space character; every effective binding
-across all 34 actions must be unique. There is **no keybinding timeout**: a
+across all 39 actions must be unique. There is **no keybinding timeout**: a
 pending leader waits until a valid action, `Esc`, invalid-key feedback, or a
 second leader press. Legacy `timeout-ms` (integer `0`–`60000`) is accepted and
 ignored for older configs; it has no effect and is omitted by `config show`.
@@ -228,9 +232,11 @@ Actions: `manager`, `help`, `detach`, `new-window`, `next-window`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `next-pane`,
 `previous-pane`, `last-pane`, `move-pane`, `grow-left`, `grow-down`, `grow-up`,
 `grow-right`, `close-pane`, `zoom-pane`, `window-select`, `session-select`,
-`resize-pane`, `visual`, `copy`, `command`, `search`. Window index shortcuts
-`1`–`9` are fixed, as are keys inside selectors, prompts, command/copy/visual/
-resize modes, the Manager, and help.
+`resize-pane`, `visual`, `scroll`, `command`, `search`, `shrink-left`,
+`shrink-down`, `shrink-up`, `shrink-right`, `swap-pane`. Legacy key name `copy` is accepted as
+an alias for `scroll`. Window index shortcuts `1`–`9` are fixed, as are keys
+inside SCROLL, VISUAL, SEARCH query input, transient prompts/selectors, the
+Manager, and help.
 
 ### Floating manager and help
 

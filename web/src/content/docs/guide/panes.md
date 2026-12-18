@@ -46,16 +46,12 @@ window repositions the pane beside the window's active anchor (or the explicit
 before/after anchor), preserving its pane ID, terminal buffer, and process.
 Leader `M` opens a prompt to move the active pane to a destination window.
 
-Visual mode (`leader v`) shows a visible cell cursor inside the selected pane's
-content viewport, highlights the pane, and displays a persistent hint naming the
-original and selected panes. Arrows or `h/j/k/l` move the cursor by cell inside
-the pane and cross into the adjacent pane covering that row/column at pane
-content edges; borders, headers, and the status bar are excluded, and the cursor
-stays anchored to its terminal line when pane output scrolls. `Tab` /
-`Shift-Tab` cycle layout order, `Enter` focuses the selected pane, `s` swaps it
-with the originally focused pane, `m` prompts to move the selected pane to a
-window, and `Esc` cancels. Swaps and moves keep running processes and stable pane
-IDs intact; only layout positions change.
+Pane focus, swap, move, and close are Leader actions/prompts. `VISUAL` mode
+(`leader v`) is tmux-style terminal text selection over the pane's scrollback and
+visible cells—not pane targeting; see
+[Scrollback, Visual selection, and Search](/lugterm/guide/copy-mode/). Swaps and
+moves keep running processes and stable pane IDs intact; only layout positions
+change.
 
 ## Zoom and resize
 
@@ -73,11 +69,10 @@ followed by the matching shrink step restores the original sizes; nested
 same-orientation siblings keep their dimensions, feasible narrow layouts keep at
 least one cell per pane, and grow/shrink is clamped at minimum dimensions. In
 the TUI, leader `z` toggles zoom; leader `H`/`J`/`K`/`L` grows the active pane one
-5% step toward left/down/up/right directly; leader `r` enters **RESIZE** mode
-where arrows or `h/j/k/l` grow toward that direction and uppercase `H/J/K/L` or
-Shift+arrows shrink from that side. Literal uppercase and physical Shift input
-behave consistently. Impossible boundaries show clear feedback without changing
-geometry. `Enter` or `Esc` exits resize mode.
+5% step toward left/down/up/right; leader `{`/`(`/`)`/`}` shrinks it from the
+left/bottom/top/right edge; leader `r` opens a transient resize prompt accepting
+`grow|shrink direction [N|N%]`. There is no separate public resize mode;
+impossible boundaries leave geometry intact without leaving a stuck state.
 
 ## Capture and send input
 
@@ -130,8 +125,8 @@ very small panes fall back to borderless content.
 
 ## Limits
 
-- Resize crops or pads the terminal screen; full scrollback reflow is not
-  implemented.
+- Width resize reflows main-screen scrollback and visible rows with wide-
+  character preservation; alternate-screen resize clamps to the new grid.
 - Floating panes are planned, not implemented.
 - `pane capture` reads the terminal model; use it for automation rather than
   screen scraping.

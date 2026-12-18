@@ -23,6 +23,6 @@
 │                                           ││                                           │
 │                                           ││                                           │
 │                                           ││                                           │
-│ VISUAL: 1:editor ↔ 2:tests · hjkl/arrows · Tab pane · s swap · Enter · m move · Esc ca…│
+│ VISUAL: 1:editor · L1 C0 · char selection · v/Space select · V line · W word · y copy …│
 ╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
 VISUAL │ development │ [1:editor*] 2:logs                1 running │ 2 panes │ ● connected

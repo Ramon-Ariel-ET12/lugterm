@@ -60,7 +60,7 @@ impl Drop for TerminalGuard {
 enum PendingKind {
     ManagerState,
     Action { label: String },
-    CopyCapture { pane_id: String },
+    History { pane_id: String },
     Silent,
 }
 
@@ -240,6 +240,36 @@ pub async fn attach(
                         );
                         let now = Instant::now();
                         workspace.on_snapshot(&next, now);
+                        let history_requests = workspace.take_history_requests(&next);
+                        let mut history_failed = false;
+                        for outcome in history_requests {
+                            if let WorkspaceOutcome::LoadHistory { target, pane_id } = outcome {
+                                let already_pending = pending.values().any(|kind| {
+                                    matches!(kind, PendingKind::History { pane_id: existing } if existing == &pane_id)
+                                });
+                                if !already_pending
+                                    && send_request(
+                                        &mut writer,
+                                        &mut next_id,
+                                        &mut pending,
+                                        PendingKind::History {
+                                            pane_id: pane_id.clone(),
+                                        },
+                                        Request::PaneHistory {
+                                            target: Some(target),
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    history_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if history_failed {
+                            break;
+                        }
                         snapshot = Some(next);
                         if let Err(err) = sync_client_size(
                             &mut writer,
@@ -813,13 +843,13 @@ async fn handle_response(
                 }
             }
         }
-        PendingKind::CopyCapture { pane_id } => match result {
-            RpcResult::Ok(ResponseData::Capture { content }) => {
-                render = workspace.set_copy_content(&pane_id, &content);
+        PendingKind::History { pane_id } => match result {
+            RpcResult::Ok(ResponseData::PaneHistory { history }) => {
+                render = history.pane_id == pane_id && workspace.apply_history(history);
             }
             RpcResult::Ok(_) => {}
             RpcResult::Error(err) => {
-                render = workspace.copy_failed(&pane_id, error_text(&err), now);
+                render = workspace.history_failed(&pane_id, error_text(&err), now);
             }
         },
         PendingKind::Silent => {
@@ -857,20 +887,16 @@ async fn handle_workspace_outcome(
 ) -> Result<bool, LugtermError> {
     match outcome {
         WorkspaceOutcome::None => Ok(false),
-        WorkspaceOutcome::CapturePane { target, title: _ } => {
-            let pane_id = workspace
-                .copy()
-                .map(|copy| copy.target.clone())
-                .unwrap_or_default();
+        WorkspaceOutcome::LoadHistory { target, pane_id } => {
             send_request(
                 writer,
                 next_id,
                 pending,
-                PendingKind::CopyCapture { pane_id },
-                Request::PaneCapture {
+                PendingKind::History {
+                    pane_id: pane_id.clone(),
+                },
+                Request::PaneHistory {
                     target: Some(target),
-                    scrollback: true,
-                    lines: Some(2000),
                 },
             )
             .await?;
@@ -1162,6 +1188,11 @@ fn workspace_action_request(
             "Pane focused",
             "Focusing pane…",
         ),
+        WorkspaceAction::ReloadConfig => (
+            Request::ReloadConfig,
+            "Configuration reloaded",
+            "Reloading configuration…",
+        ),
         WorkspaceAction::CopyToBuffer { name, data } => (
             Request::BufferSet {
                 name: name.clone(),
@@ -1175,8 +1206,8 @@ fn workspace_action_request(
         | WorkspaceAction::OpenManagerSearch
         | WorkspaceAction::OpenHelp
         | WorkspaceAction::EnterVisual
-        | WorkspaceAction::EnterCopy
-        | WorkspaceAction::EnterResize
+        | WorkspaceAction::EnterScroll
+        | WorkspaceAction::EnterSearch { .. }
         | WorkspaceAction::EnterCommand
         | WorkspaceAction::OpenSessionSelect
         | WorkspaceAction::OpenWindowSelect => return None,

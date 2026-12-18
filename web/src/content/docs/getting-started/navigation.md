@@ -40,15 +40,16 @@ your active keymap.
 | `%` / `"` | Split pane right / down |
 | `h` `j` `k` `l` or arrows | Focus pane left / down / up / right |
 | `H` `J` `K` `L` | Grow active pane left / down / up / right |
+| `{` `(` `)` `}` | Shrink active pane from left / bottom / top / right |
 | `o` / `O` / `;` | Next / previous / last focused pane |
 | `M` | Move active pane to a window prompt |
 | `x` | Close the active pane (confirm) |
 | `z` | Toggle pane zoom |
-| `r` | Enter resize mode |
-| `v` | Enter visual pane selection (swap / move) |
-| `[` | Enter copy/scrollback mode |
-| `:` | Enter command mode |
-| `/` | Open the Manager in search mode |
+| `r` | Open transient resize prompt |
+| `v` | Enter VISUAL text selection |
+| `[` | Enter SCROLL history browsing |
+| `:` | Open transient command prompt |
+| `/` | Enter terminal scrollback SEARCH |
 
 Normal input is forwarded to the active pane. While a modal mode is active,
 keys and paste are not forwarded.
@@ -61,7 +62,7 @@ The default status bar is a single bottom row:
 NORMAL │ development │ [1:editor*] 2:logs 1 running │ 2 panes │ ● connected
 ```
 
-- The mode indicator comes first (`NORMAL`, `LEADER`, `MANAGER`, `VISUAL`, …).
+- The mode indicator comes first and shows one of the five public modes: `NORMAL`, `LEADER`, `SCROLL`, `VISUAL`, or `SEARCH`.
 - The window list shows `index:name`. The active window is wrapped in brackets;
   a running foreground process adds `*`; overflow beyond `status.max-windows`
   is summarized as `+N`.
@@ -88,8 +89,8 @@ colors are configurable; see [Status bar](/lugterm/guide/status-bar/).
 ## Managing without the Manager
 
 Everything in the floating Manager also has a keyboard path: Session Select,
-Window Select, prompts, confirmations, splits, zoom, resize, visual selection,
-copy mode, and command mode. The Manager remains an optional visual overview and
+Window Select, prompts, confirmations, splits, zoom, direct grow/shrink or resize
+prompt, SCROLL, VISUAL, SEARCH, and the command prompt. The Manager remains an optional visual overview and
 opens with leader `m`. See [Lugterm Manager](/lugterm/guide/manager/) and
 [Keybindings and modes](/lugterm/guide/keybindings/).
 

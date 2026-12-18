@@ -93,8 +93,8 @@ lugterm buffer set deploy-script < deploy.sh
 lugterm buffer paste deploy-script -t dev:1.1 --enter
 ```
 
-Buffers live for the server's lifetime and can be copied from TUI copy mode into
-the shared `copy` buffer.
+Buffers live for the server's lifetime and can be copied from TUI VISUAL
+selection into the shared `copy` buffer.
 
 ## Hooks for event-driven automation
 

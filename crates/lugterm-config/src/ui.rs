@@ -156,12 +156,10 @@ pub struct ModeLabels {
     pub leader: String,
     /// Command-line mode label.
     pub command: String,
-    /// Pane visual-selection mode label.
+    /// Visual text-selection mode label.
     pub visual: String,
-    /// Scrollback copy mode label.
-    pub copy: String,
-    /// Pane resize mode label.
-    pub resize: String,
+    /// Scrollback navigation mode label.
+    pub scroll: String,
     /// Session selector mode label.
     #[serde(rename = "session-select")]
     pub session_select: String,
@@ -182,8 +180,7 @@ impl Default for ModeLabels {
             leader: "LEADER".to_owned(),
             command: "COMMAND".to_owned(),
             visual: "VISUAL".to_owned(),
-            copy: "COPY".to_owned(),
-            resize: "RESIZE".to_owned(),
+            scroll: "SCROLL".to_owned(),
             session_select: "SESSION SELECT".to_owned(),
             window_select: "WINDOW SELECT".to_owned(),
         }
@@ -972,8 +969,7 @@ impl UiConfig {
             "modes.leader" => self.modes.leader.clone(),
             "modes.command" => self.modes.command.clone(),
             "modes.visual" => self.modes.visual.clone(),
-            "modes.copy" => self.modes.copy.clone(),
-            "modes.resize" => self.modes.resize.clone(),
+            "modes.scroll" => self.modes.scroll.clone(),
             "modes.session-select" => self.modes.session_select.clone(),
             "modes.window-select" => self.modes.window_select.clone(),
             "symbols.focused" => self.symbols.focused.clone(),
@@ -1145,10 +1141,9 @@ impl UiConfig {
             "        visual \"{}\"\n",
             escape(&self.modes.visual)
         ));
-        out.push_str(&format!("        copy \"{}\"\n", escape(&self.modes.copy)));
         out.push_str(&format!(
-            "        resize \"{}\"\n",
-            escape(&self.modes.resize)
+            "        scroll \"{}\"\n",
+            escape(&self.modes.scroll)
         ));
         out.push_str(&format!(
             "        session-select \"{}\"\n",
@@ -1758,8 +1753,7 @@ fn parse_modes(text: &str, path: &Path, node: &KdlNode) -> Result<ModeLabels, Co
             "leader" => config.leader = value,
             "command" => config.command = value,
             "visual" => config.visual = value,
-            "copy" => config.copy = value,
-            "resize" => config.resize = value,
+            "scroll" => config.scroll = value,
             "session-select" => config.session_select = value,
             "window-select" => config.window_select = value,
             other => {

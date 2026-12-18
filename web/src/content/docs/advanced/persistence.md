@@ -8,7 +8,7 @@ description: What survives detach, what does not survive server restart, and how
 | State | Lifetime |
 |---|---|
 | Sessions, windows, panes, layout trees, PTY processes, terminal screens | Server lifetime; survives detaching and reattaching clients |
-| Buffers (including copy mode's `copy`) | Server lifetime |
+| Buffers (including VISUAL selection's `copy`) | Server lifetime |
 | Session groups | Server lifetime |
 | Runtime hooks (`hook add`) | Persisted to `<state_dir>/hooks.json`; reloaded on server start |
 | Config hooks and all configuration | `config.kdl` on disk; reloaded on start/reload |

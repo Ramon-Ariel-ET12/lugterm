@@ -97,17 +97,33 @@ pub struct KeybindingsConfig {
     /// Open the session selector.
     #[serde(rename = "session-select")]
     pub session_select: char,
-    /// Enter resize mode.
+    /// Open the resize parameter prompt (legacy action).
     #[serde(rename = "resize-pane")]
     pub resize_pane: char,
-    /// Enter pane visual mode.
+    /// Enter pane visual text selection mode.
     pub visual: char,
-    /// Enter scrollback copy mode.
-    pub copy: char,
-    /// Enter command mode.
+    /// Enter scrollback mode.
+    #[serde(rename = "scroll", alias = "copy")]
+    pub scroll: char,
+    /// Enter command-line prompt.
     pub command: char,
-    /// Open manager search.
+    /// Enter terminal scrollback search.
     pub search: char,
+    /// Shrink the active pane from its left edge.
+    #[serde(rename = "shrink-left")]
+    pub shrink_left: char,
+    /// Swap active pane with another pane target.
+    #[serde(rename = "swap-pane")]
+    pub swap_pane: char,
+    /// Shrink the active pane from its bottom edge.
+    #[serde(rename = "shrink-down")]
+    pub shrink_down: char,
+    /// Shrink the active pane from its top edge.
+    #[serde(rename = "shrink-up")]
+    pub shrink_up: char,
+    /// Shrink the active pane from its right edge.
+    #[serde(rename = "shrink-right")]
+    pub shrink_right: char,
 }
 
 impl Default for KeybindingsConfig {
@@ -144,16 +160,21 @@ impl Default for KeybindingsConfig {
             session_select: 's',
             resize_pane: 'r',
             visual: 'v',
-            copy: '[',
+            scroll: '[',
             command: ':',
             search: '/',
+            shrink_left: '{',
+            shrink_down: '(',
+            shrink_up: ')',
+            shrink_right: '}',
+            swap_pane: 'S',
         }
     }
 }
 
 impl KeybindingsConfig {
     /// All key actions in stable order.
-    pub fn actions(&self) -> [(&'static str, char); 34] {
+    pub fn actions(&self) -> [(&'static str, char); 39] {
         [
             ("manager", self.manager),
             ("help", self.help),
@@ -186,9 +207,14 @@ impl KeybindingsConfig {
             ("session-select", self.session_select),
             ("resize-pane", self.resize_pane),
             ("visual", self.visual),
-            ("copy", self.copy),
+            ("scroll", self.scroll),
             ("command", self.command),
             ("search", self.search),
+            ("shrink-left", self.shrink_left),
+            ("shrink-down", self.shrink_down),
+            ("shrink-up", self.shrink_up),
+            ("shrink-right", self.shrink_right),
+            ("swap-pane", self.swap_pane),
         ]
     }
 
@@ -226,7 +252,12 @@ pub(crate) fn parse_keybindings(
     let mut seen = Vec::new();
     let mut used_keys: Vec<(char, String)> = Vec::new();
     for child in children.nodes() {
-        let name = child.name().value();
+        let raw_name = child.name().value();
+        let name = if raw_name == "copy" {
+            "scroll"
+        } else {
+            raw_name
+        };
         see_once(&mut seen, text, path, child)?;
         no_children(text, path, child)?;
         if name == "timeout-ms" {
@@ -302,9 +333,14 @@ pub(crate) fn parse_keybindings(
             "session-select" => config.session_select = ch,
             "resize-pane" => config.resize_pane = ch,
             "visual" => config.visual = ch,
-            "copy" => config.copy = ch,
+            "scroll" => config.scroll = ch,
             "command" => config.command = ch,
             "search" => config.search = ch,
+            "shrink-left" => config.shrink_left = ch,
+            "shrink-down" => config.shrink_down = ch,
+            "shrink-up" => config.shrink_up = ch,
+            "shrink-right" => config.shrink_right = ch,
+            "swap-pane" => config.swap_pane = ch,
             _ => {}
         }
     }

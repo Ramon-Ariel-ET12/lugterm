@@ -402,6 +402,12 @@ pub enum Request {
         /// Limit to last N lines.
         lines: Option<u32>,
     },
+    /// Fetch structured terminal history (scrollback + visible screen rows)
+    /// for SCROLL, VISUAL, and SEARCH.
+    PaneHistory {
+        /// Pane target.
+        target: Option<String>,
+    },
     /// Send text/keys to a pane.
     PaneSend {
         /// Pane target.
@@ -552,6 +558,11 @@ pub enum ResponseData {
     Capture {
         /// Captured content.
         content: String,
+    },
+    /// Structured terminal history.
+    PaneHistory {
+        /// History snapshot.
+        history: PaneHistory,
     },
     /// Manager overview of all sessions, windows, and panes.
     ManagerState {
@@ -919,11 +930,55 @@ pub struct PaneView {
     #[serde(default)]
     pub content_height: u16,
     /// Absolute terminal line shown at visible viewport row zero.
-    ///
-    /// This identifies content across full-screen scrolls; it is not a
-    /// scrollback index and visual selection remains viewport-local.
     #[serde(default)]
     pub viewport_top_line: u64,
+    /// Monotonic terminal content revision.
+    #[serde(default)]
+    pub revision: u64,
+    /// Number of retained scrollback rows before the visible grid.
+    #[serde(default)]
+    pub scrollback_len: u64,
+    /// Total rows available in scrollback plus the visible grid.
+    #[serde(default)]
+    pub total_lines: u64,
+}
+
+/// One styled terminal row in scrollback order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryLine {
+    /// Plain text with trailing blank cells trimmed.
+    pub text: String,
+    /// ANSI SGR styled row.
+    pub ansi: String,
+    /// Whether this row continues the previous logical row (terminal wrap).
+    #[serde(default)]
+    pub wrapped: bool,
+}
+
+/// Authoritative pane history used by SCROLL, VISUAL, and SEARCH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneHistory {
+    /// Stable pane id.
+    pub pane_id: String,
+    /// Terminal columns.
+    pub cols: u16,
+    /// Visible terminal rows.
+    pub rows: u16,
+    /// Scrollback rows before the visible grid.
+    pub scrollback_len: usize,
+    /// Absolute line number at the live viewport top.
+    pub viewport_top_line: u64,
+    /// Absolute line number of the first retained history row.
+    #[serde(default)]
+    pub base_line: u64,
+    /// Monotonic content revision.
+    pub revision: u64,
+    /// Live PTY cursor column.
+    pub cursor_x: u16,
+    /// Live PTY cursor row.
+    pub cursor_y: u16,
+    /// Rows oldest to newest: scrollback followed by visible grid.
+    pub lines: Vec<HistoryLine>,
 }
 
 /// Snapshot pushed to attached clients.

@@ -33,15 +33,18 @@ reading a future release, check that release's notes for behavior changes.
   theme presets and color overrides, responsive single-row status bar with a
   flexible tab allocator (active priority, ellipsis/Unicode width, `+N`
   overflow, compact mode, default `max-windows 8`).
-- **Keyboard-first modes:** visible leader mode with persistent feedback and no
-  keybinding timeout (Escape or a repeated leader cancels), 34 configurable
-  leader-prefix actions, direct window navigation/reorder/rename/close, pane
-  focus/cycle/move/grow, confirmed pane/window close, bidirectional cell-exact
-  resize mode with direct growth bindings, visual mode with a visible
-  content-cell cursor (pane-boundary crossings, status/border/Unicode bounds,
-  scroll anchoring) plus swap/move/focus, copy/scrollback mode,
-  Session/Window Select, prompts and confirmations, command mode, Manager
-  search, and scrollable help generated from the active keymap.
+- **Keyboard-first modes:** exactly five public modes — `NORMAL`, `LEADER`,
+  `SCROLL`, `VISUAL`, and `SEARCH`. Visible leader mode has persistent feedback
+  and no keybinding timeout (Escape or a repeated leader cancels), with 39
+  configurable leader-prefix actions including direct repeatable growth and
+  shrink. SCROLL browses authoritative per-pane history with preserved
+  positions and new-output anchoring; VISUAL provides tmux-style text cursor and
+  character/word/line selection with wrapped lines, Unicode, vi motions, and
+  copy to buffer `copy`; SEARCH provides literal terminal scrollback search with
+  highlighting, n/N navigation, case/whole-word/wrap options, and state-
+  preserving transitions. Selectors, prompts, confirmations, command input,
+  Manager (workspace-entity search), and Help are transient overlays rather than
+  public modes.
 - **Lugterm Manager:** optional floating control center with Sessions, Windows,
   Panes, and Actions sections, ranked fuzzy search, authoritative state sync,
   selection recovery, and focus ownership/restoration.
@@ -64,8 +67,8 @@ reading a future release, check that release's notes for behavior changes.
 - Configurable non-prefix modal/Manager keybinding tables, which-key, or
   command palette.
 - Automatic session resurrection across server restarts.
-- Mouse support, status format templates/refresh intervals, copy-mode regex
-  search, or system clipboard integration.
+- Mouse support, status format templates/refresh intervals, regex/rectangular
+  visual search/selection, or system clipboard integration.
 - Windows named-pipe IPC/ConPTY or authenticated TCP transport.
 
 ### Breaking changes

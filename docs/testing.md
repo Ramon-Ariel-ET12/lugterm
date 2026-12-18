@@ -8,17 +8,17 @@ is used.
 
 ### Unit tests (inside `crates/*` and `apps/lugterm/src`)
 
-Current tree: **199 unit tests** across packages:
+Current tree: **210 unit tests** across packages:
 
 | Package | Count | Focus |
 |---|---:|---|
-| `lugterm-terminal` | 9 | VT parsing, cursor/erase/scroll, scrollback, viewport top-line tracking across scroll/alt screen, alt screen, SGR/ANSI rendering, DSR response, modes/title, resize |
+| `lugterm-terminal` | 11 | VT parsing, cursor/erase/scroll, scrollback, viewport top-line tracking across scroll/alt screen, structured history rows/revision/wrap flags, width-reflow of wrapped logical lines and wide characters, alt screen, SGR/ANSI rendering, DSR response, modes/title, resize |
 | `lugterm-layout` | 13 | Splits, geometry, directional nested resize, adjacent-sibling exchange, same-orientation compensation, per-leaf minimum clamps and feasible narrow allocations, grow→shrink and alternating-cycle reversibility, geometry tiling invariants, focus navigation, swap/remove, size parsing |
 | `lugterm-config` | 21 | Strict KDL parsing/validation, UI/theme/status/manager/activity, keybindings/conflicts, get/show round-trips, default transparent theme |
 | `lugterm-protocol` | 2 | Request/response serialization round trips |
-| `lugterm-engine` | 24 | Sessions/windows/panes, window selection/reorder/relative shift/contiguous close renumbering, directional resize/swap/move-same-and-cross-window with process/pane identity, resize round-trip/snapshot geometry consistency, viewport-top-line snapshot propagation, seeded 250-step invariant stress, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules, shell-descendant process-group inspection |
+| `lugterm-engine` | 25 | Sessions/windows/panes, window selection/reorder/relative shift/contiguous close renumbering, directional resize/swap/move-same-and-cross-window with process/pane identity, resize round-trip/snapshot geometry consistency, viewport-top-line and PaneHistory/revision/wrapped-row snapshot propagation, seeded 250-step invariant stress, buffers, groups, hooks, export/import, cascade, targets, resize/reload, activity parsing/fallback rules, shell-descendant process-group inspection |
 | `lugterm-runtime` | 4 | IPC framing round trip/limits, socket path override, concurrent pushed-frame/request-frame cancellation safety |
-| `lugterm-tui` | 87 | Canvas/ANSI/theme fallback/transparency, shared geometry/status/border/header/tiny-canvas matrix, Unicode wide-cell cursor normalization, visual marker/PTY cursor independence, scroll-anchor and resize-clamp state, renderer headers/status allocation/window tabs at widths/overlays/compact layouts, 34-action keymap resolution, manager navigation/search/prompts/confirm/recovery, workspace modes (no-timeout leader, selectors, commands, visual cell cursor/edge transitions/swap/move/cancel, copy, directional resize key decoding lowercase/uppercase/Shift/arrows, active-confirm snapshot refresh), help coverage |
+| `lugterm-tui` | 95 | Canvas/ANSI/theme fallback/transparency, shared geometry/status/border/header/tiny-canvas matrix, Unicode wide-cell cursor normalization, shared PaneDocument/text model (word/line motions, wrapped logical selection, literal/Unicode/whole-word search, 10k-row scrollback scaling and incremental prefix cache, match spans), renderer headers/status allocation/window tabs/overlays/compact layouts, scroll/visual/search document rendering and cursor/search highlights, 39-action keymap resolution, manager navigation/search/prompts/confirm/recovery, five public modes + transient contexts, leader no-timeout/direct grow-shrink/prompt, per-pane scroll persistence/new-output anchoring, visual motions/find/visible-line/page/selection/copy/search round-trip, search options/navigation/history/state preservation, active-confirm snapshot refresh, help coverage |
 | `lugterm-sdk` | 19 | API version compatibility, IDs, capabilities, metadata, errors |
 | `apps/lugterm` | 20 | App error/exit/JSON rendering, doctor checks, logging filters, leader parsing, normal key escape/control/arrow encoding |
 
@@ -28,7 +28,7 @@ shapes.
 
 ### Integration tests (`apps/lugterm/tests`)
 
-Current tree: **81 integration tests** (Unix-gated where noted):
+Current tree: **76 integration tests** (Unix-gated where noted):
 
 - `cli.rs` (12): no-arg help/exit 0, `--help`/`-h`, nested help, alias help
   equivalence, Clap usage and JSON errors, global option placement (Unix),
@@ -50,8 +50,9 @@ Current tree: **81 integration tests** (Unix-gated where noted):
   Unicode names in small terminals, help overlay focus ownership, attached
   session closure, `connect` PTY attach-or-create, window-list navigation/
   external updates/running marker (Linux), no-timeout leader feedback/Escape/
-  cancel/custom keymap, transparent vs explicit theme, visual/resize/command/
-  copy/search, session/window selectors, seeded mode/window stress.
+  cancel/custom keymap, transparent vs explicit theme, five-mode PTY workflow
+  (direct resize, transient command, SCROLL→SEARCH→SCROLL→NORMAL, VISUAL line
+  copy, terminal search), session/window selectors, seeded mode/window stress.
 - `snapshots.rs` (22): deterministic plain-text renderer snapshots stored in
   `apps/lugterm/tests/snapshots/*.txt`. Regenerate intentionally with
   `UPDATE_SNAPSHOTS=1 cargo test -p lugterm --test snapshots`.
@@ -59,26 +60,23 @@ Current tree: **81 integration tests** (Unix-gated where noted):
   an installed `tmux` (isolated `TMUX_TMPDIR`, unique `-L`, `-f /dev/null`,
   base indices set to 1). Skips cleanly when tmux is absent. Production code
   never invokes tmux.
-- `tmux_tui.rs` (15, `#![cfg(unix)]`): tmux-hosted black-box TUI workflows using
+- `tmux_tui.rs` (10, `#![cfg(unix)]`): tmux-hosted black-box TUI workflows using
   `tmux_harness`: starts the real binary inside isolated detached tmux sessions,
   drives keys with `send-keys`, captures rendered frames plain and ANSI
   (`capture-pane -e`), reads host cursor metadata
   (`display-message` cursor_x/y/flag), resizes with `resize-window`, and
   cross-checks authoritative CLI JSON pane geometry/content rectangles. Covers
-  pane lifecycle/focus/cycle/zoom/confirmed close; visual swap/move/cancel with
-  live-process PID checks; visible visual cursor marker style/coordinates,
-  single/two/nested-pane boundary transitions, zoom/unzoom clamping, top/bottom/
-  hidden status + border/header matrix, narrow/short terminal resizes, Unicode
-  double-width cell skipping, viewport scrolling/scrollback; direct and
-  resize-mode all-direction grow/shrink, first/second/nested panes, grow→shrink
-  exact reversibility, adjacent sibling exchange, physical Shift letter/arrow
-  events, minimum dimensions, repeated alternating stress, rendered boundary
-  correlation, and multi-pane tile invariants; window direct navigation/last/
-  rename/relative reorder/confirmed close/selector/pane move; no-timeout leader
-  persistence, Escape cancellation for every modal mode, invalid input
-  isolation, and rapid key sequences; statusline widths/long/Unicode/many
-  windows; and mixed keyboard/mode/resize/external-mutation stress. Skips
-  cleanly when tmux is unavailable.
+  SCROLL history top/bottom/line/new-output anchoring/search/repeat and
+  per-pane position preservation; terminal SEARCH query/options/repeated
+  matches/Unicode/wraparound/highlights/cursor/scroll navigation; VISUAL text
+  cursor motions/word/line selection/copy/wrapped logical lines/Unicode wide
+  cells/viewport auto-scroll/resize; semantic selection comparison against an
+  isolated tmux Copy Mode reference (`select-line`/`select-word`); direct Leader
+  grow/shrink exact reversibility, transient resize prompt, terminal-resize
+  tiling, nested alternating resize cycles and external mutations; no-timeout
+  leader/Escape/transient-overlay ownership/repeated leader actions; statusline
+  Unicode/many windows; and VISUAL↔SEARCH selection preservation. Skips cleanly
+  when tmux is unavailable.
 
 ### Test harness isolation
 

@@ -1,11 +1,12 @@
 ---
 title: Keyboard shortcut reference
-description: Default leader actions, mode keys, selector keys, Manager keys, copy mode, and help controls.
+description: Default leader actions, five public modes, SCROLL/VISUAL/SEARCH keys, transient overlays, Manager, and help controls.
 ---
 
 The default leader is <kbd>Alt</kbd>+<kbd>Space</kbd> (`M-space`). The in-app help
 overlay (`leader ?`) is generated from the active keymap and always reflects
-configured bindings.
+configured bindings. Public keyboard modes are exactly `NORMAL`, `LEADER`,
+`SCROLL`, `VISUAL`, and `SEARCH`; other contexts below are transient overlays.
 
 ## After the leader
 
@@ -24,31 +25,32 @@ configured bindings.
 | `%` / `"` | Split pane right / down | `split-right` / `split-down` |
 | `h` `j` `k` `l` | Focus pane left/down/up/right | `focus-left` etc. |
 | `H` `J` `K` `L` | Grow active pane left/down/up/right | `grow-left` etc. |
+| `{` `(` `)` `}` | Shrink active pane from left/bottom/top/right edge | `shrink-left` etc. |
 | `o` / `O` / `;` | Next / previous / last focused pane | `next-pane` / `previous-pane` / `last-pane` |
 | `M` | Move active pane to a window prompt | `move-pane` |
+| `S` | Prompt to swap active pane with target | `swap-pane` |
 | `x` | Close active pane (confirm) | `close-pane` |
 | `z` | Toggle pane zoom | `zoom-pane` |
-| `r` | Enter resize mode | `resize-pane` |
-| `v` | Enter visual pane selection | `visual` |
-| `[` | Enter copy/scrollback mode | `copy` |
-| `:` | Enter command mode | `command` |
-| `/` | Open Manager in search mode | `search` |
+| `r` | Open transient resize prompt | `resize-pane` |
+| `v` | Enter VISUAL text selection | `visual` |
+| `[` | Enter SCROLL history browsing | `scroll` (legacy alias `copy`) |
+| `:` | Open transient command prompt | `command` |
+| `/` | Enter terminal scrollback SEARCH | `search` |
 
 There is **no keybinding timeout**. Pending leader state waits indefinitely
 until a valid action, `Esc`, an invalid key, or another leader press. Pressing
-the leader again cancels a pending sequence; `Esc` also cancels (`Leader
-cancelled`). `timeout-ms` is accepted from older configs but ignored.
+the leader again cancels; `Esc` also cancels (`Leader cancelled`). `timeout-ms`
+is accepted from older configs but ignored.
 
-## Normal mode
+## NORMAL mode
 
-- Printable keys, Enter, paste, and control sequences are forwarded to the active
-  pane. Escape is forwarded literally; crossterm continues to decode terminal
-  escape sequences and arrow keys.
-- The attach client advertises terminal resize events to the server.
-- The client restores raw mode and the alternate screen on detach, server close,
-  or error.
+Printable keys, Enter, paste, and control sequences are forwarded to the active
+pane. Escape is forwarded literally; crossterm continues to decode terminal
+escape sequences and arrow keys. Terminal resize events are advertised to the
+server. Raw mode and the alternate screen are restored on detach, server close,
+or error.
 
-## Leader mode
+## LEADER mode
 
 | Key | Result |
 |---|---|
@@ -58,7 +60,62 @@ cancelled`). `timeout-ms` is accepted from older configs but ignored.
 | Any other key | `Unknown leader key '<key>'`; returns to `NORMAL`; not forwarded |
 | No key | Stays pending; no timeout |
 
-## Session Select (`leader s`)
+## SCROLL (`leader [`)
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `↓` / `↑` | One line toward newer / older output |
+| `Ctrl+d` / `Ctrl+u` | Half page down / up |
+| `Ctrl+f` / `Ctrl+b`, `PageDown` / `PageUp` | Full page down / up |
+| `g` / `Home`, `G` / `End` | Top of retained history / live bottom |
+| `/` or `?` | Enter terminal SEARCH forward / backward |
+| `v` | Enter VISUAL at current scroll position |
+| `n` / `N` | Repeat last search forward / backward |
+| `Ctrl+c` | Reset to live bottom and leave |
+| `Esc` / `q` | Leave SCROLL preserving scroll position |
+
+## VISUAL (`leader v`)
+
+VISUAL selects terminal text, not panes. Pane management stays in Leader actions
+and prompts.
+
+| Key | Action |
+|---|---|
+| `h`/`j`/`k`/`l` or arrows | Move text cursor cell; vertical moves preserve preferred column |
+| `0` / `$` | Start / last character of line |
+| `w` / `b` / `e` | Next word / previous word / word end |
+| `g` / `G` | Start / end of retained history |
+| `H` / `M` / `L` | Top / middle / bottom visible line |
+| `f`/`F` + char, `;` / `,` | Find character forward/back; repeat / reverse |
+| `Ctrl+f`/`b`, `Ctrl+d`/`u` | Page up/down; half-page up/down |
+| `1`–`9` prefix | Repeat count for motions |
+| `Space` | Start selection with current type, or clear |
+| `v` / `W` / `V` | Character / word / logical-line selection |
+| `Tab` | Cycle selection type |
+| `y` or `Enter` | Copy selection to buffer `copy` and exit VISUAL |
+| `c` | Clear selection without leaving VISUAL |
+| `/` or `?` | Enter SEARCH preserving selection and viewport |
+| `Esc` | Clear active selection; exit VISUAL when no selection |
+| `q` | Exit VISUAL |
+
+The cursor is always a real character cell (wide Unicode trailing cells are
+skipped), never lands on border/header/status chrome, is rendered independently
+of the PTY application cursor, and auto-scrolls to stay visible. Copy writes
+only to the server buffer `copy`; no system clipboard is claimed.
+
+## SEARCH (`leader /`, or `/`/`?` from SCROLL/VISUAL)
+
+| Context | Keys |
+|---|---|
+| Query editing | Characters edit; `Backspace`/`Delete`, `←`/`→`, `Home`/`End`; `Enter` confirms (empty repeats last search); `Esc` cancels to previous mode |
+| Result navigation | `n` / `N` next/previous match; `c` case sensitivity; `w` whole word; `r` wraparound |
+| Result scrolling | `j`/`k`, `PageUp`/`PageDown`, `Ctrl+d/u/f/b`, `g`/`G` keep search active |
+| New query / exit | `/` or `?` new forward/backward query; `Esc` returns to previous mode preserving viewport/state |
+
+All visible matches are highlighted, with the active match styled distinctly and
+kept in view. Terminal SEARCH is separate from Manager workspace search.
+
+## Session Select (`leader s`) — transient overlay
 
 | Key | Action |
 |---|---|
@@ -66,10 +123,10 @@ cancelled`). `timeout-ms` is accepted from older configs but ignored.
 | `Enter` | Switch attached client to selected session |
 | `n` | Prompt for new session name |
 | `r` | Prompt to rename selected session |
-| `x` | Confirm closing selected session (`y`/`Enter` confirm, `n`/`Esc` cancel) |
+| `x` | Confirm closing selected session |
 | `Esc` | Close selector |
 
-## Window Select (`leader w`)
+## Window Select (`leader w`) — transient overlay
 
 | Key | Action |
 |---|---|
@@ -82,62 +139,24 @@ cancelled`). `timeout-ms` is accepted from older configs but ignored.
 | `m` | Prompt for destination session and move window |
 | `Esc` | Close selector |
 
-## Prompts and confirmations
+## Transient prompt and confirm bars
 
 | Context | Keys |
 |---|---|
-| `PROMPT` | Type/paste text; `Enter` submit; `Esc` cancel back to selector/Manager; `Ctrl-U` clear input |
-| `CONFIRM` | `y`/`Y`/`Enter` confirm; `n`/`N`/`Esc` cancel |
+| Prompt (including resize prompt) | Type/paste text; `Enter` submit; `Esc` cancel back to previous overlay/mode; `Ctrl-U` clear |
+| Confirm | `y`/`Y`/`Enter` confirm; `n`/`N`/`Esc` cancel |
 
-## Resize mode (`leader r`)
+Resize prompt accepts `grow|shrink direction [N|N%]` (for example `shrink left
+2` or `grow down 10%`). The public status mode remains `NORMAL`.
 
-| Key | Action |
-|---|---|
-| Arrows or `h` `j` `k` `l` | Grow active pane 5% toward left/down/up/right along the nearest split boundary |
-| Shift+arrows or uppercase `H` `J` `K` `L` | Shrink active pane 5% from that side |
-| `Enter` / `Esc` | Exit resize mode |
+## Command prompt (`leader :`) — transient
 
-Impossible directions (for example growing the rightmost pane right) show a
-clear `cannot be resized further` feedback and keep the mode active. Direct
-leader `H`/`J`/`K`/`L` performs one grow step without entering resize mode.
+`Enter` runs the command; parse errors remain inline; `Esc` cancels. `search` /
+`search-backward` enter terminal SEARCH; `manager-search` opens the Manager with
+workspace search focused. See
+[Keybindings and modes](/lugterm/guide/keybindings/#command-prompt).
 
-## Visual mode (`leader v`)
-
-| Key | Action |
-|---|---|
-| Arrows or `h` `j` `k` `l` | Move the visible content-cell cursor; cross into the adjacent pane at content edges |
-| `Tab` / `Shift-Tab` | Cycle selection in layout order (nested layouts included) |
-| `Enter` | Focus selected pane and exit |
-| `s` | Swap selected pane with the originally focused pane |
-| `m` | Prompt to move selected pane to a window |
-| `Esc` | Cancel and return to `NORMAL` |
-
-The visual cursor is a visible selection marker at a content cell (never on
-borders, headers, or the status bar) with the terminal cursor placed there while
-the mode is active. It starts at the PTY cursor when valid, skips trailing
-half-cells of double-width characters, and stays anchored to the same terminal
-line while PTY output scrolls inside the visible viewport. A persistent hint
-names the original and selected panes, e.g.
-`VISUAL: 1:editor ↔ 2:tests · hjkl/arrows · Tab pane · s swap · Enter · m move · Esc cancel`.
-Swaps and moves keep PIDs/terminal buffers alive; only layout order changes.
-
-## Copy mode (`leader [`)
-
-| Key | Action |
-|---|---|
-| `↑` / `↓` or `k` / `j` | Move cursor one line |
-| `PageUp` / `PageDown` | Move one page |
-| `Home` / `End` or `g` / `G` | Jump to top / bottom |
-| `Space` | Set or clear line selection anchor |
-| `y` / `Enter` / `c` | Copy current line or selected range to buffer `copy`, then exit |
-| `Esc` / `q` | Exit without copying |
-
-## Command mode (`leader :`)
-
-`Enter` runs the command; parse errors remain inline; `Esc` cancels. Supported
-commands are listed in [Keybindings and modes](/lugterm/guide/keybindings/#command-mode).
-
-## Help overlay (`leader ?`)
+## Help overlay (`leader ?`) — transient
 
 | Key | Action |
 |---|---|
@@ -147,15 +166,18 @@ commands are listed in [Keybindings and modes](/lugterm/guide/keybindings/#comma
 | `Esc`, `q`, `?` | Close help |
 | Leader then `?` | Toggle/close help |
 
-## Lugterm Manager (`leader m`)
+## Lugterm Manager (`leader m`) — transient overlay
+
+Manager search filters workspace entities (sessions, windows, panes, actions)
+and is unrelated to terminal SEARCH.
 
 | Key | Action |
 |---|---|
 | `Tab` / `Shift-Tab`, `←` / `→` | Switch sections (Sessions, Windows, Panes, Actions) |
 | `↑` / `↓`, `Home` / `End`, `PageUp` / `PageDown` | Move selection |
 | `Enter` | Activate selected item / confirm where offered |
-| `/` | Start search / filter |
-| `n` | Create in the current section |
+| `/` | Start workspace search / filter |
+| `n` | Create in current section |
 | `r` | Rename |
 | `x` | Close with explicit confirmation |
 | `[` / `]` | Reorder selected window |
@@ -165,5 +187,5 @@ commands are listed in [Keybindings and modes](/lugterm/guide/keybindings/#comma
 | `Esc` | Cancel prompt/confirm, clear search, or close Manager |
 | `Ctrl-U` | Clear prompt/search input |
 
-Key release events are ignored. Paste is accepted only in active search or
-prompt inputs; no input leaks to panes while the Manager is open.
+Key release events are ignored. Paste is accepted only in active input/search
+fields; no input leaks to panes while an overlay is open.

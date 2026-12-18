@@ -241,34 +241,54 @@ wait_capture "NORMAL"
 send_leader "%"
 wait_until "two panes after leader %" pane_count_at_least 2
 
-# Visual cursor regression: mode entry must show a visible terminal cursor
-# inside the selected pane and respond to cell movement.
+send_leader "h"
+wait_until "p1 focused for resize" active_pane_is p1
+
+# Five-mode workflows: SCROLL -> SEARCH -> SCROLL -> NORMAL, then VISUAL.
+"$BIN" --socket "$SOCKET" pane send -t %1 "clear; seq -w 1 80 | sed 's/^/RL/'" --enter >/dev/null
+wait_capture "RL80"
+send_leader "["
+wait_capture "SCROLL"
+wait_capture "j/k line"
+send_literal "g"
+wait_capture "RL01"
+send_literal "/"
+wait_capture "SEARCH"
+send_literal "RL40"
+wait_capture "/RL40"
+send_key "Enter"
+wait_capture "SEARCH: /RL40"
+wait_capture "1/1"
+send_key "Escape"
+wait_capture "SCROLL"
+send_key "Escape"
+wait_capture "NORMAL"
+wait_capture "SCROLLED"
+
+# Visual text cursor: mode entry must show a visible terminal cursor inside
+# the pane content and respond to cell movement; selection copy is verified
+# by the full integration suites in step 6.
 send_leader "v"
 wait_capture "VISUAL:"
+wait_capture "no selection"
 wait_until "visual cursor visible" visual_cursor_visible
 CURSOR_BEFORE="$(cursor_position)"
-send_literal "h"
+send_literal "l"
 wait_until "visual cursor moved" visual_cursor_moved
 send_key "Escape"
 wait_capture "NORMAL"
 
-send_leader "h"
-wait_until "p1 focused for resize" active_pane_is p1
 send_leader "z"
 wait_until "zoom active" zoom_active
 send_leader "z"
 wait_until "zoom restored" zoom_restored
 
-# Resize regression: grow then shrink must restore the exact width.
+# Direct repeatable Leader resize: grow right then shrink right restores width.
 WIDTH_BEFORE="$(pane_width p1)"
-send_leader "r"
-wait_capture "RESIZE:"
-send_literal "l"
+send_leader "L"
 wait_until "pane grew right" pane_width_gt p1 "$WIDTH_BEFORE"
-send_literal "L"
+send_leader "}"
 wait_until "pane shrink restored width" pane_width_eq p1 "$WIDTH_BEFORE"
-wait_capture "RESIZE:"
-send_key "Escape"
 wait_capture "NORMAL"
 
 send_leader "c"

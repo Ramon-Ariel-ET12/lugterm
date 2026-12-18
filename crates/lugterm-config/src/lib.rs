@@ -628,8 +628,7 @@ mod tests {
                     leader "LEAD"
                     command "CMD"
                     visual "VIS"
-                    copy "CPY"
-                    resize "RSZ"
+                    scroll "SCR"
                     session-select "SESS"
                     window-select "WIN"
                 }
@@ -647,8 +646,7 @@ mod tests {
         assert_eq!(config.ui.modes.leader, "LEAD");
         assert_eq!(config.ui.modes.command, "CMD");
         assert_eq!(config.ui.modes.visual, "VIS");
-        assert_eq!(config.ui.modes.copy, "CPY");
-        assert_eq!(config.ui.modes.resize, "RSZ");
+        assert_eq!(config.ui.modes.scroll, "SCR");
         assert_eq!(config.ui.modes.session_select, "SESS");
         assert_eq!(config.ui.modes.window_select, "WIN");
         assert_eq!(config.ui.keybindings.manager, 'G');

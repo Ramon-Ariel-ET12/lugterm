@@ -1,0 +1,28 @@
+╭─ ● 1 · editor · hx · RUNNING ─────────────╮╭─ ○ 2 · tests · IDLE ──────────────────────╮
+│ history line 04                           ││ $ cargo test                              │
+│ history line 05                           ││                                           │
+│ history line 06                           ││ running 14 tests                          │
+│ history line 07                           ││ test result: ok.                          │
+│ history line 08                           ││                                           │
+│ history line 09                           ││                                           │
+│ history line 10                           ││                                           │
+│ history line 11                           ││                                           │
+│ history line 12                           ││                                           │
+│ history line 13                           ││                                           │
+│ history line 14                           ││                                           │
+│ history line 15                           ││                                           │
+│ history line 16                           ││                                           │
+│ history line 17                           ││                                           │
+│ history line 18                           ││                                           │
+│ history line 19                           ││                                           │
+│ history line 20                           ││                                           │
+│ history line 21                           ││                                           │
+│ history line 22                           ││                                           │
+│ history line 23                           ││                                           │
+│ history line 24                           ││                                           │
+│ alpha                                     ││                                           │
+│ beta                                      ││                                           │
+│ gamma                                     ││                                           │
+│ SCROLL: 1:editor · 2 up · j/k line · Ctrl+d/u half · Ctrl+f/b page · g/G ends · / sear…│
+╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
+SCROLL │ development │ [1:editor*] 2:logs                1 running │ 2 panes │ ● connected

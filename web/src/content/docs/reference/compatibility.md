@@ -27,10 +27,13 @@ ConPTY support are planned.
   terminals.
 - True color is optional; 256-color, 16-color, and monochrome fallbacks are
   automatic based on `COLORTERM`, `TERM`, and `NO_COLOR`.
-- Terminal resize is dynamic; content is cropped/padded rather than reflowed.
-- The attach client does not enable mouse reporting. Visual mode is
-  keyboard-only; its cursor respects status bar (top/bottom/hidden), pane
-  borders, headers, narrow/short terminals, and Unicode wide-cell boundaries.
+- Terminal resize is dynamic; width resize reflows main-screen history and
+  visible rows with wide-character preservation, while alternate-screen resize
+  clamps to the new grid.
+- The attach client does not enable mouse reporting. SCROLL, VISUAL, and SEARCH
+  are keyboard-only; visual/search rendering respects status bar (top/bottom/
+  hidden), pane borders, headers, narrow/short terminals, and Unicode wide-cell
+  boundaries.
 
 ## Configuration compatibility
 
@@ -39,9 +42,12 @@ ConPTY support are planned.
   additive; removing or renaming nodes is treated as a breaking change and noted
   in release notes.
 - Booleans use `#true`/`#false` (quoted `"true"`/`"false"` accepted).
-- `ui.keybindings` allows overriding the 34 leader-prefix actions; duplicate
-  effective bindings are rejected. There is no keybinding timeout; legacy
-  `timeout-ms` is accepted and ignored for older configurations.
+- `ui.keybindings` allows overriding the 39 leader-prefix actions; duplicate
+  effective bindings are rejected. Legacy action name `copy` maps to `scroll`,
+  and `scroll` replaces `copy` in emitted configuration. There is no keybinding
+  timeout; legacy `timeout-ms` is accepted and ignored for older configurations.
+- `ui.modes` labels cover the five public modes plus overlay labels; obsolete
+  `copy` and `resize` mode labels are no longer accepted.
 
 ## Data formats
 
@@ -69,8 +75,8 @@ used as a reference.
 - Plugins are not supported as a runtime feature in 0.1.0; only the `lugterm-sdk`
   foundation crate exists.
 - Declarative layout files, floating panes, configurable non-prefix modal keys,
-  status format templates, mouse support, and system clipboard integration are
-  planned, not available.
+  status format templates, mouse support, regex/rectangular search/selection,
+  and system clipboard integration are planned, not available.
 
 For the authoritative feature status matrix, see
 [`docs/status.md`](https://github.com/Ramon-Ariel-ET12/lugterm/blob/main/docs/status.md).

@@ -1,12 +1,12 @@
 ╭──────────────────────────────────╮
 │LUGTERM HELP                   ESC│
 │Prefix: Alt+Space  ·  Esc to close│
-│Workspace shortcuts               │
-│Alt+Space  ?              Show th…│
-│Alt+Space  m              Open th…│
-│Alt+Space  :              Enter c…│
-│Alt+Space  /              Search …│
-│Alt+Space  s              Select …│
-│↑↓ Scroll  Esc Close        1-6/51│
+│Five modes                        │
+│NORMAL                    Forward…│
+│LEADER                    Wait fo…│
+│SCROLL                    Browse …│
+│VISUAL                    tmux-st…│
+│SEARCH                    Termina…│
+│↑↓ Scroll  Esc Close        1-6/77│
 ╰──────────────────────────────────╯
-HELP │ [1:editor*] 2:logs
+NORMAL │ [1:editor*] 2:logs

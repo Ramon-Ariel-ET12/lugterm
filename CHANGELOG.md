@@ -4,6 +4,42 @@ All notable changes to Lugterm are documented here.
 
 ## [Unreleased]
 
+### Changed (five-mode interaction architecture)
+- Consolidated public keyboard interaction into exactly five modes: `NORMAL`,
+  `LEADER`, `SCROLL`, `VISUAL`, and `SEARCH`. Prompts, confirmations, selectors,
+  command input, Manager, and Help are transient overlays and no longer appear as
+  public modes. `COPY` and `RESIZE` modes and the pane-targeting visual mode were
+  removed.
+- Replaced scrollback COPY with Zellij-inspired SCROLL: authoritative
+  `PaneHistory` retrieval, line/half/full-page and top/bottom navigation,
+  per-pane preserved positions, new-output anchoring (no forced jump to bottom),
+  explicit bottom reset, and transitions to search/visual. Terminal model now
+  tracks wrap metadata and content revisions and reflows main-screen history on
+  width changes.
+- Redefined VISUAL as tmux-style terminal text selection: explicit
+  `TextCursor`/`TextSelection` model, vi motions (arrows/hjkl, `0/$`, `w/b/e`,
+  `g/G`, `H/M/L`, `f/F` with `;/,`, numeric repeats, `Ctrl+d/u/f/b`),
+  character/word/line selection, wrapped logical lines, Unicode wide-cell
+  safety, viewport auto-scroll, independent selection/cursor/search rendering,
+  copy to buffer `copy`, and Esc clear/exit.
+- Added terminal SEARCH (separate from Manager workspace search): query editing
+  and result navigation phases, forward/backward entry, n/N, case-sensitivity,
+  whole-word and wraparound toggles, live highlighting, Unicode/wrapped output,
+  shared document cache invalidated by revision with incremental prefix
+  filtering, repeat-last-search, and state-preserving transitions.
+- Consolidated pane/window/session management through LEADER and transient
+  prompts. Added configurable `shrink-left/down/up/right` and `swap-pane` leader
+  actions, a transient resize prompt for legacy `resize-pane`, and a command
+  prompt `reload` action; keymap actions are now 39 (`copy` accepted as a legacy
+  alias for `scroll`). Mode labels now cover the five modes and omit obsolete
+  COPY/RESIZE labels.
+- Added `PaneHistory` request/response, `HistoryLine`, snapshot `revision`,
+  `scrollback_len` and `total_lines`, and shared `lugterm-tui::text` document
+  model. Attach client fetches/refreshes history on revision changes.
+- Updated help overlay, snapshots, internal docs, public website docs, tmux TUI
+  harness (including tmux Copy Mode selection comparison), and Release
+  validation script for the five-mode workflows.
+
 ### Visual cursor, geometry boundaries, and bidirectional resize fixes
 
 #### Added

@@ -56,9 +56,12 @@ the attach loop maps to IPC requests.
 
 `Engine::snapshot` builds serializable `Snapshot` data: content dimensions,
 session/window/pane summaries, active IDs, leader key, marked flag, pane content
-rectangles and activity, sessions list, active window index, and the full
-serialized `UiConfig`. Server connections attached to a session receive
-`ServerMessage::Update { snapshot }` when that session is dirty and on demand.
+rectangles and activity, terminal revision/scrollback metadata, sessions list,
+active window index, and the full serialized `UiConfig`. `PaneHistory` requests
+return the authoritative scrollback + visible grid rows for text modes.
+Server connections attached to a session receive `ServerMessage::Update {
+    snapshot
+}` when that session is dirty and on demand.
 
 `lugterm-tui::render` composes a cell canvas from a snapshot and local modal
 state (manager/help/workspace/flash). `attach.rs` writes the resulting ANSI
@@ -68,9 +71,10 @@ directly except through passed snapshot/config data.
 ### Modal ownership and focus
 
 Input routing order in `attach.rs` is effectively: help overlay, Manager,
-pending leader, other workspace modal (command, visual, copy, resize, selectors,
-prompt, confirm), then normal pane input. Only `NORMAL` sends `ClientInput`
-(bytes/paste) to the active pane.
+pending leader, transient overlays (prompt/confirm/selector/command), text modes
+(SEARCH, VISUAL, SCROLL), then normal pane input. Public keyboard modes are
+exactly NORMAL, LEADER, SCROLL, VISUAL, and SEARCH; overlays do not add modes.
+Only NORMAL sends bytes/paste to the active pane.
 
 Focus is server-authoritative. Opening/closing the Manager or selectors does not
 mutate the active pane; closing returns input to the server-reported active

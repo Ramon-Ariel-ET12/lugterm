@@ -64,7 +64,7 @@ portable API, so leaving them untouched is the only cross-terminal solution.
 `LEADER` status label and persistent pending hint. Pending leader state has no
 application-level timeout: it waits until a valid action, explicit `Esc`
 cancellation, invalid-key feedback, or another leader press. The prefix map
-exposes 34 configurable actions in `ui.keybindings`; the legacy `timeout-ms`
+exposes configurable actions in `ui.keybindings` (34 initially; 39 after ADR-015); the legacy `timeout-ms`
 node is accepted and ignored for configuration compatibility.
 
 **Consequences:** Users never wait for arbitrary expiry and can pause after the
@@ -73,6 +73,10 @@ escape sequences, so removing the leader timeout does not break Escape or arrow
 key handling. Keys inside modes/Manager remain fixed in this release.
 
 ## ADR-012 — Coherent keyboard hierarchy, directional resize, and statusline allocation
+
+> **Status update:** modes/keys here were later consolidated by ADR-015 into
+> five public modes; repeatable direct grow/shrink and the transient resize prompt
+> replaced the resize public mode.
 
 **Context:** The earlier keymap lacked direct access to several window and pane
 operations, resizing ignored direction, visual mode feedback was transient, and
@@ -86,7 +90,7 @@ snapshots.
   close (`c`, `n`/`p`/`b`, `1`–`9`, `<`/`>`, `&`, `t`, `w`), pane focus/cycle/
   move/grow (`h`/`j`/`k`/`l`, `o`/`O`/`;`, `M`, `H`/`J`/`K`/`L`), pane close
   with confirmation (`x`), split (`%`/`"`), resize mode (`r`), visual (`v`),
-  copy (`[`), command (`:`), search (`/`), manager (`m`), help (`?`), detach
+  scroll (`[`; formerly copy), command (`:`), search (`/`), manager (`m`), help (`?`), detach
   (`d`). Lowercase focus vs uppercase direct grow mirrors the resize-mode
   lowercase grow / uppercase shrink convention.
 - Layout resize moves the nearest target-edge boundary in the pressed
@@ -230,6 +234,12 @@ suppressing failures.
 
 ## ADR-014 — Visible viewport-local visual cursor and cell-exact bidirectional resize
 
+> **Status update:** the visual pane-selection cursor described here was
+> superseded by **ADR-015** (VISUAL is now tmux-style terminal text selection).
+> The cell-exact directional resize algorithm and per-leaf minimum constraints
+> remain in effect; direct repeatable Leader grow/shrink actions expose resize
+> without a separate public mode.
+
 **Context:** Visual mode highlighted a pane border and displayed a hint but had
 no visible cursor, so users could not tell where selection was inside the pane
 and selection boundaries did not model pane geometry. Resize adjusted an
@@ -282,7 +292,74 @@ positive and tiled in feasible layouts. Very small terminals where the physical
 minimum exceeds the canvas cannot display every leaf and continue to degrade to
 the existing ratio fallback.
 
-## ADR-015 — Cancellation-safe server request reading
+## ADR-015 — Five public modes: NORMAL, LEADER, SCROLL, VISUAL, SEARCH
+
+**Context:** Lugterm had accumulated separate public modes for command input,
+visual pane selection, copy overlay, resize, session/window selectors, prompts,
+and confirmations. That fragmented the interaction model and made visual mode a
+pane-border selector rather than usable terminal text selection. Reference
+behavior was studied from Zellij (Scroll/Search modes: viewport scrolling,
+search result stepping, options and mode transitions) and tmux Copy Mode
+(`window-copy.c`/tmux.1: backing screen + viewport offset, selection anchor and
+endpoints, character/word/line selection, wrapped-line handling, character/word
+navigation, search marks, copy buffer semantics). No reference source code was
+copied; behavior was reimplemented on Lugterm's own architecture.
+
+**Decision:**
+
+- Public workspace keyboard modes are exactly `WorkspaceMode::{Normal, Leader,
+  Scroll, Visual, Search}`. Prompts, confirmations, command input, session/window
+  selectors, Manager, and Help remain transient UI contexts that do not change
+  the public mode. Manager search (workspace entities) is distinct from terminal
+  SEARCH (pane history).
+- Add `lugterm-tui::text::PaneDocument` as the shared authoritative document for
+  SCROLL, VISUAL, and SEARCH. The protocol gains `Request::PaneHistory` /
+  `ResponseData::PaneHistory` plus `HistoryLine { text, ansi, wrapped }` and
+  snapshot fields `revision`, `scrollback_len`, and `total_lines`. The terminal
+  model tracks row wrap flags and explicit used cells, exposes structured
+  history/revision, and reflows main-screen history on width changes. TUI caches
+  a document per pane and requests refreshes when the terminal revision changes.
+- SCROLL browses absolute retained history (j/k, Ctrl+d/u, Ctrl+f/b, g/G, Esc
+  preserving position), keeps each pane's viewport position separately, anchors
+  content against new PTY output while scrolled, restores on re-entry, and allows
+  explicit bottom reset (`G`, Ctrl+c). Exit to NORMAL preserves the scrolled
+  viewport until explicit reset. Incoming output does not silently jump to live
+  bottom.
+- VISUAL is tmux-style text selection over the shared document: `TextCursor { pane,
+  absolute line, column, preferred column }`, `TextSelection { anchor, endpoint,
+  kind }` for character/word/line selection, vi motions (`h/j/k/l`, arrows, 0/$,
+  w/b/e, g/G, H/M/L, f/F with ;/,, Ctrl+f/b/d/u, numeric counts), clipped
+  viewport-relative rendering, cursor auto-scroll, wide Unicode normalization,
+  wrapped logical-line selection, and copy to the existing server buffer `copy`.
+  Esc clears an active selection first and exits VISUAL when none remains.
+- SEARCH is terminal scrollback search with internal Query/Results phases:
+  literal forward/backward search, live incremental highlights, n/N navigation,
+  case-sensitivity/whole-word/wraparound toggles, Unicode and wrapped-line
+  support, cache keyed by document revision with prefix-extension filtering
+  (full rescan on option/revision changes), repeat-last-search, and viewport
+  navigation while results remain active. Origin (Normal/Scroll/Visual) restores
+  the appropriate viewport/selection on exit/cancel.
+- Consolidate pane/window/session management, selectors, command input, Manager,
+  Help, and resize under LEADER/transient prompts. Add configurable `shrink-left/
+  down/up/right` actions (default `{`, `(`, `)`, `}`) alongside existing
+  repeatable `grow-*` actions, plus `swap-pane` opening a transient target prompt
+  so pane swapping remains reachable after VISUAL became text selection. The
+  legacy `resize-pane` action opens a transient resize prompt instead of a
+  persistent resize mode, and the command prompt gains `reload` for live
+  configuration reload. Configurable leader actions increase from 34 to 39
+  (`copy` is accepted as a legacy alias for `scroll`).
+
+**Consequences:** Five coherent public modes replace the previous fragmented
+mode list; scroll/visual/search share one authoritative text model and geometry,
+text selection is real and copyable, and workspace management remains reachable
+through Leader and transient prompts. Visual selection is terminal text, not
+pane targeting; pane swap/move/focus are Leader/prompt operations. Known limits:
+no mouse, no regex or rectangular selection, copy writes only to the server
+`copy` buffer (no claimed system clipboard), and scrollback reflow is main-screen
+width reflow with wide-character preservation rather than full terminal
+logical-line reconstruction for every escape sequence.
+
+## ADR-016 — Cancellation-safe server request reading
 
 **Context:** Rapid stress input intermittently disconnected the attach client.
 The server connection loop selected `ipc::read_frame` directly against

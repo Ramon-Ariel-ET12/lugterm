@@ -34,7 +34,7 @@ import TerminalPreview from '../../components/TerminalPreview.astro';
   </div>
   <div class="lg-feature">
     <h3>Keyboard-first</h3>
-    <p>Visible leader mode, direct window navigation, visual selection, copy/scrollback, resize, sessions, and command mode — no mouse required.</p>
+    <p>Exactly five public modes — NORMAL, LEADER, SCROLL, VISUAL, and SEARCH — with visible leader feedback, direct repeatable resize, and tmux-style text selection and search — no mouse required.</p>
   </div>
   <div class="lg-feature">
     <h3>Native to your terminal</h3>
@@ -98,7 +98,7 @@ running in the background.
   />
   <LinkCard
     title="User guide"
-    description="Sessions, windows, panes, modes, Manager, copy mode, status bar, themes, and hooks."
+    description="Sessions, windows, panes, five interaction modes, Manager, scroll/visual/search, status bar, themes, and hooks."
     href="/lugterm/guide/sessions/"
   />
   <LinkCard
@@ -124,7 +124,7 @@ invokes it at runtime.
 ## Project status at a glance
 
 - **Operational today:** sessions, windows, panes, PTYs, IPC server/client, CLI
-  control, TUI, modal workspace modes, Lugterm Manager, scrollback copy mode,
+  control, TUI, five interaction modes, Lugterm Manager, SCROLL/VISUAL/SEARCH,
   hooks, buffers, groups, export/import, KDL config, and live reload.
 - **Partial / platform-dependent:** activity detection uses Linux `/proc` with a
   simpler fallback on other Unix systems; non-Unix builds compile local

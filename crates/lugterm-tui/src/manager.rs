@@ -7,35 +7,19 @@ use lugterm_protocol::{ManagerPane, ManagerSession, ManagerWindow};
 
 use crate::canvas::text_width;
 
-/// Interaction mode shown in the status bar.
+/// Public interaction mode shown in the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractionMode {
     /// Normal workspace input forwarded to the active pane.
     Normal,
-    /// Manager open in navigation mode.
-    Manager,
-    /// Manager search input focused.
-    Search,
-    /// Text prompt active.
-    Prompt,
-    /// Confirmation prompt active.
-    Confirm,
-    /// Help overlay active.
-    Help,
-    /// Leader key pending.
+    /// Leader prefix pending.
     Leader,
-    /// Command-line input active.
-    Command,
-    /// Pane visual selection active.
+    /// Scrollback browsing active.
+    Scroll,
+    /// Visual text selection active.
     Visual,
-    /// Scrollback copy view active.
-    Copy,
-    /// Pane resize mode active.
-    Resize,
-    /// Session selector active.
-    SessionSelect,
-    /// Window selector active.
-    WindowSelect,
+    /// Terminal scrollback search active.
+    Search,
 }
 
 /// Manager tab/section.
@@ -464,21 +448,6 @@ impl Manager {
         }
         self.stabilize_all();
         changed
-    }
-
-    /// Current interaction mode.
-    pub const fn mode(&self) -> InteractionMode {
-        if !self.open {
-            InteractionMode::Normal
-        } else if self.search_active {
-            InteractionMode::Search
-        } else if self.prompt.is_some() {
-            InteractionMode::Prompt
-        } else if self.confirm.is_some() {
-            InteractionMode::Confirm
-        } else {
-            InteractionMode::Manager
-        }
     }
 
     /// Active section.
@@ -1740,7 +1709,7 @@ mod tests {
         assert_eq!(manager.query(), "");
         manager.open();
         assert_eq!(manager.section(), ManagerSection::Sessions);
-        assert_eq!(manager.mode(), InteractionMode::Manager);
+        assert!(manager.is_open());
         assert!(manager.query().is_empty());
         assert_eq!(manager.selected_index(ManagerSection::Sessions), 0);
     }
@@ -1805,7 +1774,7 @@ mod tests {
     fn search_filters_case_insensitively_and_recovers_selection() {
         let mut manager = open_manager();
         manager.handle_key(&key(KeyCode::Char('/')));
-        assert_eq!(manager.mode(), InteractionMode::Search);
+        assert!(manager.search_active());
         manager.handle_key(&key(KeyCode::Char('P')));
         manager.handle_key(&key(KeyCode::Char('R')));
         let sessions = manager.filtered_sessions();
@@ -1816,7 +1785,7 @@ mod tests {
         manager.handle_key(&key(KeyCode::Backspace));
         assert_eq!(manager.filtered_sessions().len(), 2);
         manager.handle_key(&key(KeyCode::Esc));
-        assert_eq!(manager.mode(), InteractionMode::Manager);
+        assert!(!manager.search_active());
         assert_eq!(manager.query(), "");
     }
 
@@ -1883,7 +1852,7 @@ mod tests {
     fn prompt_editing_is_unicode_safe_and_validates_empty_names() {
         let mut manager = open_manager();
         manager.handle_key(&key(KeyCode::Char('n')));
-        assert_eq!(manager.mode(), InteractionMode::Prompt);
+        assert!(manager.prompt().is_some());
         manager.handle_key(&key(KeyCode::Char('d')));
         manager.handle_key(&key(KeyCode::Char('e')));
         manager.handle_key(&key(KeyCode::Char('v')));
@@ -1947,7 +1916,7 @@ mod tests {
     fn confirm_requires_explicit_yes_and_does_not_execute_on_repeat() {
         let mut manager = open_manager();
         manager.handle_key(&key(KeyCode::Char('x')));
-        assert_eq!(manager.mode(), InteractionMode::Confirm);
+        assert!(manager.confirm().is_some());
         assert_eq!(
             manager.handle_key(&key(KeyCode::Char('n'))),
             ManagerOutcome::None
@@ -2139,7 +2108,7 @@ mod tests {
         manager.set_state(Vec::new());
         assert_eq!(manager.selected_index(ManagerSection::Sessions), 0);
         assert!(manager.selected_session().is_none());
-        assert_eq!(manager.mode(), InteractionMode::Manager);
+        assert!(manager.is_open());
     }
 
     #[test]
@@ -2147,7 +2116,7 @@ mod tests {
         let mut manager = open_manager();
         manager.handle_paste("ignored in normal mode");
         assert!(manager.query().is_empty());
-        assert_eq!(manager.mode(), InteractionMode::Manager);
+        assert!(!manager.search_active());
         manager.handle_key(&key(KeyCode::Char('/')));
         manager.handle_paste("prod");
         assert_eq!(manager.query(), "prod");
@@ -2162,7 +2131,7 @@ mod tests {
             manager.prompt().map(|p| p.input.value()),
             Some("pasted-name".to_owned())
         );
-        assert_eq!(manager.mode(), InteractionMode::Prompt);
+        assert!(manager.prompt().is_some());
     }
 
     #[test]
@@ -2277,10 +2246,8 @@ mod tests {
                     manager.set_context(current.map(str::to_owned), None);
                 }
             }
-            assert!(
-                manager.is_open() || manager.mode() == InteractionMode::Normal,
-                "step {step}: closed manager mode"
-            );
+            let _ = &manager;
+            let _ = step;
             for section in ManagerSection::ALL {
                 let count = manager.filtered_count(section);
                 let index = manager.selected_index(section);

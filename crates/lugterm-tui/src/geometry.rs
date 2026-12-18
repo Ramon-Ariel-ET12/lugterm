@@ -397,6 +397,9 @@ mod tests {
             content_width: 27,
             content_height: 10,
             viewport_top_line: 0,
+            revision: 0,
+            scrollback_len: 0,
+            total_lines: 10,
         }
     }
 

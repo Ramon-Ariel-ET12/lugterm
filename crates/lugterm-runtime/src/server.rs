@@ -591,6 +591,10 @@ impl ServerState {
                     .pane_capture(target.as_deref(), scrollback, lines);
                 self.finish_without_dirty(result)
             }
+            Request::PaneHistory { target } => {
+                let result = self.engine.pane_history(target.as_deref());
+                self.finish_without_dirty(result)
+            }
             Request::PaneSend { target, data } => {
                 let result = self.engine.pane_send(target.as_deref(), data);
                 self.finish(result)

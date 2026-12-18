@@ -99,10 +99,10 @@ The window list is a functional navigation element:
 
 ## Mode indicator
 
-The left mode label is `NORMAL` by default and switches to `LEADER`, `COMMAND`,
-`VISUAL`, `COPY`, `RESIZE`, `SEARCH`, `SESSION SELECT`, `WINDOW SELECT`,
-`PROMPT`, `CONFIRM`, `MANAGER`, or `HELP` as appropriate. Every displayed label
-is configurable under `ui.modes`; see
+The left mode label shows one of the five public modes: `NORMAL`, `LEADER`,
+`SCROLL`, `VISUAL`, or `SEARCH`. Prompts, confirmations, selectors, command
+input, Manager, and Help are transient overlays that keep the underlying public
+mode visible. Labels are configurable under `ui.modes`; see
 [Configuration reference](/lugterm/configuration/reference/).
 
 ## Activity semantics

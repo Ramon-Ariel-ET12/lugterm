@@ -1,43 +1,39 @@
-//! Non-manager workspace modes: leader, command line, selectors, prompts,
-//! confirmations, visual pane selection, copy/scroll view, and resize.
+//! Non-manager workspace interaction modes: the five public modes NORMAL,
+//! LEADER, SCROLL, VISUAL, and SEARCH, plus transient prompts, confirmations,
+//! selectors, command input, and the Help/Manager overlays.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lugterm_layout::{Direction, FocusDirection, PaneSize};
-use lugterm_protocol::{PaneView, Snapshot};
+use lugterm_protocol::{PaneHistory, PaneView, Snapshot};
 
-use crate::geometry::{
-    CellPos, initial_visual_cell, move_cell as move_content_cell, normalize_cell, pane_content_size,
-};
 use crate::keymap::{Keymap, PrefixAction, describe_key};
 use crate::manager::{NoticeKind, TextInput};
+use crate::text::{
+    PaneDocument, SearchMatch, SearchOptions, SelectionType, TextCursor, TextPos, TextSelection,
+    Viewport,
+};
 
 const FLASH_DURATION: Duration = Duration::from_millis(2400);
 
-/// Workspace-level interaction modes (excluding Manager and Help overlays).
+/// Public workspace keyboard interaction modes.
+///
+/// Prompts, confirmations, selectors, command input, and the Help/Manager
+/// overlays are transient UI contexts layered over these five modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceMode {
-    /// Normal input forwarded to the active pane.
+    /// Ordinary input forwarded to the active PTY.
     Normal,
-    /// Leader key pressed; waiting for a shortcut key.
+    /// Leader prefix pending; waiting for a workspace action.
     Leader,
-    /// Command-line input.
-    Command,
-    /// Pane visual-selection mode.
+    /// Scrollback browsing over the focused pane's terminal history.
+    Scroll,
+    /// Terminal text selection with a visible vi-style cursor.
     Visual,
-    /// Scrollback copy view.
-    Copy,
-    /// Pane resizing mode.
-    Resize,
-    /// Session selector.
-    SessionSelect,
-    /// Window selector.
-    WindowSelect,
-    /// Text prompt for rename/create/move.
-    Prompt,
-    /// Destructive-action confirmation.
-    Confirm,
+    /// Terminal scrollback search (query editing or result navigation).
+    Search,
 }
 
 impl WorkspaceMode {
@@ -95,6 +91,16 @@ pub enum PromptKind {
         /// Pane target.
         target: String,
     },
+    /// Enter a one-shot resize direction and amount.
+    ResizePane {
+        /// Pane/session target.
+        target: String,
+    },
+    /// Swap the active pane with another pane target.
+    SwapPane {
+        /// Active pane/session target.
+        target: String,
+    },
 }
 
 /// Active workspace text prompt.
@@ -146,41 +152,150 @@ pub struct CommandState {
     pub error: Option<String>,
 }
 
-/// Visual pane-targeting state with a visible cell cursor.
-///
-/// The pane-selection anchor (`original`) and active target (`selected`) keep
-/// the existing swap/move/focus workflow. `cursor` is a content-local cell in
-/// the selected pane's visible content viewport (never borders, headers, or
-/// the status bar), and `anchor_line` is the absolute terminal line under the
-/// cursor so full-screen PTY scrolling keeps the cursor attached to the same
-/// content while remaining clamped to the visible viewport.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VisualState {
-    /// Pane that was focused when visual mode started.
-    pub original: String,
-    /// Currently selected pane.
-    pub selected: String,
-    /// Content-local cursor cell inside the selected pane viewport.
-    pub cursor: CellPos,
-    /// Absolute terminal line under the cursor (viewport tracking).
-    pub anchor_line: u64,
+/// Pending `f`/`F` character-find operator in VISUAL mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingFind {
+    /// Search forward when true, backward when false.
+    pub forward: bool,
 }
 
-/// Scrollback copy state.
+/// Last character find repeated by `;` and `,`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatFind {
+    /// Target character.
+    pub ch: char,
+    /// Original search direction.
+    pub forward: bool,
+}
+
+/// Scrollback browsing state for one pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CopyState {
+pub struct ScrollState {
     /// Pane id (`pN`).
     pub target: String,
-    /// Pane title shown in the overlay.
+    /// Pane title for hints.
     pub title: String,
-    /// Whether scrollback capture is still pending.
+    /// Whether the history snapshot is still loading.
     pub loading: bool,
-    /// Captured lines (oldest first).
-    pub lines: Vec<String>,
-    /// Cursor line index.
-    pub cursor: usize,
-    /// Optional selection anchor line.
-    pub anchor: Option<usize>,
+    /// Absolute line at the visible viewport top.
+    pub top_line: u64,
+    /// Lines between the viewport top and the live bottom.
+    pub offset_from_bottom: u64,
+    /// Visible viewport dimensions.
+    pub viewport: Viewport,
+    /// Retained document rows.
+    pub total_lines: usize,
+    /// Retained scrollback rows before the live grid.
+    pub scrollback_lines: usize,
+    /// Document content revision synchronized into this state.
+    pub revision: u64,
+    /// Whether the viewport follows the live bottom.
+    pub at_bottom: bool,
+    /// Mode active before entering SCROLL.
+    pub previous_mode: WorkspaceMode,
+}
+
+/// tmux-style terminal text selection state with a visible cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualState {
+    /// Pane id (`pN`).
+    pub target: String,
+    /// Absolute/viewport cursor.
+    pub cursor: TextCursor,
+    /// Active selection (anchor, moving endpoint, and selection type).
+    pub selection: Option<TextSelection>,
+    /// Current selection granularity for the next selection start.
+    pub selection_type: SelectionType,
+    /// Absolute line shown at the top of the pane viewport.
+    pub viewport_top_line: u64,
+    /// Visible viewport dimensions.
+    pub viewport: Viewport,
+    /// Whether the history snapshot is still loading.
+    pub loading: bool,
+    /// Document revision synchronized into this state.
+    pub revision: u64,
+    /// Numeric motion repeat count being typed.
+    pub count: u32,
+    /// Pending `f`/`F` character target.
+    pub pending_find: Option<PendingFind>,
+    /// Last find repeated with `;`/`,`.
+    pub last_find: Option<RepeatFind>,
+}
+
+/// Internal SEARCH phase (not an additional public mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchPhase {
+    /// Editing the search query.
+    Query,
+    /// Navigating confirmed results while retaining scroll keys.
+    Results,
+}
+
+/// Search traversal direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchDirection {
+    /// Search/navigate forward (older-to-newer in line order).
+    Forward,
+    /// Search/navigate backward.
+    Backward,
+}
+
+/// Mode/context to restore when SEARCH exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchOrigin {
+    /// Entered from NORMAL.
+    #[default]
+    Normal,
+    /// Entered from SCROLL; viewport changes from search navigation persist.
+    Scroll,
+    /// Entered from VISUAL; restore the visual viewport and selection untouched.
+    Visual,
+}
+
+/// Confirmed last-search query for repeat searches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastSearch {
+    /// Search needle.
+    pub query: String,
+    /// Options used when the search was confirmed.
+    pub options: SearchOptions,
+    /// Search direction.
+    pub direction: SearchDirection,
+}
+
+/// Terminal scrollback search state (query editing or result navigation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchState {
+    /// Pane id (`pN`).
+    pub target: String,
+    /// Pane title for hints.
+    pub title: String,
+    /// Whether the history snapshot is still loading.
+    pub loading: bool,
+    /// Internal query/results phase.
+    pub phase: SearchPhase,
+    /// Editable query input.
+    pub input: TextInput,
+    /// Matching options.
+    pub options: SearchOptions,
+    /// Direction for `n` and initial match selection.
+    pub direction: SearchDirection,
+    /// All matches in the current document/query.
+    pub matches: Vec<SearchMatch>,
+    /// Index into `matches` for the current active match.
+    pub active_match: Option<usize>,
+    /// Absolute line shown at the viewport top.
+    pub viewport_top_line: u64,
+    /// Visible viewport dimensions.
+    pub viewport: Viewport,
+    /// Document revision synchronized into this state.
+    pub revision: u64,
+    /// Context to restore on Esc.
+    pub origin: SearchOrigin,
+    /// Viewport to restore when returning to VISUAL.
+    pub restore_viewport: Option<u64>,
+    /// Status/error feedback shown in the search bar.
+    pub message: Option<String>,
 }
 
 /// Transient feedback message.
@@ -205,13 +320,16 @@ pub enum WorkspaceAction {
     OpenManagerSearch,
     /// Open the keyboard shortcut help overlay.
     OpenHelp,
-    /// Enter pane visual selection.
+    /// Enter visual text selection.
     EnterVisual,
-    /// Enter scrollback copy mode.
-    EnterCopy,
-    /// Enter resize mode.
-    EnterResize,
-    /// Enter command-line mode.
+    /// Enter scrollback mode.
+    EnterScroll,
+    /// Enter terminal scrollback search.
+    EnterSearch {
+        /// Search traversal direction.
+        direction: SearchDirection,
+    },
+    /// Open transient command input.
     EnterCommand,
     /// Open session selector.
     OpenSessionSelect,
@@ -350,6 +468,8 @@ pub enum WorkspaceAction {
         /// Pane target.
         target: String,
     },
+    /// Reload configuration from disk.
+    ReloadConfig,
     /// Store copied text in a server buffer.
     CopyToBuffer {
         /// Buffer name.
@@ -366,16 +486,33 @@ pub enum WorkspaceOutcome {
     None,
     /// Execute a workspace action in the attach loop.
     Action(WorkspaceAction),
-    /// Request scrollback capture for copy mode.
-    CapturePane {
-        /// Pane target.
+    /// Request authoritative structured history for a pane.
+    LoadHistory {
+        /// Pane target for the IPC request.
         target: String,
-        /// Pane title for the overlay.
-        title: String,
+        /// Pane id used to match the response.
+        pane_id: String,
     },
 }
 
-/// Workspace mode state.
+/// Per-pane persisted viewport/cursor memory used across mode transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PaneViewMemory {
+    /// Absolute viewport top; `None` follows the live bottom.
+    pub top_line: Option<u64>,
+    /// Last valid VISUAL cursor in this pane.
+    pub cursor: Option<TextPos>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SearchCache {
+    revision: u64,
+    query: String,
+    options: SearchOptions,
+    matches: Vec<SearchMatch>,
+}
+
+/// Workspace interaction state.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceUi {
     leader_pending: bool,
@@ -383,9 +520,14 @@ pub struct WorkspaceUi {
     prompt: Option<WorkspacePrompt>,
     confirm: Option<WorkspaceConfirm>,
     command: Option<CommandState>,
+    scroll: Option<ScrollState>,
     visual: Option<VisualState>,
-    copy: Option<CopyState>,
-    resizing: bool,
+    search: Option<SearchState>,
+    last_search: Option<LastSearch>,
+    documents: BTreeMap<String, PaneDocument>,
+    pane_views: BTreeMap<String, PaneViewMemory>,
+    requested_history: BTreeMap<String, u64>,
+    search_cache: Option<SearchCache>,
     flash: Option<FlashMessage>,
 }
 
@@ -440,30 +582,28 @@ impl WorkspaceUi {
         Self::default()
     }
 
-    /// Current workspace mode (ignoring Manager/Help overlays).
+    /// Current public workspace mode. Transient prompts, confirmations,
+    /// selectors, command input, and overlays do not add new public modes.
     pub fn mode(&self) -> WorkspaceMode {
-        if self.prompt.is_some() {
-            WorkspaceMode::Prompt
-        } else if self.confirm.is_some() {
-            WorkspaceMode::Confirm
-        } else if self.command.is_some() {
-            WorkspaceMode::Command
-        } else if self.copy.is_some() {
-            WorkspaceMode::Copy
+        if self.search.is_some() {
+            WorkspaceMode::Search
         } else if self.visual.is_some() {
             WorkspaceMode::Visual
-        } else if self.resizing {
-            WorkspaceMode::Resize
-        } else if let Some(selector) = &self.selector {
-            match selector.kind {
-                SelectorKind::Sessions => WorkspaceMode::SessionSelect,
-                SelectorKind::Windows => WorkspaceMode::WindowSelect,
-            }
+        } else if self.scroll.is_some() {
+            WorkspaceMode::Scroll
         } else if self.leader_pending {
             WorkspaceMode::Leader
         } else {
             WorkspaceMode::Normal
         }
+    }
+
+    /// Whether a transient overlay/input context owns keyboard input.
+    pub const fn has_transient_overlay(&self) -> bool {
+        self.prompt.is_some()
+            || self.confirm.is_some()
+            || self.command.is_some()
+            || self.selector.is_some()
     }
 
     /// Active selector, if any.
@@ -491,14 +631,39 @@ impl WorkspaceUi {
         self.visual.as_ref()
     }
 
-    /// Active copy view, if any.
-    pub fn copy(&self) -> Option<&CopyState> {
-        self.copy.as_ref()
+    /// Active scroll state, if any.
+    pub fn scroll(&self) -> Option<&ScrollState> {
+        self.scroll.as_ref()
     }
 
-    /// Whether resize mode is active.
-    pub const fn resizing(&self) -> bool {
-        self.resizing
+    /// Active terminal search state, if any.
+    pub fn search(&self) -> Option<&SearchState> {
+        self.search.as_ref()
+    }
+
+    /// Shared authoritative document cache for a pane.
+    pub fn document(&self, pane_id: &str) -> Option<&PaneDocument> {
+        self.documents.get(pane_id)
+    }
+
+    /// Persisted viewport top for a pane when it is not following the live bottom.
+    pub fn scrolled_top(&self, pane_id: &str) -> Option<u64> {
+        if let Some(search) = &self.search
+            && search.target == pane_id
+        {
+            return Some(search.viewport_top_line);
+        }
+        if let Some(visual) = &self.visual
+            && visual.target == pane_id
+        {
+            return Some(visual.viewport_top_line);
+        }
+        if let Some(scroll) = &self.scroll
+            && scroll.target == pane_id
+        {
+            return Some(scroll.top_line);
+        }
+        self.pane_views.get(pane_id).and_then(|view| view.top_line)
     }
 
     /// Whether the leader is waiting for a key.
@@ -511,15 +676,12 @@ impl WorkspaceUi {
         self.flash.as_ref()
     }
 
-    /// Whether any modal workspace mode owns input.
-    pub const fn has_modal(&self) -> bool {
-        self.prompt.is_some()
-            || self.confirm.is_some()
-            || self.command.is_some()
-            || self.copy.is_some()
+    /// Whether any modal workspace mode or transient overlay owns input.
+    pub fn has_modal(&self) -> bool {
+        self.has_transient_overlay()
+            || self.scroll.is_some()
             || self.visual.is_some()
-            || self.resizing
-            || self.selector.is_some()
+            || self.search.is_some()
     }
 
     /// Shows a transient notice.
@@ -605,23 +767,15 @@ impl WorkspaceUi {
         WorkspaceOutcome::None
     }
 
-    /// Handles one key while a workspace modal mode owns input.
+    /// Handles one key while a workspace modal mode or transient overlay owns input.
     pub fn handle_modal_key(
         &mut self,
         key: &KeyEvent,
         snapshot: Option<&Snapshot>,
         now: Instant,
-        visible_rows: usize,
+        _visible_rows: usize,
     ) -> WorkspaceOutcome {
         if key.kind == KeyEventKind::Release {
-            return WorkspaceOutcome::None;
-        }
-        if self.prompt.is_none()
-            && self.command.is_none()
-            && key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
             return WorkspaceOutcome::None;
         }
         if self.prompt.is_some() {
@@ -631,24 +785,30 @@ impl WorkspaceUi {
             return self.handle_confirm_key(key, snapshot, now);
         }
         if self.command.is_some() {
-            return self.handle_command_key(key, snapshot, now, visible_rows);
+            return self.handle_command_key(key, snapshot, now, _visible_rows);
+        }
+        if self.selector.is_some() {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return WorkspaceOutcome::None;
+            }
+            return self.handle_selector_key(key, snapshot, now);
+        }
+        if self.search.is_some() {
+            return self.handle_search_key(key, snapshot, now);
         }
         if self.visual.is_some() {
             return self.handle_visual_key(key, snapshot, now);
         }
-        if self.copy.is_some() {
-            return self.handle_copy_key(key, snapshot, now, visible_rows);
-        }
-        if self.resizing {
-            return self.handle_resize_key(key, snapshot, now);
-        }
-        if self.selector.is_some() {
-            return self.handle_selector_key(key, snapshot, now);
+        if self.scroll.is_some() {
+            return self.handle_scroll_key(key, snapshot, now);
         }
         WorkspaceOutcome::None
     }
 
-    /// Handles pasted text for workspace prompt/command inputs.
+    /// Handles pasted text for workspace prompt/command/search query inputs.
     pub fn handle_paste(&mut self, text: &str) {
         let cleaned: String = text
             .chars()
@@ -666,94 +826,110 @@ impl WorkspaceUi {
         } else if let Some(command) = &mut self.command {
             command.input.insert(&cleaned);
             command.error = None;
+        } else if let Some(search) = &mut self.search
+            && search.phase == SearchPhase::Query
+            && !search.loading
+        {
+            search.input.insert(&cleaned);
+            self.refresh_search_matches(true);
         }
     }
 
     /// Updates state after an authoritative snapshot arrives.
     pub fn on_snapshot(&mut self, snapshot: &Snapshot, now: Instant) {
-        if let Some(visual) = self.visual.clone() {
-            let ids: Vec<&str> = snapshot.panes.iter().map(|pane| pane.id.as_str()).collect();
-            let active = snapshot.active_pane.clone().or_else(|| {
-                snapshot
-                    .panes
-                    .iter()
-                    .find(|pane| pane.active)
-                    .map(|pane| pane.id.clone())
-            });
-            if !ids.contains(&visual.original.as_str()) || !ids.contains(&visual.selected.as_str())
-            {
-                if let Some(active) = active
-                    && ids.contains(&active.as_str())
-                {
-                    let pane = snapshot.panes.iter().find(|pane| pane.id == active);
-                    let cell = pane.and_then(initial_visual_cell);
-                    if let (Some(pane), Some(cell)) = (pane, cell) {
-                        if let Some(visual) = &mut self.visual {
-                            visual.original = active;
-                            visual.selected = pane.id.clone();
-                            visual.cursor = cell;
-                            visual.anchor_line =
-                                pane.viewport_top_line.saturating_add(u64::from(cell.row));
-                        }
-                        self.show_flash(
-                            NoticeKind::Error,
-                            "Pane changed during visual selection",
-                            now,
-                        );
-                    } else {
-                        self.visual = None;
-                        self.show_flash(
-                            NoticeKind::Error,
-                            "Pane closed during visual selection",
-                            now,
-                        );
-                    }
-                } else {
-                    self.visual = None;
-                    self.show_flash(
-                        NoticeKind::Error,
-                        "Pane closed during visual selection",
-                        now,
-                    );
-                }
-            } else if let Some(pane) = snapshot
-                .panes
-                .iter()
-                .find(|pane| pane.id == visual.selected)
-            {
-                if let Some((width, height)) = pane_content_size(pane) {
-                    // Follow the anchored terminal line when the viewport
-                    // scrolls, then clamp and Unicode-normalize to the new
-                    // visible content bounds after geometry changes.
-                    let desired_row = visual
-                        .anchor_line
-                        .saturating_sub(pane.viewport_top_line)
-                        .min(u64::from(height.saturating_sub(1)))
-                        as u16;
-                    let candidate = CellPos::new(visual.cursor.column, desired_row);
-                    if let Some(normalized) = normalize_cell(pane, candidate, width, height)
-                        && let Some(state) = &mut self.visual
-                    {
-                        state.cursor = normalized;
-                        state.anchor_line = pane
-                            .viewport_top_line
-                            .saturating_add(u64::from(normalized.row));
-                    }
-                } else {
-                    self.visual = None;
-                    self.show_flash(
-                        NoticeKind::Error,
-                        "Selected pane has no visible content",
-                        now,
-                    );
+        let ids: Vec<String> = snapshot.panes.iter().map(|pane| pane.id.clone()).collect();
+        self.documents.retain(|id, _| ids.contains(id));
+        self.pane_views.retain(|id, _| ids.contains(id));
+        self.requested_history.retain(|id, _| ids.contains(id));
+
+        if self
+            .scroll
+            .as_ref()
+            .is_some_and(|scroll| !ids.contains(&scroll.target))
+        {
+            self.scroll = None;
+            self.show_flash(NoticeKind::Error, "Pane closed while in scroll mode", now);
+        }
+        if self
+            .visual
+            .as_ref()
+            .is_some_and(|visual| !ids.contains(&visual.target))
+        {
+            self.visual = None;
+            self.show_flash(
+                NoticeKind::Error,
+                "Pane closed during visual selection",
+                now,
+            );
+        }
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|search| !ids.contains(&search.target))
+        {
+            let origin = self.search.as_ref().map(|search| search.origin);
+            self.search = None;
+            if origin == Some(SearchOrigin::Visual) {
+                self.visual = None;
+            }
+            if origin == Some(SearchOrigin::Scroll) {
+                self.scroll = None;
+            }
+            self.show_flash(NoticeKind::Error, "Pane closed while searching", now);
+        }
+
+        if let Some(pane) = snapshot_pane_for(&self.scroll, snapshot) {
+            let viewport = viewport_for_pane(pane);
+            if let Some(scroll) = &mut self.scroll {
+                scroll.viewport = viewport;
+                if scroll.at_bottom {
+                    scroll.top_line = pane.viewport_top_line;
+                    scroll.offset_from_bottom = 0;
+                } else if let Some(doc) = self.documents.get(&scroll.target) {
+                    let top = doc.clamp_top(scroll.top_line, viewport.rows);
+                    scroll.top_line = top;
+                    scroll.offset_from_bottom = doc.max_top_line(viewport.rows).saturating_sub(top);
+                    scroll.at_bottom = scroll.offset_from_bottom == 0;
                 }
             }
         }
-        if let Some(copy) = &self.copy
-            && !snapshot.panes.iter().any(|pane| pane.id == copy.target)
+        if let Some(pane) = snapshot_pane_for(&self.visual, snapshot) {
+            let viewport = viewport_for_pane(pane);
+            if let Some(visual) = &mut self.visual {
+                visual.viewport = viewport;
+                if let Some(doc) = self.documents.get(&visual.target).cloned() {
+                    if let Some(pos) = doc.normalize_pos(visual.cursor.pos()) {
+                        visual.cursor.set(pos, true);
+                    }
+                    visual.selection = visual.selection.and_then(|mut selection| {
+                        selection.anchor = doc.normalize_pos(selection.anchor)?;
+                        selection.endpoint = doc.normalize_pos(selection.endpoint)?;
+                        Some(selection)
+                    });
+                    visual.viewport_top_line =
+                        doc.clamp_top(visual.viewport_top_line, viewport.rows);
+                    self.ensure_visual_visible_with(&doc);
+                } else if visual.loading {
+                    visual.viewport_top_line = visual.viewport_top_line.max(pane.viewport_top_line);
+                }
+            }
+        }
+        if let Some(pane) = snapshot_pane_for(&self.search, snapshot) {
+            let viewport = viewport_for_pane(pane);
+            if let Some(search) = &mut self.search {
+                search.viewport = viewport;
+            }
+        }
+        if let Some(search) = &self.search
+            && let Some(pane) = snapshot_pane_for(&self.search, snapshot)
+            && search.target == pane.id
+            && let Some(doc) = self.documents.get(&pane.id).cloned()
+            && (search.phase == SearchPhase::Query || !search.loading)
         {
-            self.copy = None;
-            self.show_flash(NoticeKind::Error, "Pane closed while in copy mode", now);
+            let top = doc.clamp_top(search.viewport_top_line, search.viewport.rows);
+            if let Some(state) = &mut self.search {
+                state.viewport_top_line = top;
+            }
         }
         if let Some(selector) = &mut self.selector {
             let len = match selector.kind {
@@ -766,9 +942,6 @@ impl WorkspaceUi {
                 selector.selected = len - 1;
             }
         }
-        // Active-target confirmations resolve their target server-side; keep
-        // their message in sync with the latest authoritative snapshot if the
-        // user drove focus changes quickly just before pressing close.
         if let Some(confirm) = &mut self.confirm {
             let refreshed = match &confirm.kind {
                 ConfirmKind::ClosePane { target } if target.starts_with('$') => {
@@ -794,41 +967,173 @@ impl WorkspaceUi {
         }
     }
 
-    /// Applies fetched scrollback content to copy mode.
-    pub fn set_copy_content(&mut self, pane_id: &str, content: &str) -> bool {
-        let Some(copy) = &mut self.copy else {
-            return false;
-        };
-        if copy.target != pane_id {
-            return false;
+    /// Returns history loads needed for active text modes or persisted scrolled panes.
+    pub fn take_history_requests(&mut self, snapshot: &Snapshot) -> Vec<WorkspaceOutcome> {
+        let mut requests = Vec::new();
+        for pane in &snapshot.panes {
+            let active_target = self.search.as_ref().is_some_and(|state| {
+                state.target == pane.id && (state.loading || state.revision != pane.revision)
+            }) || self.visual.as_ref().is_some_and(|state| {
+                state.target == pane.id && (state.loading || state.revision != pane.revision)
+            }) || self.scroll.as_ref().is_some_and(|state| {
+                state.target == pane.id && (state.loading || state.revision != pane.revision)
+            });
+            let scrolled = self
+                .pane_views
+                .get(&pane.id)
+                .is_some_and(|view| view.top_line.is_some())
+                && self
+                    .documents
+                    .get(&pane.id)
+                    .is_none_or(|doc| doc.revision != pane.revision);
+            if !(active_target || scrolled) {
+                continue;
+            }
+            if self
+                .requested_history
+                .get(&pane.id)
+                .is_some_and(|revision| *revision == pane.revision)
+            {
+                continue;
+            }
+            self.requested_history
+                .insert(pane.id.clone(), pane.revision);
+            requests.push(WorkspaceOutcome::LoadHistory {
+                target: pane_ref(&pane.id),
+                pane_id: pane.id.clone(),
+            });
         }
-        let mut lines: Vec<String> = content
-            .lines()
-            .map(|line| line.trim_end().to_owned())
-            .collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        copy.cursor = lines.len().saturating_sub(1);
-        copy.lines = lines;
-        copy.anchor = None;
-        copy.loading = false;
-        true
+        requests
     }
 
-    /// Reports a failed scrollback capture.
-    pub fn copy_failed(&mut self, pane_id: &str, message: impl Into<String>, now: Instant) -> bool {
-        if self
-            .copy
-            .as_ref()
-            .is_some_and(|copy| copy.target == pane_id)
+    /// Applies an authoritative structured history response.
+    pub fn apply_history(&mut self, history: PaneHistory) -> bool {
+        let doc = PaneDocument::from_history(history);
+        let pane_id = doc.pane_id.clone();
+        let viewport = Viewport::new(doc.cols, doc.rows);
+        self.requested_history.remove(&pane_id);
+        self.documents.insert(pane_id.clone(), doc.clone());
+
+        let mut changed = false;
+        if let Some(scroll) = &mut self.scroll
+            && scroll.target == pane_id
         {
-            self.copy = None;
-            self.show_flash(NoticeKind::Error, message, now);
-            true
-        } else {
-            false
+            let max_top = doc.max_top_line(scroll.viewport.rows.max(viewport.rows));
+            let top = if scroll.at_bottom {
+                max_top
+            } else {
+                doc.clamp_top(scroll.top_line, scroll.viewport.rows.max(viewport.rows))
+            };
+            scroll.viewport = viewport;
+            scroll.top_line = top;
+            scroll.offset_from_bottom = max_top.saturating_sub(top);
+            scroll.total_lines = doc.line_count();
+            scroll.scrollback_lines = doc.scrollback_len;
+            scroll.revision = doc.revision;
+            scroll.loading = false;
+            scroll.at_bottom = scroll.offset_from_bottom == 0;
+            changed = true;
         }
+        let saved_cursor = self.pane_views.get(&pane_id).and_then(|view| view.cursor);
+        if let Some(visual) = &mut self.visual
+            && visual.target == pane_id
+        {
+            visual.viewport = viewport;
+            visual.revision = doc.revision;
+            let was_loading = visual.loading;
+            visual.loading = false;
+            if was_loading {
+                let initial = saved_cursor
+                    .filter(|pos| doc.line(pos.line).is_some())
+                    .and_then(|pos| doc.normalize_pos(pos))
+                    .unwrap_or_else(|| doc.live_cursor_pos());
+                visual.cursor.set(initial, true);
+            } else if let Some(pos) = doc.normalize_pos(visual.cursor.pos()) {
+                visual.cursor.set(pos, true);
+            }
+            visual.selection = visual.selection.and_then(|mut selection| {
+                selection.anchor = doc.normalize_pos(selection.anchor)?;
+                selection.endpoint = doc.normalize_pos(selection.endpoint)?;
+                Some(selection)
+            });
+            if was_loading {
+                visual.viewport_top_line =
+                    doc.clamp_top(visual.viewport_top_line, visual.viewport.rows);
+            }
+            self.ensure_visual_visible_with(&doc);
+            if let Some(visual) = &self.visual {
+                self.pane_views.entry(pane_id.clone()).or_default().cursor =
+                    Some(visual.cursor.pos());
+            }
+            changed = true;
+        }
+        if let Some(search) = &mut self.search
+            && search.target == pane_id
+        {
+            search.viewport = viewport;
+            search.revision = doc.revision;
+            search.loading = false;
+            search.viewport_top_line =
+                doc.clamp_top(search.viewport_top_line, search.viewport.rows);
+            changed = true;
+            self.refresh_search_matches(true);
+        } else if let Some(view) = self.pane_views.get_mut(&pane_id)
+            && let Some(top) = view.top_line
+        {
+            let height = viewport.rows.max(1);
+            view.top_line = Some(doc.clamp_top(top, height));
+            changed = true;
+        }
+        if changed {
+            self.clear_flash();
+        }
+        changed
+    }
+
+    /// Reports a failed history load for a pane.
+    pub fn history_failed(
+        &mut self,
+        pane_id: &str,
+        message: impl Into<String>,
+        now: Instant,
+    ) -> bool {
+        self.requested_history.remove(pane_id);
+        let mut matched = false;
+        if self
+            .scroll
+            .as_ref()
+            .is_some_and(|state| state.target == pane_id && state.loading)
+        {
+            self.scroll = None;
+            matched = true;
+        }
+        if self
+            .visual
+            .as_ref()
+            .is_some_and(|state| state.target == pane_id && state.loading)
+        {
+            self.visual = None;
+            matched = true;
+        }
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|state| state.target == pane_id && state.loading)
+        {
+            let origin = self.search.as_ref().map(|search| search.origin);
+            self.search = None;
+            if origin == Some(SearchOrigin::Visual) {
+                self.visual = None;
+            }
+            if origin == Some(SearchOrigin::Scroll) {
+                self.scroll = None;
+            }
+            matched = true;
+        }
+        if matched {
+            self.show_flash(NoticeKind::Error, message, now);
+        }
+        matched
     }
 
     /// Clears leader/modal state for a local overlay (Manager/Help).
@@ -838,9 +1143,9 @@ impl WorkspaceUi {
         self.prompt = None;
         self.confirm = None;
         self.command = None;
+        self.scroll = None;
         self.visual = None;
-        self.copy = None;
-        self.resizing = false;
+        self.search = None;
     }
 
     fn handle_prompt_key(
@@ -923,6 +1228,22 @@ impl WorkspaceUi {
                     target,
                     to_window: raw,
                 }
+            }
+            PromptKind::ResizePane { target } => match parse_resize_prompt(trimmed, &target) {
+                Ok(action) => action,
+                Err(message) => {
+                    self.prompt = Some(prompt);
+                    self.show_flash(NoticeKind::Error, message, now);
+                    return WorkspaceOutcome::None;
+                }
+            },
+            PromptKind::SwapPane { target } => {
+                if trimmed.is_empty() {
+                    self.prompt = Some(prompt);
+                    self.show_flash(NoticeKind::Error, "Swap target cannot be empty", now);
+                    return WorkspaceOutcome::None;
+                }
+                WorkspaceAction::SwapPanes { target, with: raw }
             }
         };
         let _ = snapshot;
@@ -1009,268 +1330,246 @@ impl WorkspaceUi {
         snapshot: Option<&Snapshot>,
         now: Instant,
     ) -> WorkspaceOutcome {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.visual = None;
-                self.clear_flash();
-                WorkspaceOutcome::None
+        if self.visual.as_ref().is_some_and(|state| state.loading) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.exit_visual();
             }
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.move_visual(snapshot, Direction::Left, now);
-                WorkspaceOutcome::None
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.move_visual(snapshot, Direction::Down, now);
-                WorkspaceOutcome::None
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.move_visual(snapshot, Direction::Up, now);
-                WorkspaceOutcome::None
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.move_visual(snapshot, Direction::Right, now);
-                WorkspaceOutcome::None
-            }
-            KeyCode::Tab => {
-                self.cycle_visual_pane(snapshot, true, now);
-                WorkspaceOutcome::None
-            }
-            KeyCode::BackTab => {
-                self.cycle_visual_pane(snapshot, false, now);
-                WorkspaceOutcome::None
-            }
-            KeyCode::Enter => {
-                let Some(visual) = self.visual.take() else {
-                    return WorkspaceOutcome::None;
-                };
-                self.clear_flash();
-                WorkspaceOutcome::Action(WorkspaceAction::SelectPane {
-                    target: pane_ref(&visual.selected),
-                })
-            }
-            KeyCode::Char('s') => {
-                let Some(visual) = self.visual.as_ref() else {
-                    return WorkspaceOutcome::None;
-                };
-                if visual.original == visual.selected {
-                    self.show_flash(NoticeKind::Error, "Select a different pane to swap", now);
-                    return WorkspaceOutcome::None;
-                }
-                let Some(visual) = self.visual.take() else {
-                    return WorkspaceOutcome::None;
-                };
-                self.clear_flash();
-                WorkspaceOutcome::Action(WorkspaceAction::SwapPanes {
-                    target: pane_ref(&visual.original),
-                    with: pane_ref(&visual.selected),
-                })
-            }
-            KeyCode::Char('m') => {
-                let Some(visual) = self.visual.take() else {
-                    return WorkspaceOutcome::None;
-                };
-                let title = snapshot
-                    .and_then(|snapshot| {
-                        snapshot
-                            .panes
-                            .iter()
-                            .find(|pane| pane.id == visual.selected)
-                            .map(|pane| pane.title.clone())
-                    })
-                    .unwrap_or_else(|| visual.selected.clone());
-                self.clear_flash();
-                self.open_prompt(
-                    PromptKind::MovePane {
-                        target: pane_ref(&visual.selected),
-                    },
-                    format!("Move pane '{title}' to window (target)"),
-                    "",
-                );
-                WorkspaceOutcome::None
-            }
-            _ => WorkspaceOutcome::None,
+            return WorkspaceOutcome::None;
         }
-    }
-
-    fn move_visual(&mut self, snapshot: Option<&Snapshot>, direction: Direction, now: Instant) {
-        let Some(snapshot) = snapshot else {
-            return;
-        };
         let Some(visual) = self.visual.clone() else {
-            return;
+            return WorkspaceOutcome::None;
         };
-        let Some(pane) = snapshot
-            .panes
-            .iter()
-            .find(|pane| pane.id == visual.selected)
-        else {
-            self.show_flash(
-                NoticeKind::Error,
-                "Selected pane is no longer available",
-                now,
-            );
-            return;
+        let Some(doc) = self.documents.get(&visual.target).cloned() else {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.exit_visual();
+            }
+            return WorkspaceOutcome::None;
         };
-        let Some((width, height)) = pane_content_size(pane) else {
-            self.show_flash(
-                NoticeKind::Error,
-                "Selected pane has no visible content",
-                now,
-            );
-            return;
-        };
-        let Some(current) = normalize_cell(pane, visual.cursor, width, height) else {
-            return;
-        };
-        if let Some(next) = move_content_cell(pane, current, direction, width, height) {
-            self.set_visual_cursor(pane, next);
-            self.clear_flash();
-            return;
-        }
-        if let Some(target) = adjacent_visual_pane(snapshot, pane, direction, current)
-            && let Some((target_width, target_height)) = pane_content_size(target)
-        {
-            let cell = transition_visual_cell(
-                pane,
-                current,
-                target,
-                direction,
-                target_width,
-                target_height,
-            );
-            if let Some(cell) = normalize_cell(target, cell, target_width, target_height) {
-                if let Some(visual) = &mut self.visual {
-                    visual.selected = target.id.clone();
-                    visual.cursor = cell;
-                    visual.anchor_line =
-                        target.viewport_top_line.saturating_add(u64::from(cell.row));
+        if let Some(pending) = visual.pending_find {
+            if key.code == KeyCode::Esc {
+                if let Some(state) = &mut self.visual {
+                    state.pending_find = None;
+                    state.count = 0;
                 }
-                self.clear_flash();
-                return;
+                return WorkspaceOutcome::None;
             }
-        }
-        self.set_visual_cursor(pane, current);
-        self.show_flash(NoticeKind::Error, "No pane in that direction", now);
-    }
-
-    fn cycle_visual_pane(&mut self, snapshot: Option<&Snapshot>, forward: bool, now: Instant) {
-        let Some(snapshot) = snapshot else {
-            return;
-        };
-        let Some(visual) = self.visual.clone() else {
-            return;
-        };
-        if snapshot.panes.is_empty() {
-            return;
-        }
-        let Some(position) = snapshot
-            .panes
-            .iter()
-            .position(|pane| pane.id == visual.selected)
-        else {
-            self.show_flash(
-                NoticeKind::Error,
-                "Selected pane is no longer available",
-                now,
-            );
-            return;
-        };
-        let len = snapshot.panes.len();
-        for offset in 1..=len {
-            let index = if forward {
-                (position + offset) % len
-            } else {
-                (position + len - (offset % len)) % len
-            };
-            let target = &snapshot.panes[index];
-            if let Some(cell) = initial_visual_cell(target) {
-                if let Some(visual) = &mut self.visual {
-                    visual.selected = target.id.clone();
-                    visual.cursor = cell;
-                    visual.anchor_line =
-                        target.viewport_top_line.saturating_add(u64::from(cell.row));
+            if let KeyCode::Char(ch) = key.code {
+                let repeat = usize::try_from(visual.count.max(1)).unwrap_or(1);
+                let found = doc.find_char(visual.cursor.pos(), ch, pending.forward, repeat);
+                if let Some(state) = &mut self.visual {
+                    state.pending_find = None;
+                    state.count = 0;
+                    if let Some(pos) = found {
+                        state.cursor.set(pos, false);
+                        if let Some(selection) = &mut state.selection {
+                            selection.endpoint = pos;
+                        }
+                        state.last_find = Some(RepeatFind {
+                            ch,
+                            forward: pending.forward,
+                        });
+                    }
                 }
-                self.clear_flash();
-                return;
-            }
-        }
-        self.show_flash(
-            NoticeKind::Error,
-            "No pane with visible content to select",
-            now,
-        );
-    }
-
-    fn set_visual_cursor(&mut self, pane: &PaneView, cell: CellPos) {
-        if let Some(visual) = &mut self.visual {
-            visual.cursor = cell;
-            visual.anchor_line = pane.viewport_top_line.saturating_add(u64::from(cell.row));
-        }
-    }
-
-    fn handle_copy_key(
-        &mut self,
-        key: &KeyEvent,
-        _snapshot: Option<&Snapshot>,
-        now: Instant,
-        visible_rows: usize,
-    ) -> WorkspaceOutcome {
-        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-            self.copy = None;
-            self.clear_flash();
-            return WorkspaceOutcome::None;
-        }
-        let Some(copy) = &mut self.copy else {
-            return WorkspaceOutcome::None;
-        };
-        if copy.loading {
-            return WorkspaceOutcome::None;
-        }
-        let total = copy.lines.len().max(1);
-        let page = visible_rows.max(1);
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                copy.cursor = copy.cursor.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                copy.cursor = (copy.cursor + 1).min(total - 1);
-            }
-            KeyCode::PageUp => {
-                copy.cursor = copy.cursor.saturating_sub(page);
-            }
-            KeyCode::PageDown => {
-                copy.cursor = copy.cursor.saturating_add(page).min(total - 1);
-            }
-            KeyCode::Home | KeyCode::Char('g') => copy.cursor = 0,
-            KeyCode::End | KeyCode::Char('G') => copy.cursor = total - 1,
-            KeyCode::Char(' ') => {
-                copy.anchor = if copy.anchor.is_some() {
-                    None
+                if found.is_some() {
+                    self.ensure_visual_visible_with(&doc);
+                    self.clear_flash();
                 } else {
-                    Some(copy.cursor)
-                };
+                    self.show_flash(
+                        NoticeKind::Error,
+                        format!("Character '{ch}' not found"),
+                        now,
+                    );
+                }
+            } else if let Some(state) = &mut self.visual {
+                state.pending_find = None;
+                state.count = 0;
             }
-            KeyCode::Char('y') | KeyCode::Enter | KeyCode::Char('c') => {
-                let lines = copy.lines.clone();
-                let cursor = copy.cursor.min(lines.len().saturating_sub(1));
-                let (start, end) = match copy.anchor {
-                    Some(anchor) => {
-                        let anchor = anchor.min(lines.len().saturating_sub(1));
-                        if anchor <= cursor {
-                            (anchor, cursor)
-                        } else {
-                            (cursor, anchor)
+            return WorkspaceOutcome::None;
+        }
+        if let KeyCode::Char(ch @ '0'..='9') = key.code
+            && !key
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && (ch != '0' || visual.count > 0)
+        {
+            let digit = u32::from(ch) - u32::from('0');
+            if let Some(state) = &mut self.visual {
+                state.count = state
+                    .count
+                    .saturating_mul(10)
+                    .saturating_add(digit)
+                    .min(9999);
+            }
+            return WorkspaceOutcome::None;
+        }
+        let repeat = usize::try_from(visual.count.max(1)).unwrap_or(1);
+        let preferred = visual
+            .cursor
+            .preferred_column
+            .unwrap_or(visual.cursor.column);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            let page = u64::from(visual.viewport.rows.max(1));
+            let half = (page / 2).max(1);
+            let delta = match key.code {
+                KeyCode::Char('f') | KeyCode::PageDown => page.saturating_mul(repeat as u64),
+                KeyCode::Char('b') | KeyCode::PageUp => page.saturating_mul(repeat as u64),
+                KeyCode::Char('d') => half.saturating_mul(repeat as u64),
+                KeyCode::Char('u') => half.saturating_mul(repeat as u64),
+                _ => return WorkspaceOutcome::None,
+            };
+            let down = matches!(
+                key.code,
+                KeyCode::Char('f') | KeyCode::Char('d') | KeyCode::PageDown
+            );
+            let pos = if down {
+                doc.move_down(visual.cursor.pos(), Some(preferred), delta as usize)
+            } else {
+                doc.move_up(visual.cursor.pos(), Some(preferred), delta as usize)
+            };
+            self.apply_visual_motion(&doc, pos, true, visual.count);
+            self.ensure_visual_visible_with(&doc);
+            self.clear_flash();
+            return WorkspaceOutcome::None;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                if self
+                    .visual
+                    .as_ref()
+                    .is_some_and(|state| state.selection.is_some())
+                {
+                    if let Some(state) = &mut self.visual {
+                        state.selection = None;
+                        state.count = 0;
+                        state.pending_find = None;
+                    }
+                    self.show_flash(NoticeKind::Info, "Selection cleared", now);
+                } else {
+                    self.exit_visual();
+                    self.clear_flash();
+                }
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Char('q') => {
+                self.exit_visual();
+                self.clear_flash();
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Char('/') => {
+                return self.open_search(SearchDirection::Forward, snapshot, now);
+            }
+            KeyCode::Char('?') => {
+                return self.open_search(SearchDirection::Backward, snapshot, now);
+            }
+            KeyCode::Char('c') => {
+                if let Some(state) = &mut self.visual {
+                    state.selection = None;
+                    state.count = 0;
+                }
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Char(' ') => {
+                if let Some(state) = &mut self.visual {
+                    state.count = 0;
+                    state.pending_find = None;
+                    if state.selection.is_some() {
+                        state.selection = None;
+                    } else {
+                        let cursor = state.cursor.pos();
+                        state.selection = Some(TextSelection {
+                            anchor: cursor,
+                            endpoint: cursor,
+                            kind: state.selection_type,
+                        });
+                    }
+                }
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Char('v') => {
+                if let Some(state) = &mut self.visual {
+                    state.selection_type = SelectionType::Character;
+                    state.count = 0;
+                    let cursor = state.cursor.pos();
+                    match &mut state.selection {
+                        Some(selection) => selection.kind = SelectionType::Character,
+                        None => {
+                            state.selection = Some(TextSelection {
+                                anchor: cursor,
+                                endpoint: cursor,
+                                kind: SelectionType::Character,
+                            });
                         }
                     }
-                    None => (cursor, cursor),
+                }
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Char('V') => {
+                if let Some(state) = &mut self.visual {
+                    state.selection_type = SelectionType::Line;
+                    state.count = 0;
+                    let cursor = state.cursor.pos();
+                    match &mut state.selection {
+                        Some(selection) => selection.kind = SelectionType::Line,
+                        None => {
+                            state.selection = Some(TextSelection {
+                                anchor: cursor,
+                                endpoint: cursor,
+                                kind: SelectionType::Line,
+                            });
+                        }
+                    }
+                }
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Char('W') => {
+                if let Some(state) = &mut self.visual {
+                    state.selection_type = SelectionType::Word;
+                    state.count = 0;
+                    let cursor = state.cursor.pos();
+                    match &mut state.selection {
+                        Some(selection) => selection.kind = SelectionType::Word,
+                        None => {
+                            state.selection = Some(TextSelection {
+                                anchor: cursor,
+                                endpoint: cursor,
+                                kind: SelectionType::Word,
+                            });
+                        }
+                    }
+                }
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Tab => {
+                if let Some(state) = &mut self.visual {
+                    let next = match state.selection_type {
+                        SelectionType::Character => SelectionType::Word,
+                        SelectionType::Word => SelectionType::Line,
+                        SelectionType::Line => SelectionType::Character,
+                    };
+                    state.selection_type = next;
+                    if let Some(selection) = &mut state.selection {
+                        selection.kind = next;
+                    }
+                    state.count = 0;
+                }
+                return WorkspaceOutcome::None;
+            }
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let Some(selection) = visual.selection else {
+                    self.show_flash(
+                        NoticeKind::Error,
+                        "No selection to copy (Space/v starts selection)",
+                        now,
+                    );
+                    return WorkspaceOutcome::None;
                 };
-                let selected: Vec<&str> = lines[start..=end].iter().map(String::as_str).collect();
-                let data = selected.join("\n");
-                if data.is_empty() {
+                let Some(data) = doc.selection_text(&selection) else {
                     self.show_flash(NoticeKind::Error, "Nothing to copy", now);
                     return WorkspaceOutcome::None;
-                }
-                self.copy = None;
+                };
+                self.exit_visual();
+                self.clear_flash();
                 return WorkspaceOutcome::Action(WorkspaceAction::CopyToBuffer {
                     name: "copy".to_owned(),
                     data,
@@ -1278,48 +1577,725 @@ impl WorkspaceUi {
             }
             _ => {}
         }
-        if let Some(copy) = &mut self.copy {
-            copy.cursor = copy.cursor.min(copy.lines.len().saturating_sub(1));
+        if !matches!(key.code, KeyCode::Tab | KeyCode::Char('y') | KeyCode::Enter) {
+            let find_target = match key.code {
+                KeyCode::Char('f') => Some((true, true)),
+                KeyCode::Char('F') => Some((false, true)),
+                _ => None,
+            };
+            if let Some((forward, _)) = find_target {
+                if let Some(state) = &mut self.visual {
+                    state.pending_find = Some(PendingFind { forward });
+                }
+                return WorkspaceOutcome::None;
+            }
+        }
+        let current = doc
+            .normalize_pos(visual.cursor.pos())
+            .unwrap_or(visual.cursor.pos());
+        let mut next = current;
+        let mut keep_preferred = false;
+        let mut handled = true;
+        match key.code {
+            KeyCode::Char('h') | KeyCode::Left => next = doc.move_left(current),
+            KeyCode::Char('l') | KeyCode::Right => next = doc.move_right(current),
+            KeyCode::Char('j') | KeyCode::Down => {
+                next = doc.move_down(current, Some(preferred), repeat);
+                keep_preferred = true;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                next = doc.move_up(current, Some(preferred), repeat);
+                keep_preferred = true;
+            }
+            KeyCode::Char('0') => next = TextPos::new(current.line, 0),
+            KeyCode::Char('$') => {
+                next = TextPos::new(current.line, doc.max_cursor_column(current.line));
+            }
+            KeyCode::Char('w') => next = doc.next_word(current, repeat),
+            KeyCode::Char('b') => next = doc.previous_word(current, repeat),
+            KeyCode::Char('e') => next = doc.next_word_end(current, repeat),
+            KeyCode::Char('g') | KeyCode::Home => {
+                next = doc.clamp_preferred(doc.base_line, preferred);
+                keep_preferred = true;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                next = doc.clamp_preferred(doc.last_line(), preferred);
+                keep_preferred = true;
+            }
+            KeyCode::Char('H') => {
+                let line = doc
+                    .clamp_preferred(visual.viewport_top_line, preferred)
+                    .line;
+                next = doc.clamp_preferred(line, preferred);
+                keep_preferred = true;
+            }
+            KeyCode::Char('M') => {
+                let mid = visual
+                    .viewport_top_line
+                    .saturating_add(u64::from(visual.viewport.rows.max(1) / 2));
+                let line = doc.clamp_preferred(mid, preferred).line;
+                next = doc.clamp_preferred(line, preferred);
+                keep_preferred = true;
+            }
+            KeyCode::Char('L') => {
+                let bottom = visual
+                    .viewport_top_line
+                    .saturating_add(u64::from(visual.viewport.rows.max(1).saturating_sub(1)));
+                let line = doc.clamp_preferred(bottom, preferred).line;
+                next = doc.clamp_preferred(line, preferred);
+                keep_preferred = true;
+            }
+            KeyCode::Char(';') => {
+                if let Some(last) = visual.last_find {
+                    if let Some(pos) = doc.find_char(current, last.ch, last.forward, repeat) {
+                        next = pos;
+                    } else {
+                        self.show_flash(NoticeKind::Error, "Character not found", now);
+                    }
+                }
+            }
+            KeyCode::Char(',') => {
+                if let Some(last) = visual.last_find {
+                    if let Some(pos) = doc.find_char(current, last.ch, !last.forward, repeat) {
+                        next = pos;
+                    } else {
+                        self.show_flash(NoticeKind::Error, "Character not found", now);
+                    }
+                }
+            }
+            _ => handled = false,
+        }
+        if handled {
+            self.apply_visual_motion(&doc, next, keep_preferred, visual.count);
+            self.ensure_visual_visible_with(&doc);
+            self.clear_flash();
         }
         WorkspaceOutcome::None
     }
 
-    fn handle_resize_key(
+    fn apply_visual_motion(
+        &mut self,
+        _doc: &PaneDocument,
+        next: TextPos,
+        keep_preferred: bool,
+        _previous_count: u32,
+    ) {
+        if let Some(state) = &mut self.visual {
+            state.count = 0;
+            state.pending_find = None;
+            state.cursor.set(next, keep_preferred);
+            if let Some(selection) = &mut state.selection {
+                selection.endpoint = next;
+            }
+            let target = state.target.clone();
+            self.pane_views.entry(target).or_default().cursor = Some(next);
+        }
+    }
+
+    fn ensure_visual_visible_with(&mut self, doc: &PaneDocument) {
+        if let Some(state) = &mut self.visual {
+            let height = u64::from(state.viewport.rows.max(1));
+            if state.cursor.line < state.viewport_top_line {
+                state.viewport_top_line = state.cursor.line;
+            } else if state.cursor.line >= state.viewport_top_line.saturating_add(height) {
+                state.viewport_top_line =
+                    state.cursor.line.saturating_add(1).saturating_sub(height);
+            }
+            state.viewport_top_line = doc.clamp_top(state.viewport_top_line, state.viewport.rows);
+        }
+    }
+
+    fn exit_visual(&mut self) {
+        if let Some(state) = self.visual.take() {
+            let doc = self.documents.get(&state.target).cloned();
+            let memory = self.pane_views.entry(state.target.clone()).or_default();
+            memory.cursor = Some(state.cursor.pos());
+            if let Some(doc) = doc {
+                let max = doc.max_top_line(state.viewport.rows);
+                memory.top_line = (state.viewport_top_line < max)
+                    .then_some(doc.clamp_top(state.viewport_top_line, state.viewport.rows));
+            }
+        }
+        self.clear_flash();
+    }
+
+    fn handle_scroll_key(
         &mut self,
         key: &KeyEvent,
         snapshot: Option<&Snapshot>,
         now: Instant,
     ) -> WorkspaceOutcome {
-        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-            self.resizing = false;
+        if self.scroll.as_ref().is_some_and(|state| state.loading) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.scroll = None;
+                self.clear_flash();
+            }
             return WorkspaceOutcome::None;
         }
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let (direction, uppercase) = match key.code {
-            KeyCode::Char('h') | KeyCode::Left => (Direction::Left, false),
-            KeyCode::Char('j') | KeyCode::Down => (Direction::Down, false),
-            KeyCode::Char('k') | KeyCode::Up => (Direction::Up, false),
-            KeyCode::Char('l') | KeyCode::Right => (Direction::Right, false),
-            KeyCode::Char('H') => (Direction::Left, true),
-            KeyCode::Char('J') => (Direction::Down, true),
-            KeyCode::Char('K') => (Direction::Up, true),
-            KeyCode::Char('L') => (Direction::Right, true),
-            _ => return WorkspaceOutcome::None,
-        };
-        let Some(snapshot) = snapshot else {
-            self.show_flash(NoticeKind::Error, "No active session to resize", now);
+        let Some(scroll) = self.scroll.clone() else {
             return WorkspaceOutcome::None;
         };
-        // Resolve the active pane on the server when the request executes so
-        // rapid successive focus + resize keys cannot target a stale pane.
-        let target = session_ref(&snapshot.session_id);
-        let grow = !(shift || uppercase);
-        WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
-            target,
-            grow,
+        let Some(doc) = self.documents.get(&scroll.target).cloned() else {
+            return WorkspaceOutcome::None;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+            self.exit_scroll_to_normal(&doc, now);
+            return WorkspaceOutcome::None;
+        }
+        if key.code == KeyCode::Char('v') {
+            self.exit_scroll_to_normal(&doc, now);
+            return self.enter_visual(snapshot, now);
+        }
+        if key.code == KeyCode::Char('/') {
+            return self.open_search(SearchDirection::Forward, snapshot, now);
+        }
+        if key.code == KeyCode::Char('?') {
+            return self.open_search(SearchDirection::Backward, snapshot, now);
+        }
+        if ctrl && key.code == KeyCode::Char('c') {
+            let max = doc.max_top_line(scroll.viewport.rows);
+            self.set_scroll_top(&doc, max);
+            self.exit_scroll_to_normal(&doc, now);
+            return WorkspaceOutcome::None;
+        }
+        let page = i64::from(scroll.viewport.rows.max(1));
+        let half = (page / 2).max(1);
+        let max_top = doc.max_top_line(scroll.viewport.rows);
+        let current = i64::try_from(scroll.top_line).unwrap_or(i64::MAX);
+        let base = i64::try_from(doc.base_line).unwrap_or(0);
+        let max_i = i64::try_from(max_top).unwrap_or(i64::MAX);
+        let mut target: Option<i64> = None;
+        match key.code {
+            KeyCode::Char('k') | KeyCode::Up => target = Some(current - 1),
+            KeyCode::Char('j') | KeyCode::Down => target = Some(current + 1),
+            KeyCode::Char('u') if ctrl => target = Some(current - half),
+            KeyCode::Char('d') if ctrl => target = Some(current + half),
+            KeyCode::Char('b') if ctrl => target = Some(current - page),
+            KeyCode::Char('f') if ctrl => target = Some(current + page),
+            KeyCode::PageUp => target = Some(current - page),
+            KeyCode::PageDown => target = Some(current + page),
+            KeyCode::Char('g') | KeyCode::Home => target = Some(base),
+            KeyCode::Char('G') | KeyCode::End => target = Some(max_i),
+            _ => {}
+        }
+        if let Some(target) = target {
+            let top = target.clamp(base, max_i).max(0) as u64;
+            self.set_scroll_top(&doc, top);
+            self.clear_flash();
+            return WorkspaceOutcome::None;
+        }
+        if matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+            let direction = if key.code == KeyCode::Char('n') {
+                SearchDirection::Forward
+            } else {
+                SearchDirection::Backward
+            };
+            if let Some(last) = self.last_search.clone() {
+                let mut search = SearchState {
+                    target: scroll.target.clone(),
+                    title: scroll.title.clone(),
+                    loading: false,
+                    phase: SearchPhase::Results,
+                    input: TextInput::new(&last.query),
+                    options: last.options,
+                    direction: last.direction,
+                    matches: Vec::new(),
+                    active_match: None,
+                    viewport_top_line: scroll.top_line,
+                    viewport: scroll.viewport,
+                    revision: doc.revision,
+                    origin: SearchOrigin::Scroll,
+                    restore_viewport: Some(scroll.top_line),
+                    message: None,
+                };
+                search.matches = doc.find_matches(&last.query, &last.options);
+                self.search = Some(search);
+                self.refresh_search_matches(true);
+                self.navigate_search(direction, now);
+                if let Some(state) = self.search.take() {
+                    self.set_scroll_top(&doc, state.viewport_top_line);
+                }
+                self.clear_flash();
+                return WorkspaceOutcome::None;
+            }
+        }
+        WorkspaceOutcome::None
+    }
+
+    fn set_scroll_top(&mut self, doc: &PaneDocument, top: u64) {
+        if let Some(scroll) = &mut self.scroll {
+            let max = doc.max_top_line(scroll.viewport.rows);
+            let top = doc.clamp_top(top, scroll.viewport.rows);
+            scroll.top_line = top;
+            scroll.offset_from_bottom = max.saturating_sub(top);
+            scroll.at_bottom = top >= max;
+            scroll.total_lines = doc.line_count();
+            scroll.scrollback_lines = doc.scrollback_len;
+            let target = scroll.target.clone();
+            let live = top >= max;
+            self.pane_views.entry(target).or_default().top_line = (!live).then_some(top);
+        }
+    }
+
+    fn exit_scroll_to_normal(&mut self, doc: &PaneDocument, now: Instant) {
+        if let Some(scroll) = self.scroll.take() {
+            let max = doc.max_top_line(scroll.viewport.rows);
+            let memory = self.pane_views.entry(scroll.target).or_default();
+            memory.top_line = (scroll.top_line < max)
+                .then_some(doc.clamp_top(scroll.top_line, scroll.viewport.rows));
+            if memory.top_line.is_some() {
+                self.show_flash(
+                    NoticeKind::Info,
+                    format!(
+                        "Scroll position preserved ({} lines up)",
+                        max.saturating_sub(scroll.top_line)
+                    ),
+                    now,
+                );
+            } else {
+                self.clear_flash();
+            }
+        }
+    }
+
+    fn handle_search_key(
+        &mut self,
+        key: &KeyEvent,
+        snapshot: Option<&Snapshot>,
+        now: Instant,
+    ) -> WorkspaceOutcome {
+        let Some(search) = self.search.clone() else {
+            return WorkspaceOutcome::None;
+        };
+        if search.loading {
+            if key.code == KeyCode::Esc {
+                self.exit_search(true);
+            }
+            return WorkspaceOutcome::None;
+        }
+        let Some(doc) = self.documents.get(&search.target).cloned() else {
+            if key.code == KeyCode::Esc {
+                self.exit_search(true);
+            }
+            return WorkspaceOutcome::None;
+        };
+        if search.phase == SearchPhase::Query {
+            let Some(state) = self.search.as_mut() else {
+                return WorkspaceOutcome::None;
+            };
+            let result = edit_text_input(&mut state.input, key);
+            match result {
+                TextInputResult::Cancel => {
+                    self.exit_search(true);
+                }
+                TextInputResult::Submit => {
+                    let raw = state.input.value();
+                    let trimmed = raw.trim().to_owned();
+                    if trimmed.is_empty() {
+                        if let Some(last) = self.last_search.clone() {
+                            if let Some(state) = &mut self.search {
+                                state.input = TextInput::new(&last.query);
+                                state.options = last.options;
+                                state.direction = search.direction;
+                            }
+                        } else {
+                            if let Some(state) = &mut self.search {
+                                state.message = Some("Enter a search term".to_owned());
+                            }
+                            return WorkspaceOutcome::None;
+                        }
+                    }
+                    let Some(state) = &mut self.search else {
+                        return WorkspaceOutcome::None;
+                    };
+                    state.input = TextInput::new(state.input.value().trim());
+                    state.phase = SearchPhase::Results;
+                    state.message = None;
+                    self.last_search = Some(LastSearch {
+                        query: state.input.value(),
+                        options: state.options,
+                        direction: state.direction,
+                    });
+                    self.refresh_search_matches(true);
+                    if self.search.as_ref().is_some_and(|s| s.matches.is_empty())
+                        && let Some(state) = &mut self.search
+                    {
+                        state.message = Some("Pattern not found".to_owned());
+                    }
+                }
+                TextInputResult::Changed => {
+                    self.refresh_search_matches(true);
+                }
+                TextInputResult::Ignored => {}
+            }
+            let _ = snapshot;
+            return WorkspaceOutcome::None;
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(key.code, KeyCode::Esc) {
+            self.exit_search(false);
+            return WorkspaceOutcome::None;
+        }
+        if matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+            let direction = if key.code == KeyCode::Char('n') {
+                search.direction
+            } else {
+                match search.direction {
+                    SearchDirection::Forward => SearchDirection::Backward,
+                    SearchDirection::Backward => SearchDirection::Forward,
+                }
+            };
+            self.navigate_search(direction, now);
+            return WorkspaceOutcome::None;
+        }
+        if key.code == KeyCode::Char('/') || key.code == KeyCode::Char('?') {
+            if let Some(state) = &mut self.search {
+                state.phase = SearchPhase::Query;
+                state.direction = if key.code == KeyCode::Char('/') {
+                    SearchDirection::Forward
+                } else {
+                    SearchDirection::Backward
+                };
+                state.input = TextInput::new("");
+                state.matches.clear();
+                state.active_match = None;
+                state.message = None;
+            }
+            return WorkspaceOutcome::None;
+        }
+        if !ctrl {
+            match key.code {
+                KeyCode::Char('c') => {
+                    if let Some(state) = &mut self.search {
+                        state.options.case_sensitive = !state.options.case_sensitive;
+                        state.message = Some(format!(
+                            "case: {}",
+                            if state.options.case_sensitive {
+                                "sensitive"
+                            } else {
+                                "insensitive"
+                            }
+                        ));
+                    }
+                    self.refresh_search_matches(true);
+                    return WorkspaceOutcome::None;
+                }
+                KeyCode::Char('w') => {
+                    if let Some(state) = &mut self.search {
+                        state.options.whole_word = !state.options.whole_word;
+                        state.message = Some(format!(
+                            "whole-word: {}",
+                            if state.options.whole_word {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        ));
+                    }
+                    self.refresh_search_matches(true);
+                    return WorkspaceOutcome::None;
+                }
+                KeyCode::Char('r') => {
+                    if let Some(state) = &mut self.search {
+                        state.options.wrap = !state.options.wrap;
+                        state.message = Some(format!(
+                            "wrap: {}",
+                            if state.options.wrap { "on" } else { "off" }
+                        ));
+                    }
+                    return WorkspaceOutcome::None;
+                }
+                _ => {}
+            }
+        }
+        let page = i64::from(search.viewport.rows.max(1));
+        let half = (page / 2).max(1);
+        let max_top = doc.max_top_line(search.viewport.rows);
+        let current = i64::try_from(search.viewport_top_line).unwrap_or(i64::MAX);
+        let base = i64::try_from(doc.base_line).unwrap_or(0);
+        let max_i = i64::try_from(max_top).unwrap_or(i64::MAX);
+        let mut target: Option<i64> = None;
+        match key.code {
+            KeyCode::Char('k') | KeyCode::Up => target = Some(current - 1),
+            KeyCode::Char('j') | KeyCode::Down => target = Some(current + 1),
+            KeyCode::Char('u') if ctrl => target = Some(current - half),
+            KeyCode::Char('d') if ctrl => target = Some(current + half),
+            KeyCode::Char('b') if ctrl => target = Some(current - page),
+            KeyCode::Char('f') if ctrl => target = Some(current + page),
+            KeyCode::PageUp => target = Some(current - page),
+            KeyCode::PageDown => target = Some(current + page),
+            KeyCode::Char('g') | KeyCode::Home => target = Some(base),
+            KeyCode::Char('G') | KeyCode::End => target = Some(max_i),
+            _ => {}
+        }
+        if let Some(target) = target {
+            let top = target.clamp(base, max_i).max(0) as u64;
+            if let Some(state) = &mut self.search {
+                state.viewport_top_line = doc.clamp_top(top, state.viewport.rows);
+            }
+        }
+        WorkspaceOutcome::None
+    }
+
+    fn refresh_search_matches(&mut self, choose_active: bool) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        let Some(doc) = self.documents.get(&search.target).cloned() else {
+            return;
+        };
+        let query = search.input.value();
+        let options = search.options;
+        let cached = self
+            .search_cache
+            .as_ref()
+            .filter(|cache| cache.revision == doc.revision && cache.options == options)
+            .and_then(|cache| {
+                if cache.query == query {
+                    Some(cache.matches.clone())
+                } else {
+                    doc.filter_prefix_matches(&cache.query, &cache.matches, &query, &options)
+                }
+            });
+        let matches = cached.unwrap_or_else(|| doc.find_matches(&query, &options));
+        self.search_cache = Some(SearchCache {
+            revision: doc.revision,
+            query: query.clone(),
+            options,
+            matches: matches.clone(),
+        });
+        let old_match = search
+            .active_match
+            .and_then(|idx| search.matches.get(idx).copied());
+        let active = if matches.is_empty() {
+            None
+        } else if !choose_active {
+            search.active_match.map(|idx| idx.min(matches.len() - 1))
+        } else if let Some(old) = old_match
+            && let Some(idx) = matches.iter().position(|m| m.start == old.start)
+        {
+            Some(idx)
+        } else {
+            initial_search_match(&doc, &search, &matches)
+        };
+        let mut top = doc.clamp_top(search.viewport_top_line, search.viewport.rows);
+        if let Some(idx) = active
+            && let Some(m) = matches.get(idx)
+        {
+            top = scroll_to_show_match(&doc, search.viewport.rows, top, m);
+        }
+        let message = if query.trim().is_empty() {
+            None
+        } else if matches.is_empty() {
+            Some("Pattern not found".to_owned())
+        } else if matches!(
+            search.message.as_deref(),
+            Some("Pattern not found" | "Enter a search term" | "No more matches")
+        ) {
+            None
+        } else {
+            search.message.clone()
+        };
+        if let Some(state) = &mut self.search {
+            state.matches = matches;
+            state.active_match = active;
+            state.viewport_top_line = top;
+            state.message = message;
+        }
+    }
+
+    fn navigate_search(&mut self, direction: SearchDirection, now: Instant) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        let Some(doc) = self.documents.get(&search.target).cloned() else {
+            return;
+        };
+        if search.matches.is_empty() {
+            if let Some(state) = &mut self.search {
+                state.message = Some("Pattern not found".to_owned());
+            }
+            return;
+        }
+        let current = search
+            .active_match
+            .unwrap_or_else(|| initial_search_match(&doc, &search, &search.matches).unwrap_or(0));
+        let len = search.matches.len();
+        let next = match direction {
+            SearchDirection::Forward => {
+                if current + 1 < len {
+                    Some(current + 1)
+                } else if search.options.wrap {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            SearchDirection::Backward => {
+                if current > 0 {
+                    Some(current - 1)
+                } else if search.options.wrap {
+                    Some(len - 1)
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(next) = next else {
+            if let Some(state) = &mut self.search {
+                state.message = Some("No more matches".to_owned());
+            }
+            self.show_flash(NoticeKind::Info, "No more matches", now);
+            return;
+        };
+        let target_match = search.matches[next];
+        let top = scroll_to_show_match(
+            &doc,
+            search.viewport.rows,
+            search.viewport_top_line,
+            &target_match,
+        );
+        if let Some(state) = &mut self.search {
+            state.active_match = Some(next);
+            state.viewport_top_line = top;
+            state.message = None;
+        }
+        self.clear_flash();
+    }
+
+    fn exit_search(&mut self, restore_origin_viewport: bool) {
+        let Some(search) = self.search.take() else {
+            return;
+        };
+        let doc = self.documents.get(&search.target).cloned();
+        match search.origin {
+            SearchOrigin::Visual => {
+                if let Some(visual) = &mut self.visual {
+                    visual.viewport = search.viewport;
+                    visual.viewport_top_line = search.restore_viewport.unwrap_or(
+                        doc.as_ref().map_or(visual.viewport_top_line, |doc| {
+                            doc.clamp_top(visual.viewport_top_line, visual.viewport.rows)
+                        }),
+                    );
+                }
+                if let Some(doc) = &doc {
+                    self.ensure_visual_visible_with(doc);
+                }
+            }
+            SearchOrigin::Scroll => {
+                if let Some(scroll) = &mut self.scroll {
+                    scroll.viewport = search.viewport;
+                    if restore_origin_viewport && let Some(saved) = search.restore_viewport {
+                        scroll.top_line = saved;
+                    } else {
+                        scroll.top_line = search.viewport_top_line;
+                    }
+                    if let Some(doc) = &doc {
+                        let top = doc.clamp_top(scroll.top_line, scroll.viewport.rows);
+                        let max = doc.max_top_line(scroll.viewport.rows);
+                        scroll.top_line = top;
+                        scroll.offset_from_bottom = max.saturating_sub(top);
+                        scroll.at_bottom = top >= max;
+                        let target = scroll.target.clone();
+                        self.pane_views.entry(target).or_default().top_line =
+                            (top < max).then_some(top);
+                    }
+                }
+            }
+            SearchOrigin::Normal => {
+                if let Some(doc) = &doc {
+                    let max = doc.max_top_line(search.viewport.rows);
+                    let top = doc.clamp_top(search.viewport_top_line, search.viewport.rows);
+                    self.pane_views
+                        .entry(search.target.clone())
+                        .or_default()
+                        .top_line = (top < max).then_some(top);
+                }
+            }
+        }
+    }
+
+    fn open_search(
+        &mut self,
+        direction: SearchDirection,
+        snapshot: Option<&Snapshot>,
+        now: Instant,
+    ) -> WorkspaceOutcome {
+        let Some(pane) = active_pane(snapshot) else {
+            self.show_flash(NoticeKind::Error, "No active pane for search", now);
+            return WorkspaceOutcome::None;
+        };
+        let origin = if self.visual.is_some() {
+            SearchOrigin::Visual
+        } else if self.scroll.is_some() {
+            SearchOrigin::Scroll
+        } else {
+            SearchOrigin::Normal
+        };
+        let target = pane.id.clone();
+        let title = pane.title.clone();
+        let viewport = viewport_for_pane(pane);
+        let top = match origin {
+            SearchOrigin::Visual => self
+                .visual
+                .as_ref()
+                .map_or(pane.viewport_top_line, |state| state.viewport_top_line),
+            SearchOrigin::Scroll => self
+                .scroll
+                .as_ref()
+                .map_or(pane.viewport_top_line, |state| state.top_line),
+            SearchOrigin::Normal => self
+                .pane_views
+                .get(&target)
+                .and_then(|view| view.top_line)
+                .unwrap_or(pane.viewport_top_line),
+        };
+        let options = self
+            .last_search
+            .as_ref()
+            .map_or_else(SearchOptions::default, |last| last.options);
+        let fresh = self
+            .documents
+            .get(&target)
+            .is_some_and(|doc| doc.revision == pane.revision);
+        let revision = self.documents.get(&target).map_or(0, |doc| doc.revision);
+        self.leader_pending = false;
+        self.selector = None;
+        self.prompt = None;
+        self.confirm = None;
+        self.command = None;
+        self.search = Some(SearchState {
+            target: target.clone(),
+            title,
+            loading: !fresh,
+            phase: SearchPhase::Query,
+            input: TextInput::new(""),
+            options,
             direction,
-            amount: PaneSize::Percent(5),
-        })
+            matches: Vec::new(),
+            active_match: None,
+            viewport_top_line: top,
+            viewport,
+            revision,
+            origin,
+            restore_viewport: match origin {
+                SearchOrigin::Normal => None,
+                _ => Some(top),
+            },
+            message: None,
+        });
+        if fresh {
+            self.clear_flash();
+            WorkspaceOutcome::None
+        } else {
+            self.show_flash(NoticeKind::Info, "SEARCH: loading scrollback…", now);
+            WorkspaceOutcome::LoadHistory {
+                target: pane_ref(&target),
+                pane_id: target,
+            }
+        }
     }
 
     fn handle_selector_key(
@@ -1570,14 +2546,10 @@ impl WorkspaceUi {
                 self.reset_for_overlay();
                 WorkspaceOutcome::Action(action)
             }
-            WorkspaceAction::EnterVisual => {
-                self.enter_visual(snapshot, now);
-                WorkspaceOutcome::None
-            }
-            WorkspaceAction::EnterCopy => self.begin_copy(snapshot, now),
-            WorkspaceAction::EnterResize => {
-                self.enter_resize(now);
-                WorkspaceOutcome::None
+            WorkspaceAction::EnterVisual => self.enter_visual(snapshot, now),
+            WorkspaceAction::EnterScroll => self.enter_scroll(snapshot, now),
+            WorkspaceAction::EnterSearch { direction } => {
+                self.open_search(direction, snapshot, now)
             }
             WorkspaceAction::EnterCommand => {
                 self.enter_command();
@@ -1595,52 +2567,176 @@ impl WorkspaceUi {
         }
     }
 
-    fn enter_visual(&mut self, snapshot: Option<&Snapshot>, now: Instant) {
+    fn enter_visual(&mut self, snapshot: Option<&Snapshot>, now: Instant) -> WorkspaceOutcome {
         let Some(pane) = active_pane(snapshot) else {
             self.clear_modes();
             self.show_flash(NoticeKind::Error, "No active pane for visual mode", now);
-            return;
-        };
-        let Some(cell) = initial_visual_cell(pane) else {
-            self.clear_modes();
-            self.show_flash(
-                NoticeKind::Error,
-                "Active pane has no visible content area",
-                now,
-            );
-            return;
-        };
-        self.clear_modes();
-        self.visual = Some(VisualState {
-            original: pane.id.clone(),
-            selected: pane.id.clone(),
-            cursor: cell,
-            anchor_line: pane.viewport_top_line.saturating_add(u64::from(cell.row)),
-        });
-        self.show_flash(
-            NoticeKind::Info,
-            "VISUAL: h/j/k/l or arrows move · Tab pane · Enter focus · s swap · m move · Esc cancel",
-            now,
-        );
-    }
-
-    fn begin_copy(&mut self, snapshot: Option<&Snapshot>, now: Instant) -> WorkspaceOutcome {
-        let Some(pane) = active_pane(snapshot) else {
-            self.show_flash(NoticeKind::Error, "No active pane for copy mode", now);
             return WorkspaceOutcome::None;
         };
-        self.clear_modes();
-        self.copy = Some(CopyState {
-            target: pane.id.clone(),
-            title: pane.title.clone(),
-            loading: true,
-            lines: Vec::new(),
-            cursor: 0,
-            anchor: None,
-        });
-        WorkspaceOutcome::CapturePane {
-            target: pane_ref(&pane.id),
-            title: pane.title.clone(),
+        let target = pane.id.clone();
+        let title = pane.title.clone();
+        let viewport = viewport_for_pane(pane);
+        let memory = self.pane_views.get(&target).cloned().unwrap_or_default();
+        let preferred_top = memory.top_line.unwrap_or(pane.viewport_top_line);
+        let fresh = self
+            .documents
+            .get(&target)
+            .is_some_and(|doc| doc.revision == pane.revision);
+        let revision = self.documents.get(&target).map_or(0, |doc| doc.revision);
+        self.leader_pending = false;
+        self.selector = None;
+        self.prompt = None;
+        self.confirm = None;
+        self.command = None;
+        self.scroll = None;
+        self.search = None;
+        if fresh {
+            let doc = self
+                .documents
+                .get(&target)
+                .cloned()
+                .unwrap_or_else(|| empty_document(&target, viewport));
+            let initial = memory
+                .cursor
+                .filter(|pos| doc.line(pos.line).is_some())
+                .and_then(|pos| doc.normalize_pos(pos))
+                .or_else(|| (memory.top_line.is_none()).then(|| doc.live_cursor_pos()))
+                .unwrap_or_else(|| TextPos::new(doc.clamp_top(preferred_top, viewport.rows), 0));
+            let initial = doc.normalize_pos(initial).unwrap_or(initial);
+            let top = doc.clamp_top(preferred_top, viewport.rows);
+            self.visual = Some(VisualState {
+                target: target.clone(),
+                cursor: TextCursor::at(&target, initial, Some(initial.column)),
+                selection: None,
+                selection_type: SelectionType::Character,
+                viewport_top_line: top,
+                viewport,
+                loading: false,
+                revision: doc.revision,
+                count: 0,
+                pending_find: None,
+                last_find: None,
+            });
+            self.ensure_visual_visible_with(&doc);
+            self.show_flash(
+                NoticeKind::Info,
+                format!(
+                    "VISUAL: {title} · Space/v select · V line · W word · y copy · / search · Esc"
+                ),
+                now,
+            );
+            WorkspaceOutcome::None
+        } else {
+            let line = pane
+                .viewport_top_line
+                .saturating_add(u64::from(pane.cursor_y));
+            let column = pane.cursor_x;
+            self.visual = Some(VisualState {
+                target: target.clone(),
+                cursor: TextCursor::at(&target, TextPos::new(line, column), Some(column)),
+                selection: None,
+                selection_type: SelectionType::Character,
+                viewport_top_line: preferred_top,
+                viewport,
+                loading: true,
+                revision,
+                count: 0,
+                pending_find: None,
+                last_find: None,
+            });
+            self.show_flash(
+                NoticeKind::Info,
+                format!("VISUAL: {title} · loading scrollback…"),
+                now,
+            );
+            WorkspaceOutcome::LoadHistory {
+                target: pane_ref(&target),
+                pane_id: target,
+            }
+        }
+    }
+
+    fn enter_scroll(&mut self, snapshot: Option<&Snapshot>, now: Instant) -> WorkspaceOutcome {
+        let Some(pane) = active_pane(snapshot) else {
+            self.show_flash(NoticeKind::Error, "No active pane for scroll mode", now);
+            return WorkspaceOutcome::None;
+        };
+        let target = pane.id.clone();
+        let title = pane.title.clone();
+        let viewport = viewport_for_pane(pane);
+        let memory = self.pane_views.get(&target).cloned().unwrap_or_default();
+        let at_bottom = memory.top_line.is_none();
+        let saved_top = memory.top_line.unwrap_or(pane.viewport_top_line);
+        let previous_mode = if self.visual.is_some() {
+            WorkspaceMode::Visual
+        } else if self.search.is_some() {
+            WorkspaceMode::Search
+        } else {
+            WorkspaceMode::Normal
+        };
+        let fresh = self
+            .documents
+            .get(&target)
+            .is_some_and(|doc| doc.revision == pane.revision);
+        self.leader_pending = false;
+        self.selector = None;
+        self.prompt = None;
+        self.confirm = None;
+        self.command = None;
+        self.visual = None;
+        self.search = None;
+        if fresh {
+            let doc = self
+                .documents
+                .get(&target)
+                .cloned()
+                .unwrap_or_else(|| empty_document(&target, viewport));
+            let max = doc.max_top_line(viewport.rows);
+            let top = if at_bottom {
+                max
+            } else {
+                doc.clamp_top(saved_top, viewport.rows)
+            };
+            self.scroll = Some(ScrollState {
+                target: target.clone(),
+                title,
+                loading: false,
+                top_line: top,
+                offset_from_bottom: max.saturating_sub(top),
+                viewport,
+                total_lines: doc.line_count(),
+                scrollback_lines: doc.scrollback_len,
+                revision: doc.revision,
+                at_bottom: top >= max,
+                previous_mode,
+            });
+            self.pane_views.entry(target).or_default().top_line = (top < max).then_some(top);
+            self.clear_flash();
+            WorkspaceOutcome::None
+        } else {
+            let revision = self.documents.get(&target).map_or(0, |doc| doc.revision);
+            self.scroll = Some(ScrollState {
+                target: target.clone(),
+                title: title.clone(),
+                loading: true,
+                top_line: saved_top,
+                offset_from_bottom: 0,
+                viewport,
+                total_lines: 0,
+                scrollback_lines: 0,
+                revision,
+                at_bottom,
+                previous_mode,
+            });
+            self.show_flash(
+                NoticeKind::Info,
+                format!("SCROLL: {title} · loading scrollback…"),
+                now,
+            );
+            WorkspaceOutcome::LoadHistory {
+                target: pane_ref(&target),
+                pane_id: target,
+            }
         }
     }
 
@@ -1652,13 +2748,18 @@ impl WorkspaceUi {
         });
     }
 
-    fn enter_resize(&mut self, now: Instant) {
+    fn open_resize_prompt(&mut self, snapshot: Option<&Snapshot>, now: Instant) {
+        let Some(snapshot) = snapshot else {
+            self.show_flash(NoticeKind::Error, "No active session to resize", now);
+            return;
+        };
         self.clear_modes();
-        self.resizing = true;
-        self.show_flash(
-            NoticeKind::Info,
-            "RESIZE: h/j/k/l or arrows grow toward direction · H/J/K/L or Shift+arrows shrink · Esc done",
-            now,
+        self.open_prompt(
+            PromptKind::ResizePane {
+                target: session_ref(&snapshot.session_id),
+            },
+            "Resize: [shrink] left|right|up|down [percent|cells]".to_owned(),
+            "",
         );
     }
 
@@ -1695,9 +2796,9 @@ impl WorkspaceUi {
         self.prompt = None;
         self.confirm = None;
         self.command = None;
+        self.scroll = None;
         self.visual = None;
-        self.copy = None;
-        self.resizing = false;
+        self.search = None;
     }
 }
 
@@ -1715,112 +2816,165 @@ fn active_pane(snapshot: Option<&Snapshot>) -> Option<&PaneView> {
         .or_else(|| snapshot.panes.first())
 }
 
-/// Finds the adjacent visible pane in `direction` from the cursor cell.
-///
-/// Pane outer rectangles define directional adjacency; content rectangles and
-/// the current cell coordinate break ties so moving from a full-height pane at
-/// a specific row enters the right/left pane covering that row instead of an
-/// unrelated pane that merely overlaps somewhere in the layout.
-fn adjacent_visual_pane<'a>(
-    snapshot: &'a Snapshot,
-    current: &PaneView,
-    direction: Direction,
-    cell: CellPos,
-) -> Option<&'a PaneView> {
-    let cursor_x = u32::from(current.content_x) + u32::from(cell.column);
-    let cursor_y = u32::from(current.content_y) + u32::from(cell.row);
-    let current_right = u32::from(current.x) + u32::from(current.width);
-    let current_bottom = u32::from(current.y) + u32::from(current.height);
-    let mut best: Option<((u32, u32), &PaneView)> = None;
-    for pane in &snapshot.panes {
-        if pane.id == current.id {
-            continue;
-        }
-        let Some((width, height)) = pane_content_size(pane) else {
-            continue;
-        };
-        let on_side = match direction {
-            Direction::Right => u32::from(pane.x) >= current_right,
-            Direction::Left => u32::from(pane.x) + u32::from(pane.width) <= u32::from(current.x),
-            Direction::Down => u32::from(pane.y) >= current_bottom,
-            Direction::Up => u32::from(pane.y) + u32::from(pane.height) <= u32::from(current.y),
-        };
-        if !on_side {
-            continue;
-        }
-        let score = match direction {
-            Direction::Left | Direction::Right => {
-                let top = u32::from(pane.content_y);
-                let bottom = top + u32::from(height).saturating_sub(1);
-                let perpendicular = if cursor_y < top {
-                    top - cursor_y
-                } else {
-                    cursor_y.saturating_sub(bottom)
-                };
-                let gap = if direction == Direction::Right {
-                    u32::from(pane.x).saturating_sub(current_right)
-                } else {
-                    u32::from(current.x).saturating_sub(u32::from(pane.x) + u32::from(pane.width))
-                };
-                (perpendicular, gap)
-            }
-            Direction::Up | Direction::Down => {
-                let left = u32::from(pane.content_x);
-                let right = left + u32::from(width).saturating_sub(1);
-                let perpendicular = if cursor_x < left {
-                    left - cursor_x
-                } else {
-                    cursor_x.saturating_sub(right)
-                };
-                let gap = if direction == Direction::Down {
-                    u32::from(pane.y).saturating_sub(current_bottom)
-                } else {
-                    u32::from(current.y).saturating_sub(u32::from(pane.y) + u32::from(pane.height))
-                };
-                (perpendicular, gap)
-            }
-        };
-        if best.is_none_or(|(best_score, _)| score < best_score) {
-            best = Some((score, pane));
-        }
-    }
-    best.map(|(_, pane)| pane)
+trait PaneTargeted {
+    fn target_id(&self) -> &str;
 }
 
-/// Computes the entry cell when crossing a pane boundary.
-///
-/// Horizontal transitions keep the same workspace row (clamped into the
-/// target content viewport) and enter at the facing edge column; vertical
-/// transitions keep the workspace column and enter at the facing edge row.
-fn transition_visual_cell(
-    current: &PaneView,
-    cell: CellPos,
-    target: &PaneView,
-    direction: Direction,
-    target_width: u16,
-    target_height: u16,
-) -> CellPos {
-    let workspace_x = current.content_x.saturating_add(cell.column);
-    let workspace_y = current.content_y.saturating_add(cell.row);
-    let clamp_local = |value: u16, start: u16, length: u16| {
-        value.saturating_sub(start).min(length.saturating_sub(1))
-    };
-    match direction {
-        Direction::Right => {
-            CellPos::new(0, clamp_local(workspace_y, target.content_y, target_height))
-        }
-        Direction::Left => CellPos::new(
-            target_width.saturating_sub(1),
-            clamp_local(workspace_y, target.content_y, target_height),
-        ),
-        Direction::Down => {
-            CellPos::new(clamp_local(workspace_x, target.content_x, target_width), 0)
-        }
-        Direction::Up => CellPos::new(
-            clamp_local(workspace_x, target.content_x, target_width),
-            target_height.saturating_sub(1),
-        ),
+impl PaneTargeted for ScrollState {
+    fn target_id(&self) -> &str {
+        &self.target
     }
+}
+
+impl PaneTargeted for VisualState {
+    fn target_id(&self) -> &str {
+        &self.target
+    }
+}
+
+impl PaneTargeted for SearchState {
+    fn target_id(&self) -> &str {
+        &self.target
+    }
+}
+
+fn snapshot_pane_for<'a, T: PaneTargeted>(
+    state: &Option<T>,
+    snapshot: &'a Snapshot,
+) -> Option<&'a PaneView> {
+    let target = state.as_ref()?.target_id();
+    snapshot.panes.iter().find(|pane| pane.id == target)
+}
+
+fn viewport_for_pane(pane: &PaneView) -> Viewport {
+    Viewport::new(pane.content_width.max(1), pane.content_height.max(1))
+}
+
+fn empty_document(pane_id: &str, viewport: Viewport) -> PaneDocument {
+    PaneDocument::from_history(PaneHistory {
+        pane_id: pane_id.to_owned(),
+        cols: viewport.cols,
+        rows: viewport.rows,
+        scrollback_len: 0,
+        viewport_top_line: 0,
+        base_line: 0,
+        revision: 0,
+        cursor_x: 0,
+        cursor_y: 0,
+        lines: vec![lugterm_protocol::HistoryLine {
+            text: String::new(),
+            ansi: String::new(),
+            wrapped: false,
+        }],
+    })
+}
+
+fn initial_search_match(
+    doc: &PaneDocument,
+    search: &SearchState,
+    matches: &[SearchMatch],
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    let top = doc.clamp_top(search.viewport_top_line, search.viewport.rows);
+    let bottom = top.saturating_add(u64::from(search.viewport.rows.max(1)).saturating_sub(1));
+    match search.direction {
+        SearchDirection::Forward => matches
+            .iter()
+            .position(|m| m.start >= TextPos::new(top, 0))
+            .or_else(|| search.options.wrap.then_some(0)),
+        SearchDirection::Backward => matches
+            .iter()
+            .rposition(|m| m.start <= TextPos::new(bottom, u16::MAX))
+            .or_else(|| search.options.wrap.then_some(matches.len() - 1)),
+    }
+}
+
+fn scroll_to_show_match(
+    doc: &PaneDocument,
+    rows: u16,
+    top: u64,
+    search_match: &SearchMatch,
+) -> u64 {
+    let rows = u64::from(rows.max(1));
+    let mut top = doc.clamp_top(top, u16::try_from(rows).unwrap_or(u16::MAX));
+    if search_match.start.line < top {
+        top = search_match.start.line;
+    } else if search_match.end.line > top.saturating_add(rows.saturating_sub(1)) {
+        top = search_match.end.line.saturating_add(1).saturating_sub(rows);
+    }
+    doc.clamp_top(top, u16::try_from(rows).unwrap_or(u16::MAX))
+}
+
+fn parse_resize_prompt(raw: &str, target: &str) -> Result<WorkspaceAction, String> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err("resize expects a direction".to_owned());
+    }
+    let mut grow = true;
+    let mut index = 0usize;
+    match tokens[index] {
+        "grow" => index += 1,
+        "shrink" => {
+            grow = false;
+            index += 1;
+        }
+        "shrink-left" | "shrink-right" | "shrink-up" | "shrink-down" => {
+            let direction = match tokens[0].trim_start_matches("shrink-") {
+                "left" => Direction::Left,
+                "right" => Direction::Right,
+                "up" => Direction::Up,
+                _ => Direction::Down,
+            };
+            let amount = tokens
+                .get(1)
+                .map_or(Ok(PaneSize::Percent(5)), |raw| raw.parse::<PaneSize>())
+                .map_err(|err| err.to_string())?;
+            return Ok(WorkspaceAction::ResizePane {
+                target: target.to_owned(),
+                grow: false,
+                direction,
+                amount,
+            });
+        }
+        _ => {}
+    }
+    let Some(direction_tok) = tokens.get(index) else {
+        return Err("resize expects a direction (left|right|up|down)".to_owned());
+    };
+    let direction = match *direction_tok {
+        "left" | "h" => Direction::Left,
+        "right" | "l" => Direction::Right,
+        "up" | "u" | "k" => Direction::Up,
+        "down" | "d" | "j" => Direction::Down,
+        other => return Err(format!("invalid resize direction '{other}'")),
+    };
+    index += 1;
+    let amount = tokens
+        .get(index)
+        .map_or(Ok(PaneSize::Percent(5)), |raw| raw.parse::<PaneSize>())
+        .map_err(|err| err.to_string())?;
+    Ok(WorkspaceAction::ResizePane {
+        target: target.to_owned(),
+        grow,
+        direction,
+        amount,
+    })
+}
+
+fn parse_search(raw: &str, default_direction: SearchDirection) -> Result<WorkspaceAction, String> {
+    let mut direction = default_direction;
+    let mut query = None;
+    for token in raw.split_whitespace() {
+        match token {
+            "-b" | "--backward" | "backward" => direction = SearchDirection::Backward,
+            "-f" | "--forward" | "forward" => direction = SearchDirection::Forward,
+            other => query = Some(other.to_owned()),
+        }
+    }
+    let _ = query;
+    Ok(WorkspaceAction::EnterSearch { direction })
 }
 
 impl WorkspaceUi {
@@ -2081,19 +3235,69 @@ impl WorkspaceUi {
                 WorkspaceOutcome::None
             }
             PrefixAction::ResizePane => {
-                self.dispatch_action(WorkspaceAction::EnterResize, snapshot, now, 0)
+                self.open_resize_prompt(snapshot, now);
+                WorkspaceOutcome::None
             }
             PrefixAction::Visual => {
                 self.dispatch_action(WorkspaceAction::EnterVisual, snapshot, now, 0)
             }
-            PrefixAction::Copy => {
-                self.dispatch_action(WorkspaceAction::EnterCopy, snapshot, now, 0)
+            PrefixAction::Scroll => {
+                self.dispatch_action(WorkspaceAction::EnterScroll, snapshot, now, 0)
             }
             PrefixAction::Command => {
                 self.dispatch_action(WorkspaceAction::EnterCommand, snapshot, now, 0)
             }
-            PrefixAction::Search => {
-                self.dispatch_action(WorkspaceAction::OpenManagerSearch, snapshot, now, 0)
+            PrefixAction::Search => self.open_search(SearchDirection::Forward, snapshot, now),
+            PrefixAction::ShrinkLeft => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: false,
+                    direction: Direction::Left,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::ShrinkDown => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: false,
+                    direction: Direction::Down,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::ShrinkUp => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: false,
+                    direction: Direction::Up,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::ShrinkRight => direct_action(
+                WorkspaceAction::ResizePane {
+                    target: session.clone(),
+                    grow: false,
+                    direction: Direction::Right,
+                    amount: PaneSize::Percent(5),
+                },
+                self,
+            ),
+            PrefixAction::SwapPane => {
+                let Some(pane) = active_pane_view else {
+                    self.show_flash(NoticeKind::Error, "No active pane to swap", now);
+                    return WorkspaceOutcome::None;
+                };
+                self.clear_modes();
+                self.open_prompt(
+                    PromptKind::SwapPane {
+                        target: session.clone(),
+                    },
+                    format!("Swap pane '{}' with (target)", pane.title),
+                    "",
+                );
+                WorkspaceOutcome::None
             }
         }
     }
@@ -2415,11 +3619,16 @@ pub fn parse_command(input: &str, snapshot: Option<&Snapshot>) -> Result<Workspa
         }
         "detach" => Ok(WorkspaceAction::Detach),
         "manager" | "menu" => Ok(WorkspaceAction::OpenManager),
-        "search" => Ok(WorkspaceAction::OpenManagerSearch),
+        "manager-search" | "workspace-search" => Ok(WorkspaceAction::OpenManagerSearch),
+        "reload" | "reload-config" => Ok(WorkspaceAction::ReloadConfig),
+        "search" => parse_search("", SearchDirection::Forward),
+        "search-backward" => parse_search("", SearchDirection::Backward),
         "help" | "keys" => Ok(WorkspaceAction::OpenHelp),
         "visual" => Ok(WorkspaceAction::EnterVisual),
-        "copy" | "scroll" => Ok(WorkspaceAction::EnterCopy),
-        "resize-mode" => Ok(WorkspaceAction::EnterResize),
+        "scroll" => Ok(WorkspaceAction::EnterScroll),
+        "resize-mode" => {
+            Err("resize mode was removed; use 'resize' or Leader grow/shrink actions".to_owned())
+        }
         "sessions" | "session-select" => Ok(WorkspaceAction::OpenSessionSelect),
         "windows" | "window-select" => Ok(WorkspaceAction::OpenWindowSelect),
         other => Err(format!("unknown command '{other}' (try 'help')")),
@@ -2515,6 +3724,41 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    fn history_doc(
+        pane_id: &str,
+        lines: &[&str],
+        cols: u16,
+        visible_rows: u16,
+        scrollback_len: usize,
+    ) -> PaneHistory {
+        let base_line = 0u64;
+        let viewport_top_line = scrollback_len as u64;
+        let rows = lines
+            .iter()
+            .map(|line| lugterm_protocol::HistoryLine {
+                text: (*line).to_owned(),
+                ansi: (*line).to_owned(),
+                wrapped: false,
+            })
+            .collect();
+        PaneHistory {
+            pane_id: pane_id.to_owned(),
+            cols,
+            rows: visible_rows,
+            scrollback_len,
+            viewport_top_line,
+            base_line,
+            revision: 1,
+            cursor_x: 0,
+            cursor_y: 0,
+            lines: rows,
+        }
+    }
+
     fn snapshot() -> Snapshot {
         let panes = vec![
             PaneView {
@@ -2540,6 +3784,9 @@ mod tests {
                 content_width: 40,
                 content_height: 20,
                 viewport_top_line: 0,
+                revision: 0,
+                scrollback_len: 0,
+                total_lines: 20,
             },
             PaneView {
                 id: "p2".to_owned(),
@@ -2564,6 +3811,9 @@ mod tests {
                 content_width: 40,
                 content_height: 20,
                 viewport_top_line: 0,
+                revision: 0,
+                scrollback_len: 0,
+                total_lines: 20,
             },
         ];
         Snapshot {
@@ -2676,7 +3926,8 @@ mod tests {
         ui.begin_leader(now);
         let outcome = ui.handle_leader_key(&key(KeyCode::Char('s')), Some(&snapshot), &keymap, now);
         assert_eq!(outcome, WorkspaceOutcome::None);
-        assert_eq!(ui.mode(), WorkspaceMode::SessionSelect);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert_eq!(ui.selector().map(|s| s.kind), Some(SelectorKind::Sessions));
         assert_eq!(ui.selector().map(|s| s.selected), Some(0));
         // Enter switches to selected session.
         assert_eq!(
@@ -2687,7 +3938,8 @@ mod tests {
         );
         ui.begin_leader(now);
         ui.handle_leader_key(&key(KeyCode::Char('w')), Some(&snapshot), &keymap, now);
-        assert_eq!(ui.mode(), WorkspaceMode::WindowSelect);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert_eq!(ui.selector().map(|s| s.kind), Some(SelectorKind::Windows));
     }
 
     #[test]
@@ -2707,7 +3959,8 @@ mod tests {
 
         ui.open_session_selector(Some(&snapshot));
         ui.handle_modal_key(&key(KeyCode::Char('n')), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::Prompt);
+        assert!(ui.prompt().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         for ch in "new".chars() {
             ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
         }
@@ -2722,8 +3975,10 @@ mod tests {
         ui.handle_modal_key(&key(KeyCode::Char('r')), Some(&snapshot), now, 10);
         assert!(ui.prompt().is_some());
         ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::SessionSelect);
+        assert!(ui.selector().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert!(ui.selector().is_none());
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
     }
 
@@ -2736,7 +3991,8 @@ mod tests {
         ui.handle_modal_key(&key(KeyCode::Char('r')), Some(&snapshot), now, 10);
         assert!(ui.prompt().is_some());
         ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::WindowSelect);
+        assert!(ui.selector().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert_eq!(
             ui.handle_modal_key(&key(KeyCode::Char(']')), Some(&snapshot), now, 10),
             WorkspaceOutcome::Action(WorkspaceAction::ReorderWindow {
@@ -2747,7 +4003,8 @@ mod tests {
             })
         );
         ui.handle_modal_key(&key(KeyCode::Char('x')), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::Confirm);
+        assert!(ui.confirm().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert_eq!(
             ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 10),
             WorkspaceOutcome::Action(WorkspaceAction::CloseWindow {
@@ -2770,110 +4027,293 @@ mod tests {
     }
 
     #[test]
-    fn visual_mode_navigates_swaps_and_focuses_selected_pane() {
+    fn public_mode_enum_exposes_only_the_five_modes() {
+        let describe = |mode: WorkspaceMode| -> &'static str {
+            match mode {
+                WorkspaceMode::Normal => "normal",
+                WorkspaceMode::Leader => "leader",
+                WorkspaceMode::Scroll => "scroll",
+                WorkspaceMode::Visual => "visual",
+                WorkspaceMode::Search => "search",
+            }
+        };
+        let modes = [
+            WorkspaceMode::Normal,
+            WorkspaceMode::Leader,
+            WorkspaceMode::Scroll,
+            WorkspaceMode::Visual,
+            WorkspaceMode::Search,
+        ];
+        assert_eq!(modes.len(), 5);
+        for mode in modes {
+            assert!(!describe(mode).is_empty());
+        }
+    }
+
+    #[test]
+    fn visual_find_repeat_visible_lines_and_page_motions() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        snapshot.panes[0].content_width = 20;
+        snapshot.panes[0].content_height = 3;
+        snapshot.panes[0].revision = 1;
+        let mut ui = WorkspaceUi::new();
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        let lines = [
+            "abc xyz abc xyz",
+            "second line",
+            "third line",
+            "fourth line",
+            "fifth line",
+            "sixth line",
+        ];
+        ui.apply_history(history_doc("p1", &lines, 20, 3, 3));
+        ui.handle_modal_key(&key(KeyCode::Char('g')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('0')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('f')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('c')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(2));
+        ui.handle_modal_key(&key(KeyCode::Char(';')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(10));
+        ui.handle_modal_key(&key(KeyCode::Char(',')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(2));
+        // H/M/L target visible viewport lines; g/G history ends.
+        ui.handle_modal_key(&key(KeyCode::Char('g')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('H')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(0));
+        ui.handle_modal_key(&key(KeyCode::Char('M')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(1));
+        ui.handle_modal_key(&key(KeyCode::Char('L')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(2));
+        // Ctrl+d/u half page and Ctrl+f/b full page keep cursor visible.
+        ui.handle_modal_key(&ctrl(KeyCode::Char('d')), Some(&snapshot), now, 10);
+        let state = ui.visual().expect("visual");
+        assert!(state.cursor.line >= state.viewport_top_line);
+        assert!(state.cursor.line < state.viewport_top_line + 3);
+        ui.handle_modal_key(&ctrl(KeyCode::Char('f')), Some(&snapshot), now, 10);
+        let state = ui.visual().expect("visual");
+        assert!(state.cursor.line < state.viewport_top_line + 3);
+        ui.handle_modal_key(&ctrl(KeyCode::Char('b')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&ctrl(KeyCode::Char('u')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('G')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(5));
+        // $ and 0 move within the line bounds.
+        ui.handle_modal_key(&key(KeyCode::Char('0')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(0));
+        ui.handle_modal_key(&key(KeyCode::Char('$')), Some(&snapshot), now, 10);
+        assert_eq!(
+            ui.visual().map(|v| v.cursor.column),
+            Some(ui.document("p1").unwrap().max_cursor_column(5))
+        );
+        // Shift Tab cycles selection types and c clears without exiting.
+        ui.handle_modal_key(&key(KeyCode::Char('V')), Some(&snapshot), now, 10);
+        assert_eq!(
+            ui.visual().map(|v| v.selection.map(|s| s.kind)),
+            Some(Some(SelectionType::Line))
+        );
+        ui.handle_modal_key(&key(KeyCode::Char('c')), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        assert!(ui.visual().is_some_and(|v| v.selection.is_none()));
+    }
+
+    #[test]
+    fn five_public_modes_and_transient_contexts() {
         let now = Instant::now();
         let snapshot = snapshot();
         let mut ui = WorkspaceUi::new();
-        ui.enter_visual(Some(&snapshot), now);
-        assert_eq!(ui.mode(), WorkspaceMode::Visual);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(0, 0)));
-        // Directional keys move the cell cursor inside the selected pane.
-        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 0)));
-        // Tab selects the adjacent pane in layout order for pane operations.
-        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
+        let keymap = Keymap::default();
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+
+        ui.begin_leader(now);
+        assert_eq!(ui.mode(), WorkspaceMode::Leader);
         assert_eq!(
-            ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&snapshot), now, 10),
-            WorkspaceOutcome::Action(WorkspaceAction::SwapPanes {
-                target: "%1".to_owned(),
-                with: "%2".to_owned()
-            })
+            ui.handle_leader_key(&key(KeyCode::Esc), Some(&snapshot), &keymap, now),
+            WorkspaceOutcome::None
         );
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
 
-        ui.enter_visual(Some(&snapshot), now);
-        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
-        assert_eq!(
-            ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
-            WorkspaceOutcome::Action(WorkspaceAction::SelectPane {
-                target: "%2".to_owned()
-            })
-        );
-
-        ui.enter_visual(Some(&snapshot), now);
+        // Enter SCROLL from Leader.
+        ui.begin_leader(now);
+        let outcome = ui.handle_leader_key(&key(KeyCode::Char('[')), Some(&snapshot), &keymap, now);
+        assert!(matches!(outcome, WorkspaceOutcome::LoadHistory { .. }));
+        assert_eq!(ui.mode(), WorkspaceMode::Scroll);
         ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
-    }
 
-    #[test]
-    fn copy_mode_scrolls_and_copies_selected_lines() {
-        let now = Instant::now();
-        let snapshot = snapshot();
-        let mut ui = WorkspaceUi::new();
-        let outcome = ui.begin_copy(Some(&snapshot), now);
-        assert_eq!(
-            outcome,
-            WorkspaceOutcome::CapturePane {
-                target: "%1".to_owned(),
-                title: "editor".to_owned()
-            }
-        );
-        assert_eq!(ui.mode(), WorkspaceMode::Copy);
-        assert!(ui.copy().is_some_and(|copy| copy.loading));
-        assert!(ui.set_copy_content("p1", "one\ntwo\nthree\nfour"));
-        let copy = ui.copy().expect("copy");
-        assert_eq!(copy.cursor, 3);
-        assert!(!copy.loading);
-        ui.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 2);
-        ui.handle_modal_key(&key(KeyCode::Char(' ')), Some(&snapshot), now, 2);
-        ui.handle_modal_key(&key(KeyCode::Up), Some(&snapshot), now, 2);
-        let outcome = ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 2);
-        assert_eq!(
-            outcome,
-            WorkspaceOutcome::Action(WorkspaceAction::CopyToBuffer {
-                name: "copy".to_owned(),
-                data: "two\nthree".to_owned()
-            })
-        );
+        // Enter VISUAL from Leader and load history.
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('v')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
 
-        ui.begin_copy(Some(&snapshot), now);
-        ui.set_copy_content("p1", "one");
-        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 2);
+        // Enter SEARCH from Leader.
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('/')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Search);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+
+        // Prompts and selectors are transient contexts, not public modes.
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('s')), Some(&snapshot), &keymap, now);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert!(ui.selector().is_some());
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char(':')), Some(&snapshot), &keymap, now);
+        assert!(ui.command().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        ui.begin_leader(now);
+        let _ = ui.handle_leader_key(&key(KeyCode::Char('x')), Some(&snapshot), &keymap, now);
+        assert!(ui.confirm().is_some());
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
     }
 
     #[test]
-    fn resize_mode_emits_grow_and_shrink_actions_and_exits() {
+    fn scroll_mode_navigates_preserves_position_and_handles_new_output() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        snapshot.panes[0].content_width = 10;
+        snapshot.panes[0].content_height = 3;
+        snapshot.panes[0].revision = 1;
+        let mut ui = WorkspaceUi::new();
+        let outcome = ui.enter_scroll(Some(&snapshot), now);
+        assert!(matches!(outcome, WorkspaceOutcome::LoadHistory { .. }));
+        assert_eq!(ui.mode(), WorkspaceMode::Scroll);
+        let history = history_doc(
+            "p1",
+            &["one", "two", "three", "four", "five", "six"],
+            10,
+            3,
+            3,
+        );
+        assert!(ui.apply_history(history));
+        let scroll = ui.scroll().expect("scroll");
+        assert_eq!(scroll.top_line, 3);
+        assert!(scroll.at_bottom);
+        // k scrolls up one line, Ctrl+u half page, Ctrl+b/page up, g top.
+        ui.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 3);
+        assert_eq!(ui.scroll().map(|s| s.top_line), Some(2));
+        assert_eq!(ui.scroll().map(|s| s.offset_from_bottom), Some(1));
+        ui.handle_modal_key(&ctrl(KeyCode::Char('u')), Some(&snapshot), now, 3);
+        assert_eq!(ui.scroll().map(|s| s.top_line), Some(1));
+        ui.handle_modal_key(&ctrl(KeyCode::Char('b')), Some(&snapshot), now, 3);
+        assert_eq!(ui.scroll().map(|s| s.top_line), Some(0));
+        assert!(!ui.scroll().expect("scroll").at_bottom);
+        // New output while browsing must not jump back to the bottom.
+        snapshot.panes[0].revision = 2;
+        let history = history_doc(
+            "p1",
+            &[
+                "one", "two", "three", "four", "five", "six", "seven", "eight",
+            ],
+            10,
+            3,
+            5,
+        );
+        ui.apply_history(history);
+        assert_eq!(ui.scroll().map(|s| s.top_line), Some(0));
+        assert!(!ui.scroll().expect("scroll").at_bottom);
+        // G explicitly returns to live bottom.
+        ui.handle_modal_key(&key(KeyCode::Char('G')), Some(&snapshot), now, 3);
+        assert!(ui.scroll().expect("scroll").at_bottom);
+        assert_eq!(ui.scroll().map(|s| s.top_line), Some(5));
+        // Scroll up then exit SCROLL: position is preserved in Normal mode.
+        ui.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 3);
+        ui.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 3);
+        let preserved = ui.scroll().map(|s| s.top_line);
+        assert_eq!(preserved, Some(3));
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 3);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert_eq!(ui.scrolled_top("p1"), Some(3));
+        // Re-entering SCROLL restores that pane's stored scroll position.
+        let _ = ui.enter_scroll(Some(&snapshot), now);
+        assert_eq!(ui.scroll().map(|s| s.top_line), Some(3));
+        // Switching focus to another pane does not reuse p1's scroll state.
+        let mut other = snapshot.clone();
+        other.active_pane = Some("p2".to_owned());
+        other.panes[1].revision = 1;
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 3);
+        ui.enter_scroll(Some(&other), now);
+        assert_eq!(ui.scroll().map(|s| s.target.as_str()), Some("p2"));
+        assert!(ui.scroll().expect("scroll").at_bottom);
+    }
+
+    #[test]
+    fn leader_resize_actions_shrink_grow_and_prompt() {
         let now = Instant::now();
         let snapshot = snapshot();
         let mut ui = WorkspaceUi::new();
-        ui.enter_resize(now);
-        assert_eq!(ui.mode(), WorkspaceMode::Resize);
+        let keymap = Keymap::default();
+        for (ch, direction) in [
+            ('H', Direction::Left),
+            ('J', Direction::Down),
+            ('K', Direction::Up),
+            ('L', Direction::Right),
+        ] {
+            ui.begin_leader(now);
+            assert_eq!(
+                ui.handle_leader_key(&key(KeyCode::Char(ch)), Some(&snapshot), &keymap, now),
+                WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
+                    target: "$1".to_owned(),
+                    grow: true,
+                    direction,
+                    amount: PaneSize::Percent(5)
+                })
+            );
+        }
+        for (ch, direction) in [
+            ('{', Direction::Left),
+            ('(', Direction::Down),
+            (')', Direction::Up),
+            ('}', Direction::Right),
+        ] {
+            ui.begin_leader(now);
+            assert_eq!(
+                ui.handle_leader_key(&key(KeyCode::Char(ch)), Some(&snapshot), &keymap, now),
+                WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
+                    target: "$1".to_owned(),
+                    grow: false,
+                    direction,
+                    amount: PaneSize::Percent(5)
+                })
+            );
+        }
+        // Legacy resize action opens a transient prompt, not a public mode.
+        ui.begin_leader(now);
+        let outcome = ui.handle_leader_key(&key(KeyCode::Char('r')), Some(&snapshot), &keymap, now);
+        assert_eq!(outcome, WorkspaceOutcome::None);
+        assert!(ui.prompt().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        for ch in "shrink right 10%".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
         assert_eq!(
-            ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10),
-            WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
-                target: "$1".to_owned(),
-                grow: true,
-                direction: Direction::Right,
-                amount: PaneSize::Percent(5)
-            })
-        );
-        let shift_h = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
-        assert_eq!(
-            ui.handle_modal_key(&shift_h, Some(&snapshot), now, 10),
+            ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
             WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
                 target: "$1".to_owned(),
                 grow: false,
-                direction: Direction::Left,
-                amount: PaneSize::Percent(5)
+                direction: Direction::Right,
+                amount: PaneSize::Percent(10)
             })
         );
-        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        // Swap prompt keeps pane swapping reachable through Leader.
+        ui.begin_leader(now);
+        let outcome = ui.handle_leader_key(&key(KeyCode::Char('S')), Some(&snapshot), &keymap, now);
+        assert_eq!(outcome, WorkspaceOutcome::None);
+        assert!(ui.prompt().is_some());
+        for ch in "2".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::SwapPanes {
+                target: "$1".to_owned(),
+                with: "2".to_owned()
+            })
+        );
     }
 
     #[test]
@@ -2885,7 +4325,8 @@ mod tests {
         ui.begin_leader(now);
         let outcome = ui.handle_leader_key(&key(KeyCode::Char(':')), Some(&snapshot), &keymap, now);
         assert_eq!(outcome, WorkspaceOutcome::None);
-        assert_eq!(ui.mode(), WorkspaceMode::Command);
+        assert!(ui.command().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         for ch in "split down 30%".chars() {
             ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
         }
@@ -2908,7 +4349,8 @@ mod tests {
             ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
             WorkspaceOutcome::None
         );
-        assert_eq!(ui.mode(), WorkspaceMode::Command);
+        assert!(ui.command().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.command()
                 .and_then(|command| command.error.as_deref())
@@ -2973,31 +4415,42 @@ mod tests {
                 offset: 1
             }
         );
+        assert_eq!(
+            parse_command("reload", Some(&snapshot)).expect("reload"),
+            WorkspaceAction::ReloadConfig
+        );
         assert!(parse_command("bogus", Some(&snapshot)).is_err());
     }
 
     #[test]
-    fn snapshot_sync_prunes_deleted_visual_or_copy_pane() {
+    fn snapshot_sync_prunes_closed_text_mode_panes() {
         let now = Instant::now();
         let mut snapshot = snapshot();
+        snapshot.panes[0].revision = 1;
         let mut ui = WorkspaceUi::new();
-        ui.enter_visual(Some(&snapshot), now);
-        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
-        snapshot.panes.truncate(1);
-        snapshot.panes[0].active = true;
-        snapshot.active_pane = Some("p1".to_owned());
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        ui.apply_history(history_doc("p1", &["one", "two"], 10, 2, 0));
+        assert!(ui.document("p1").is_some());
+        snapshot.panes.retain(|pane| pane.id == "p2");
+        snapshot.windows[0].panes = 1;
+        snapshot.active_pane = Some("p2".to_owned());
         ui.on_snapshot(&snapshot, now);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
-        assert!(ui.flash().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert!(ui.visual().is_none());
+        assert!(ui.document("p1").is_none());
+        assert!(
+            ui.flash()
+                .is_some_and(|flash| flash.text.contains("visual"))
+        );
 
-        ui.begin_copy(Some(&snapshot), now);
+        let _ = ui.enter_scroll(Some(&snapshot), now);
         snapshot.panes.clear();
         snapshot.active_pane = None;
         ui.on_snapshot(&snapshot, now);
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.flash()
-                .is_some_and(|flash| flash.text.contains("copy mode"))
+                .is_some_and(|flash| flash.text.contains("scroll"))
         );
     }
 
@@ -3047,7 +4500,8 @@ mod tests {
 
         ui.begin_leader(now);
         let _ = ui.handle_leader_key(&key(KeyCode::Char('t')), Some(&snapshot), &keymap, now);
-        assert_eq!(ui.mode(), WorkspaceMode::Prompt);
+        assert!(ui.prompt().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.prompt()
                 .is_some_and(|prompt| prompt.label.contains("Rename window"))
@@ -3065,7 +4519,8 @@ mod tests {
 
         ui.begin_leader(now);
         let _ = ui.handle_leader_key(&key(KeyCode::Char('&')), Some(&snapshot), &keymap, now);
-        assert_eq!(ui.mode(), WorkspaceMode::Confirm);
+        assert!(ui.confirm().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.confirm()
                 .is_some_and(|confirm| confirm.message.contains("Close window 1"))
@@ -3126,7 +4581,8 @@ mod tests {
 
         ui.begin_leader(now);
         let _ = ui.handle_leader_key(&key(KeyCode::Char('x')), Some(&snapshot), &keymap, now);
-        assert_eq!(ui.mode(), WorkspaceMode::Confirm);
+        assert!(ui.confirm().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.confirm()
                 .is_some_and(|confirm| confirm.message.contains("Close pane 1"))
@@ -3144,7 +4600,8 @@ mod tests {
 
         ui.begin_leader(now);
         let _ = ui.handle_leader_key(&key(KeyCode::Char('M')), Some(&snapshot), &keymap, now);
-        assert_eq!(ui.mode(), WorkspaceMode::Prompt);
+        assert!(ui.prompt().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         ui.handle_modal_key(&key(KeyCode::Char('2')), Some(&snapshot), now, 10);
         assert_eq!(
             ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10),
@@ -3156,111 +4613,252 @@ mod tests {
     }
 
     #[test]
-    fn visual_mode_supports_cycling_move_cancel_and_single_pane_safeguards() {
+    fn visual_text_selection_motions_selection_and_copy() {
         let now = Instant::now();
-        let snapshot = snapshot();
+        let mut snapshot = snapshot();
+        snapshot.panes[0].content_width = 10;
+        snapshot.panes[0].content_height = 4;
+        snapshot.panes[0].revision = 1;
         let mut ui = WorkspaceUi::new();
-        ui.enter_visual(Some(&snapshot), now);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
-        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
-        ui.handle_modal_key(&key(KeyCode::BackTab), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p1"));
-        ui.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
-        ui.handle_modal_key(&key(KeyCode::Char('m')), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::Prompt);
-        assert!(
-            ui.prompt()
-                .is_some_and(|prompt| prompt.label.contains("tests"))
-        );
-        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::Normal);
-
-        ui.enter_visual(Some(&snapshot), now);
-        ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&snapshot), now, 10);
+        let outcome = ui.enter_visual(Some(&snapshot), now);
+        assert!(matches!(outcome, WorkspaceOutcome::LoadHistory { .. }));
         assert_eq!(ui.mode(), WorkspaceMode::Visual);
-        assert!(
-            ui.flash()
-                .is_some_and(|flash| flash.text.contains("different pane"))
-        );
-        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::Normal);
-        assert!(ui.visual().is_none());
-
-        let mut single = snapshot.clone();
-        single.panes.truncate(1);
-        single.active_pane = Some("p1".to_owned());
-        ui.enter_visual(Some(&single), now);
-        assert_eq!(ui.mode(), WorkspaceMode::Visual);
-        ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&single), now, 10);
-        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        let history = history_doc("p1", &["alpha beta", "gamma", "", "delta"], 10, 4, 0);
+        assert!(ui.apply_history(history));
         assert_eq!(
-            ui.handle_modal_key(&key(KeyCode::Enter), Some(&single), now, 10),
-            WorkspaceOutcome::Action(WorkspaceAction::SelectPane {
-                target: "%1".to_owned()
+            ui.visual().map(|v| v.cursor.pos()),
+            Some(TextPos::new(0, 0))
+        );
+        // h/j/k/l + word/line motions + preferred column.
+        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(1));
+        ui.handle_modal_key(&key(KeyCode::Char('w')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(6));
+        ui.handle_modal_key(&key(KeyCode::Char('b')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(0));
+        ui.handle_modal_key(&key(KeyCode::Char('e')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(4));
+        ui.handle_modal_key(&key(KeyCode::Char('$')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(9));
+        ui.handle_modal_key(&key(KeyCode::Char('0')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('j')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(1));
+        ui.handle_modal_key(&key(KeyCode::Char('2')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('j')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(3));
+        ui.handle_modal_key(&key(KeyCode::Char('g')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(0));
+        ui.handle_modal_key(&ctrl(KeyCode::Char('f')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(3));
+        assert!(ui.visual().is_some_and(|v| {
+            v.viewport_top_line <= 3 && v.cursor.line < v.viewport_top_line + 4
+        }));
+
+        // Character selection: Space + motion + y copies exact text.
+        ui.handle_modal_key(&key(KeyCode::Char('g')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('0')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char(' ')), Some(&snapshot), now, 10);
+        for _ in 0..4 {
+            ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        }
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::CopyToBuffer {
+                name: "copy".to_owned(),
+                data: "alpha".to_owned()
             })
         );
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+
+        // Word selection W -> y copies words including separating space.
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        ui.apply_history(history_doc(
+            "p1",
+            &["alpha beta", "gamma", "", "delta"],
+            10,
+            4,
+            0,
+        ));
+        ui.handle_modal_key(&key(KeyCode::Char('W')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('w')), Some(&snapshot), now, 10);
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::CopyToBuffer {
+                name: "copy".to_owned(),
+                data: "alpha beta".to_owned()
+            })
+        );
+
+        // Line selection V on a wrapped logical line joins the wrap.
+        let mut wrapped = history_doc("p1", &["abc", "def", "ghi"], 6, 3, 0);
+        wrapped.lines[1].wrapped = true;
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        ui.apply_history(wrapped);
+        ui.handle_modal_key(&key(KeyCode::Char('V')), Some(&snapshot), now, 10);
+        assert_eq!(
+            ui.handle_modal_key(&key(KeyCode::Char('y')), Some(&snapshot), now, 10),
+            WorkspaceOutcome::Action(WorkspaceAction::CopyToBuffer {
+                name: "copy".to_owned(),
+                data: "abcdef".to_owned()
+            })
+        );
+
+        // Esc clears an active selection first, then exits VISUAL.
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        ui.apply_history(history_doc(
+            "p1",
+            &["alpha beta", "gamma", "", "delta"],
+            10,
+            4,
+            0,
+        ));
+        ui.handle_modal_key(&key(KeyCode::Char(' ')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        assert!(ui.visual().is_some_and(|v| v.selection.is_none()));
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
     }
 
     #[test]
-    fn visual_selection_survives_resize_and_reports_impossible_direction() {
+    fn visual_cursor_unicode_find_and_resize_clamping() {
         let now = Instant::now();
         let mut snapshot = snapshot();
+        snapshot.panes[0].content_width = 6;
+        snapshot.panes[0].content_height = 3;
+        snapshot.panes[0].revision = 1;
         let mut ui = WorkspaceUi::new();
-        ui.enter_visual(Some(&snapshot), now);
-        // Move across p1 to its right edge, then transition into p2 at its
-        // facing edge. The cursor stays within each pane's content bounds.
-        for _ in 0..40 {
-            ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
-        }
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(0, 0)));
-        // Move to p2's right edge; there is no pane further right, so the
-        // cursor stays put and reports the impossible direction.
-        for _ in 0..39 {
-            ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
-        }
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(39, 0)));
-        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(39, 0)));
-        assert!(
-            ui.flash()
-                .is_some_and(|flash| flash.text.contains("No pane in that direction"))
-        );
-        // A terminal resize / geometry-only snapshot update clamps the cursor
-        // into the resized content viewport and keeps the selection valid.
-        snapshot.width = 120;
-        snapshot.height = 34;
-        snapshot.panes[0].width = 60;
-        snapshot.panes[0].height = 34;
-        snapshot.panes[0].content_width = 57;
-        snapshot.panes[0].content_height = 32;
-        snapshot.panes[1].x = 60;
-        snapshot.panes[1].width = 60;
-        snapshot.panes[1].height = 34;
-        snapshot.panes[1].content_x = 62;
-        snapshot.panes[1].content_width = 57;
-        snapshot.panes[1].content_height = 32;
-        ui.on_snapshot(&snapshot, now);
-        assert_eq!(ui.mode(), WorkspaceMode::Visual);
-        assert_eq!(ui.visual().map(|v| v.original.as_str()), Some("p1"));
-        assert_eq!(ui.visual().map(|v| v.selected.as_str()), Some("p2"));
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(39, 0)));
-        // Shrinking the pane clamps the cursor into the new viewport.
-        snapshot.panes[1].width = 30;
-        snapshot.panes[1].content_width = 27;
-        ui.on_snapshot(&snapshot, now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(26, 0)));
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        let mut history = history_doc("p1", &["a界b c", "second", "third"], 6, 3, 0);
+        history.cursor_x = 2;
+        history.cursor_y = 0;
+        ui.apply_history(history);
+        // Cursor on trailing half of wide char normalizes to wide start.
         assert_eq!(
-            ui.handle_modal_key(&key(KeyCode::Char('s')), Some(&snapshot), now, 10),
-            WorkspaceOutcome::Action(WorkspaceAction::SwapPanes {
-                target: "%1".to_owned(),
-                with: "%2".to_owned()
-            })
+            ui.visual().map(|v| v.cursor.pos()),
+            Some(TextPos::new(0, 1))
         );
+        ui.handle_modal_key(&key(KeyCode::Right), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(3));
+        ui.handle_modal_key(&key(KeyCode::Left), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(1));
+        // f/F and repeat ; / ,
+        ui.handle_modal_key(&key(KeyCode::Char('0')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('f')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('c')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(5));
+        ui.handle_modal_key(&key(KeyCode::Char('F')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char(' ')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.column), Some(4));
+        // Resize snapshot + reflowed history clamps cursor and viewport.
+        snapshot.panes[0].content_width = 3;
+        snapshot.panes[0].content_height = 2;
+        snapshot.panes[0].revision = 2;
+        ui.on_snapshot(&snapshot, now);
+        ui.apply_history(history_doc("p1", &["a界", "b", "c"], 3, 2, 1));
+        let visual = ui.visual().expect("visual");
+        assert!(visual.cursor.column < 3);
+        assert!(visual.viewport_top_line <= 1);
+        // H/M/L stay within the visible viewport (top=0, height=2).
+        ui.handle_modal_key(&key(KeyCode::Char('H')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(0));
+        ui.handle_modal_key(&key(KeyCode::Char('L')), Some(&snapshot), now, 10);
+        assert_eq!(ui.visual().map(|v| v.cursor.line), Some(1));
+    }
+
+    #[test]
+    fn search_mode_queries_options_navigation_and_state_preservation() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        snapshot.panes[0].content_width = 12;
+        snapshot.panes[0].content_height = 4;
+        snapshot.panes[0].revision = 1;
+        let lines = ["foo bar Foo", "food foo", "世界 foo", "last"];
+        let mut ui = WorkspaceUi::new();
+        let outcome = ui.open_search(SearchDirection::Forward, Some(&snapshot), now);
+        assert!(matches!(outcome, WorkspaceOutcome::LoadHistory { .. }));
+        assert_eq!(ui.mode(), WorkspaceMode::Search);
+        ui.apply_history(history_doc("p1", &lines, 12, 4, 0));
+        for ch in "foo".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        assert!(ui.search().expect("search").matches.len() >= 5);
+        assert!(ui.search().expect("search").active_match.is_some());
+        ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        assert_eq!(ui.search().map(|s| s.phase), Some(SearchPhase::Results));
+        let first = ui.search().and_then(|s| s.active_match);
+        ui.handle_modal_key(&key(KeyCode::Char('n')), Some(&snapshot), now, 10);
+        assert_ne!(ui.search().and_then(|s| s.active_match), first);
+        ui.handle_modal_key(&key(KeyCode::Char('N')), Some(&snapshot), now, 10);
+        assert_eq!(ui.search().and_then(|s| s.active_match), first);
+        let count_insensitive = ui.search().expect("search").matches.len();
+        ui.handle_modal_key(&key(KeyCode::Char('c')), Some(&snapshot), now, 10);
+        let count_sensitive = ui.search().expect("search").matches.len();
+        assert!(count_sensitive < count_insensitive);
+        ui.handle_modal_key(&key(KeyCode::Char('w')), Some(&snapshot), now, 10);
+        assert!(ui.search().expect("search").matches.len() < count_sensitive);
+        ui.handle_modal_key(&key(KeyCode::Char('r')), Some(&snapshot), now, 10);
+        assert!(!ui.search().expect("search").options.wrap);
+        ui.handle_modal_key(&key(KeyCode::Char('g')), Some(&snapshot), now, 10);
+        assert_eq!(ui.search().map(|s| s.viewport_top_line), Some(0));
+        // New history updates invalidate cached matches.
+        snapshot.panes[0].revision = 2;
+        let mut refreshed = history_doc(
+            "p1",
+            &["foo bar Foo", "food foo", "世界 foo", "last", "foo again"],
+            12,
+            4,
+            1,
+        );
+        refreshed.revision = 2;
+        ui.apply_history(refreshed);
+        assert!(ui.search().is_some());
+        // Esc returns to NORMAL preserving the search viewport.
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+        assert!(ui.scrolled_top("p1").is_some());
+
+        // VISUAL -> SEARCH -> VISUAL preserves selection and cursor.
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        ui.apply_history(history_doc("p1", &lines, 12, 4, 0));
+        ui.handle_modal_key(&key(KeyCode::Char('v')), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        let selection_before = ui.visual().and_then(|v| v.selection);
+        let cursor_before = ui.visual().map(|v| v.cursor.pos());
+        ui.handle_modal_key(&key(KeyCode::Char('/')), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Search);
+        for ch in "foo".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Visual);
+        assert_eq!(ui.visual().and_then(|v| v.selection), selection_before);
+        assert_eq!(ui.visual().map(|v| v.cursor.pos()), cursor_before);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
+
+        // SCROLL -> SEARCH -> SCROLL keeps search result viewport.
+        let _ = ui.enter_scroll(Some(&snapshot), now);
+        ui.apply_history(history_doc("p1", &lines, 12, 4, 0));
+        ui.handle_modal_key(&key(KeyCode::Char('/')), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Search);
+        for ch in "last".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        let result_top = ui.search().map(|s| s.viewport_top_line);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.mode(), WorkspaceMode::Scroll);
+        assert_eq!(ui.scroll().map(|s| s.top_line), result_top);
+        // Cancel query editing restores the original scroll viewport.
+        let original = ui.scroll().map(|s| s.top_line);
+        ui.handle_modal_key(&key(KeyCode::Char('/')), Some(&snapshot), now, 10);
+        for ch in "世界".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        assert_eq!(ui.scroll().map(|s| s.top_line), original);
     }
 
     #[test]
@@ -3271,7 +4869,8 @@ mod tests {
         let mut ui = WorkspaceUi::new();
         ui.begin_leader(now);
         let _ = ui.handle_leader_key(&key(KeyCode::Char('x')), Some(&snapshot), &keymap, now);
-        assert_eq!(ui.mode(), WorkspaceMode::Confirm);
+        assert!(ui.confirm().is_some());
+        assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.confirm()
                 .is_some_and(|confirm| confirm.message.contains("Close pane 1"))
@@ -3296,178 +4895,129 @@ mod tests {
     }
 
     #[test]
-    fn visual_cursor_initializes_from_pty_cursor_clamps_and_normalizes_wide_cells() {
+    fn history_requests_track_stale_revisions_and_failed_loads() {
         let now = Instant::now();
         let mut snapshot = snapshot();
-        snapshot.panes[0].content_x = 2;
-        snapshot.panes[0].content_y = 1;
-        snapshot.panes[0].content_width = 20;
-        snapshot.panes[0].content_height = 8;
-        snapshot.panes[0].cursor_x = 5;
-        snapshot.panes[0].cursor_y = 4;
-        snapshot.panes[0].lines = vec!["sh".to_owned(); 8];
+        snapshot.panes[0].revision = 4;
         let mut ui = WorkspaceUi::new();
-        ui.enter_visual(Some(&snapshot), now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(5, 4)));
-        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(4));
-        // Out-of-bounds PTY cursor coordinates clamp into the content box.
-        snapshot.panes[0].cursor_x = 999;
-        snapshot.panes[0].cursor_y = 999;
-        ui.enter_visual(Some(&snapshot), now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(19, 7)));
-        // A trailing wide-character cell normalizes to the wide start.
-        snapshot.panes[0].cursor_x = 2;
-        snapshot.panes[0].cursor_y = 1;
-        snapshot.panes[0].lines[1] = "A界B".to_owned();
-        ui.enter_visual(Some(&snapshot), now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 1)));
-        // Directional movement over wide content skips trailing half-cells.
-        ui.handle_modal_key(&key(KeyCode::Right), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 1)));
-        ui.handle_modal_key(&key(KeyCode::Left), Some(&snapshot), now, 10);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 1)));
-        // Pane with no visible content cannot enter visual mode.
-        snapshot.panes[0].content_width = 0;
-        snapshot.panes[0].content_height = 0;
-        ui.enter_visual(Some(&snapshot), now);
+        let outcome = ui.enter_scroll(Some(&snapshot), now);
+        assert_eq!(
+            outcome,
+            WorkspaceOutcome::LoadHistory {
+                target: "%1".to_owned(),
+                pane_id: "p1".to_owned()
+            }
+        );
+        let requests = ui.take_history_requests(&snapshot);
+        assert_eq!(requests.len(), 1);
+        // Repeated snapshots at the same revision do not spam requests.
+        assert!(ui.take_history_requests(&snapshot).is_empty());
+        assert!(ui.history_failed("p1", "load failed", now));
         assert_eq!(ui.mode(), WorkspaceMode::Normal);
         assert!(
             ui.flash()
-                .is_some_and(|flash| flash.text.contains("no visible content area"))
+                .is_some_and(|flash| flash.text.contains("load failed"))
+        );
+        // Scroll positions are persisted and trigger refresh on new output.
+        snapshot.panes[0].revision = 1;
+        let _ = ui.enter_scroll(Some(&snapshot), now);
+        ui.apply_history(history_doc(
+            "p1",
+            &["one", "two", "three", "four"],
+            10,
+            2,
+            2,
+        ));
+        ui.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 2);
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 2);
+        snapshot.panes[0].revision = 2;
+        let requests = ui.take_history_requests(&snapshot);
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn search_repeat_last_and_empty_query_behavior() {
+        let now = Instant::now();
+        let mut snapshot = snapshot();
+        snapshot.panes[0].content_width = 20;
+        snapshot.panes[0].content_height = 4;
+        snapshot.panes[0].revision = 1;
+        let lines = ["alpha beta", "gamma", "alpha", "omega"];
+        let mut ui = WorkspaceUi::new();
+        let _ = ui.open_search(SearchDirection::Forward, Some(&snapshot), now);
+        ui.apply_history(history_doc("p1", &lines, 20, 4, 0));
+        // Empty query without a previous search stays in query editing.
+        ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        assert_eq!(ui.search().map(|s| s.phase), Some(SearchPhase::Query));
+        assert!(
+            ui.search()
+                .and_then(|s| s.message.as_deref())
+                .is_some_and(|message| message.contains("Enter a search term"))
+        );
+        for ch in "missing".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        assert_eq!(ui.search().map(|s| s.phase), Some(SearchPhase::Results));
+        assert!(ui.search().is_some_and(|s| s.matches.is_empty()));
+        ui.handle_modal_key(&key(KeyCode::Char('n')), Some(&snapshot), now, 10);
+        assert!(
+            ui.search()
+                .and_then(|s| s.message.as_deref())
+                .is_some_and(|message| message.contains("Pattern not found"))
+        );
+        ui.handle_modal_key(&key(KeyCode::Esc), Some(&snapshot), now, 10);
+        // Re-enter and type alpha, confirm, then / new query and empty Enter repeats last.
+        let _ = ui.open_search(SearchDirection::Backward, Some(&snapshot), now);
+        for ch in "alpha".chars() {
+            ui.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        let last = ui.last_search.clone().expect("last search");
+        assert_eq!(last.query, "alpha");
+        assert_eq!(last.direction, SearchDirection::Backward);
+        ui.handle_modal_key(&key(KeyCode::Char('/')), Some(&snapshot), now, 10);
+        assert_eq!(ui.search().map(|s| s.phase), Some(SearchPhase::Query));
+        ui.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        assert_eq!(ui.search().map(|s| s.phase), Some(SearchPhase::Results));
+        assert_eq!(
+            ui.search().map(|s| s.input.value()),
+            Some("alpha".to_owned())
         );
     }
 
     #[test]
-    fn visual_cursor_tracks_viewport_scroll_anchor_and_resize_clamping() {
+    fn visual_viewport_scrolls_for_cursor_and_selection_spans_are_accurate() {
         let now = Instant::now();
         let mut snapshot = snapshot();
-        snapshot.panes[0].viewport_top_line = 10;
-        snapshot.panes[0].cursor_x = 3;
-        snapshot.panes[0].cursor_y = 4;
-        snapshot.panes[0].lines = vec!["row".to_owned(); 20];
+        snapshot.panes[0].content_width = 12;
+        snapshot.panes[0].content_height = 3;
+        snapshot.panes[0].revision = 1;
+        let lines: Vec<String> = (1..=10).map(|i| format!("line {i:02} text")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        snapshot.panes[0].viewport_top_line = 7;
         let mut ui = WorkspaceUi::new();
-        ui.enter_visual(Some(&snapshot), now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 4)));
-        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(14));
-        // PTY output scrolls the viewport up by two lines: the cursor follows
-        // the same absolute terminal line to local row 2 (not a scrollback
-        // index, and still inside the visible viewport).
-        snapshot.panes[0].viewport_top_line = 12;
-        ui.on_snapshot(&snapshot, now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 2)));
-        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(14));
-        // Scrolling far past the anchored line clamps to the visible top row.
-        snapshot.panes[0].viewport_top_line = 30;
-        ui.on_snapshot(&snapshot, now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(3, 0)));
-        assert_eq!(ui.visual().map(|v| v.anchor_line), Some(30));
-        // Shrinking the pane clamps both row and column into the content box.
-        snapshot.panes[0].content_width = 2;
-        snapshot.panes[0].content_height = 1;
-        ui.on_snapshot(&snapshot, now);
-        assert_eq!(ui.visual().map(|v| v.cursor), Some(CellPos::new(1, 0)));
-        assert_eq!(ui.mode(), WorkspaceMode::Visual);
-    }
-
-    #[test]
-    fn resize_mode_decodes_lowercase_uppercase_shift_and_arrow_keys() {
-        let now = Instant::now();
-        let snapshot = snapshot();
-        let mut ui = WorkspaceUi::new();
-        let cases = [
-            (
-                KeyCode::Char('h'),
-                KeyModifiers::NONE,
-                Direction::Left,
-                true,
-            ),
-            (
-                KeyCode::Char('j'),
-                KeyModifiers::NONE,
-                Direction::Down,
-                true,
-            ),
-            (KeyCode::Char('k'), KeyModifiers::NONE, Direction::Up, true),
-            (
-                KeyCode::Char('l'),
-                KeyModifiers::NONE,
-                Direction::Right,
-                true,
-            ),
-            (
-                KeyCode::Char('H'),
-                KeyModifiers::NONE,
-                Direction::Left,
-                false,
-            ),
-            (
-                KeyCode::Char('H'),
-                KeyModifiers::SHIFT,
-                Direction::Left,
-                false,
-            ),
-            (
-                KeyCode::Char('h'),
-                KeyModifiers::SHIFT,
-                Direction::Left,
-                false,
-            ),
-            (
-                KeyCode::Char('J'),
-                KeyModifiers::NONE,
-                Direction::Down,
-                false,
-            ),
-            (
-                KeyCode::Char('J'),
-                KeyModifiers::SHIFT,
-                Direction::Down,
-                false,
-            ),
-            (
-                KeyCode::Char('K'),
-                KeyModifiers::SHIFT,
-                Direction::Up,
-                false,
-            ),
-            (
-                KeyCode::Char('L'),
-                KeyModifiers::SHIFT,
-                Direction::Right,
-                false,
-            ),
-            (KeyCode::Left, KeyModifiers::NONE, Direction::Left, true),
-            (KeyCode::Right, KeyModifiers::NONE, Direction::Right, true),
-            (KeyCode::Up, KeyModifiers::NONE, Direction::Up, true),
-            (KeyCode::Down, KeyModifiers::NONE, Direction::Down, true),
-            (KeyCode::Left, KeyModifiers::SHIFT, Direction::Left, false),
-            (KeyCode::Right, KeyModifiers::SHIFT, Direction::Right, false),
-            (KeyCode::Up, KeyModifiers::SHIFT, Direction::Up, false),
-            (KeyCode::Down, KeyModifiers::SHIFT, Direction::Down, false),
-        ];
-        ui.enter_resize(now);
-        assert_eq!(ui.mode(), WorkspaceMode::Resize);
-        for (code, modifiers, direction, grow) in cases {
-            let event = KeyEvent::new(code, modifiers);
-            assert_eq!(
-                ui.handle_modal_key(&event, Some(&snapshot), now, 10),
-                WorkspaceOutcome::Action(WorkspaceAction::ResizePane {
-                    target: "$1".to_owned(),
-                    grow,
-                    direction,
-                    amount: PaneSize::Percent(5),
-                }),
-                "{code:?} {modifiers:?}"
-            );
-            assert_eq!(ui.mode(), WorkspaceMode::Resize);
+        let _ = ui.enter_visual(Some(&snapshot), now);
+        ui.apply_history(history_doc("p1", &refs, 12, 3, 7));
+        assert_eq!(ui.visual().map(|v| v.viewport_top_line), Some(7));
+        // k at the top of the viewport scrolls viewport with cursor.
+        for _ in 0..5 {
+            ui.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 3);
         }
-        for close in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q')] {
-            ui.enter_resize(now);
-            assert_eq!(
-                ui.handle_modal_key(&key(close), Some(&snapshot), now, 10),
-                WorkspaceOutcome::None
-            );
-            assert_eq!(ui.mode(), WorkspaceMode::Normal);
-        }
+        let state = ui.visual().expect("visual");
+        assert!(state.viewport_top_line <= state.cursor.line);
+        assert!(state.cursor.line < state.viewport_top_line + 3);
+        // Selection spans across rows for rendering and copy.
+        let span_selection = TextSelection {
+            anchor: TextPos::new(state.cursor.line, 0),
+            endpoint: TextPos::new(state.cursor.line + 1, 3),
+            kind: SelectionType::Character,
+        };
+        let doc = ui.document("p1").expect("doc");
+        let spans = doc.selection_spans(&span_selection);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].start, 0);
+        assert_eq!(spans[0].end, 12);
+        assert_eq!(spans[1].end, 4);
     }
 }

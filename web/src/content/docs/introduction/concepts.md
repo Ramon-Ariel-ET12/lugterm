@@ -1,6 +1,6 @@
 ---
 title: Concepts
-description: Sessions, windows, panes, the background server, the leader key, and how the CLI and TUI stay in sync.
+description: Sessions, windows, panes, the background server, the leader key, and the five public interaction modes.
 ---
 
 Lugterm has a small set of core concepts. Understanding them makes the rest of
@@ -9,7 +9,7 @@ the documentation predictable.
 ## Server and client
 
 A background server owns all live state: sessions, windows, panes, terminals,
-buffers, groups, and hooks. It listens on a Unix domain socket
+scrollback, buffers, groups, and hooks. It listens on a Unix domain socket
 (`$XDG_RUNTIME_DIR/lugterm/lugterm.sock` by default, or the path given with
 `--socket` / `LUGTERM_SOCKET`).
 
@@ -61,9 +61,9 @@ planned but not implemented; see [Layouts](/lugterm/guide/layouts/).
 
 ## The leader key
 
-Inside the attach client, most workspace commands start with the **leader key**.
-The default is <kbd>Alt</kbd>+<kbd>Space</kbd> (`M-space` in configuration).
-It is configurable:
+Inside the attach client, all workspace management starts with the **leader
+key**. The default is <kbd>Alt</kbd>+<kbd>Space</kbd> (`M-space` in
+configuration). It is configurable:
 
 ```kdl
 leader "C-a"
@@ -75,15 +75,32 @@ returns to `NORMAL`; `Esc` or pressing the leader again cancels. Pending leader
 state never expires on a timer. Leader sequences are never forwarded to the
 shell.
 
-## Modes
+## Exactly five public interaction modes
 
-The attach client is modal. Only implemented modes are displayed in the status
-bar: `NORMAL`, `LEADER`, `COMMAND`, `VISUAL`, `COPY`, `RESIZE`, `SESSION
-SELECT`, `WINDOW SELECT`, `PROMPT`, `CONFIRM`, `SEARCH`, `MANAGER`, and `HELP`.
-While a mode owns input, keys and paste never reach a pane.
+The attach client exposes exactly five public keyboard modes:
 
-`SCROLL` is presented as `COPY` (scrollback navigation and line copying), and
-pane selection is presented as `VISUAL`. See
+1. **NORMAL** — ordinary input is forwarded to the active PTY; the leader key
+   starts workspace management.
+2. **LEADER** — waits for a configured workspace shortcut. All pane, window,
+   session, resize, selector, Manager, Help, and command operations live here or
+   in transient prompts opened from here.
+3. **SCROLL** — browses the focused pane's terminal history without changing the
+   PTY process. Scroll position is preserved per pane when leaving and restored
+   on re-entry; new output does not force the viewport back to the bottom.
+4. **VISUAL** — tmux-style terminal text selection over the shared terminal
+   history document, with a visible cursor, vi motions, character/word/line
+   selection, wrapped-line and Unicode handling, and copy to buffer `copy`.
+5. **SEARCH** — terminal scrollback search over the focused pane, with query
+   editing and result navigation phases, live highlighting, n/N navigation, and
+   case-sensitivity, whole-word, and wraparound options.
+
+Prompts, confirmation bars, Session/Window selectors, command input, the
+floating Lugterm Manager, and the Help overlay are **transient UI contexts**
+layered over these five modes. They do not introduce extra public keyboard
+modes. Manager search (workspace entities) is separate from terminal `SEARCH`
+(pane output and scrollback).
+
+`PLUGIN INTERACTION` is not implemented and is never displayed. See
 [Keybindings and modes](/lugterm/guide/keybindings/).
 
 ## CLI and TUI share one application layer
@@ -95,6 +112,8 @@ requests to the same server-side engine. That means:
   Manager, and Window Select overlay immediately.
 - Destructive actions validate the same targets and return the same errors.
 - There is no separate state kept by the CLI that can drift from the server.
+- SCROLL, VISUAL, and SEARCH read the authoritative pane history through the
+  shared protocol and do not replace server state with captured text overlays.
 
 ## Output model
 

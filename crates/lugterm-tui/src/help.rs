@@ -62,11 +62,35 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
         description: description.to_owned(),
     };
     vec![
-        HelpEntry::Section("Workspace shortcuts".to_owned()),
+        HelpEntry::Section("Five modes".to_owned()),
+        row(
+            "NORMAL".to_owned(),
+            "Forward input to the active PTY; Leader opens workspace actions",
+        ),
+        row(
+            "LEADER".to_owned(),
+            "Wait for a workspace shortcut; Esc cancels; no timeout",
+        ),
+        row(
+            "SCROLL".to_owned(),
+            "Browse pane scrollback without touching the PTY",
+        ),
+        row(
+            "VISUAL".to_owned(),
+            "tmux-style text cursor and selection; copy to 'copy' buffer",
+        ),
+        row(
+            "SEARCH".to_owned(),
+            "Terminal scrollback search in query or results phase",
+        ),
+        HelpEntry::Section("Leader shortcuts".to_owned()),
         row(p(PrefixAction::Help), "Show this help"),
         row(p(PrefixAction::Manager), "Open the Lugterm Manager"),
-        row(p(PrefixAction::Command), "Enter command mode"),
-        row(p(PrefixAction::Search), "Search sessions in the manager"),
+        row(p(PrefixAction::Command), "Open transient command prompt"),
+        row(
+            p(PrefixAction::Search),
+            "Search active pane scrollback (terminal SEARCH)",
+        ),
         row(p(PrefixAction::SessionSelect), "Select / manage sessions"),
         row(p(PrefixAction::WindowSelect), "Select / manage windows"),
         row(p(PrefixAction::Detach), "Detach from the session"),
@@ -95,7 +119,7 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
         row(p(PrefixAction::SplitDown), "Split pane down"),
         row(
             format!(
-                "{prefix}  {} {} {} {} / arrows",
+                "{prefix}  {} {} {} {}",
                 keymap.key_for(PrefixAction::FocusLeft),
                 keymap.key_for(PrefixAction::FocusDown),
                 keymap.key_for(PrefixAction::FocusUp),
@@ -111,7 +135,25 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
                 keymap.key_for(PrefixAction::GrowUp),
                 keymap.key_for(PrefixAction::GrowRight)
             ),
-            "Grow active pane left / down / up / right (5%)",
+            "Grow active pane left / down / up / right (repeatable)",
+        ),
+        row(
+            format!(
+                "{prefix}  {} {} {} {}",
+                keymap.key_for(PrefixAction::ShrinkLeft),
+                keymap.key_for(PrefixAction::ShrinkDown),
+                keymap.key_for(PrefixAction::ShrinkUp),
+                keymap.key_for(PrefixAction::ShrinkRight)
+            ),
+            "Shrink active pane from left / bottom / top / right edge (repeatable)",
+        ),
+        row(
+            p(PrefixAction::ResizePane),
+            "Open transient resize prompt (grow/shrink direction amount)",
+        ),
+        row(
+            p(PrefixAction::SwapPane),
+            "Swap active pane with a pane target prompt",
         ),
         row(
             format!(
@@ -125,53 +167,103 @@ pub fn help_entries(leader: &str, keymap: &Keymap) -> Vec<HelpEntry> {
         ),
         row(p(PrefixAction::ClosePane), "Close active pane (confirm)"),
         row(p(PrefixAction::ZoomPane), "Toggle pane zoom"),
+        row(p(PrefixAction::Visual), "Enter VISUAL text selection"),
+        row(p(PrefixAction::Scroll), "Enter SCROLL history browsing"),
+        HelpEntry::Section("SCROLL keys".to_owned()),
         row(
-            p(PrefixAction::ResizePane),
-            "Enter resize mode (repeatable arrow adjustments)",
+            "j/k or ↓/↑".to_owned(),
+            "Scroll one line toward newer/older output",
+        ),
+        row("Ctrl+d / Ctrl+u".to_owned(), "Half-page down / up"),
+        row(
+            "Ctrl+f / Ctrl+b · PgDn/PgUp".to_owned(),
+            "Full-page down / up",
         ),
         row(
-            p(PrefixAction::Visual),
-            "Enter visual mode with visible pane cell cursor",
+            "g / G · Home/End".to_owned(),
+            "Jump to top of history / live bottom",
         ),
-        row(p(PrefixAction::Copy), "Enter copy / scrollback mode"),
-        HelpEntry::Section("Mode keys".to_owned()),
+        row("/ or ?".to_owned(), "Enter SEARCH forward / backward"),
         row(
-            "VISUAL: h j k l / arrows".to_owned(),
-            "Move the visible cursor by cell inside pane content",
-        ),
-        row(
-            "VISUAL: Tab / Shift-Tab".to_owned(),
-            "Cycle the selected pane in layout order / cross at edges",
+            "v".to_owned(),
+            "Transition to VISUAL at this scroll position",
         ),
         row(
-            "VISUAL: Enter / s / m / Esc".to_owned(),
-            "Focus / swap with original / move to window / cancel",
+            "Esc or q".to_owned(),
+            "Leave SCROLL preserving this scroll position",
+        ),
+        HelpEntry::Section("VISUAL keys".to_owned()),
+        row(
+            "h j k l / arrows".to_owned(),
+            "Move cell cursor (wide chars never split)",
         ),
         row(
-            "RESIZE: arrows h j k l".to_owned(),
-            "Grow active pane toward direction by 5%",
+            "0 / $ · w/b/e".to_owned(),
+            "Line start/end · next/previous word/end",
         ),
         row(
-            "RESIZE: Shift+arrows / H J K L".to_owned(),
-            "Shrink active pane from that side by 5%",
+            "Ctrl+f/b / Ctrl+d/u · H/M/L".to_owned(),
+            "Page/half-page · top/middle/bottom visible line",
         ),
-        row("RESIZE: Enter / Esc".to_owned(), "Leave resize mode"),
-        row("COPY: ↑ ↓ / PgUp PgDn".to_owned(), "Scroll captured lines"),
+        row("g / G".to_owned(), "First / last line of history"),
         row(
-            "COPY: Space / y / Enter / Esc".to_owned(),
-            "Select / copy to 'copy' / exit",
+            "f/F char · ; / ,".to_owned(),
+            "Find character forward/back; repeat or reverse",
         ),
+        row("1-9 prefix".to_owned(), "Numeric repeat count for motions"),
         row(
-            "COMMAND: :".to_owned(),
-            "Commands: new-window, next/prev/last-window, move-window-left/right, split, close-pane, move-pane, zoom, resize/shrink, focus, rename-window, move-window, session, detach, help",
-        ),
-        row(
-            "PROMPT: Enter / Esc / Ctrl-U".to_owned(),
-            "Submit / cancel / clear input",
+            "Space / v · V · W · Tab".to_owned(),
+            "Start character selection · line · word · cycle type",
         ),
         row(
-            "CONFIRM: y or Enter  ·  n or Esc".to_owned(),
-            "Confirm / cancel action",
+            "y or Enter".to_owned(),
+            "Copy selection to server buffer 'copy' and exit",
+        ),
+        row("c".to_owned(), "Clear selection without leaving VISUAL"),
+        row(
+            "/ or ?".to_owned(),
+            "Search while preserving selection and viewport",
+        ),
+        row(
+            "Esc".to_owned(),
+            "Clear selection, or exit VISUAL when no selection",
+        ),
+        HelpEntry::Section("SEARCH keys".to_owned()),
+        row(
+            "Query: chars Backspace/Delete ←/→".to_owned(),
+            "Edit query; live highlights update",
+        ),
+        row(
+            "Query: Enter / Esc".to_owned(),
+            "Confirm to results / cancel to previous mode",
+        ),
+        row(
+            "Results: n / N".to_owned(),
+            "Next / previous match in search direction",
+        ),
+        row(
+            "Results: c · w · r".to_owned(),
+            "Toggle case sensitivity · whole word · wraparound",
+        ),
+        row(
+            "Results: j/k PgUp/PgDn Ctrl+d/u/f/b g/G".to_owned(),
+            "Keep search active and scroll history",
+        ),
+        row(
+            "Results: / or ?".to_owned(),
+            "Start a new forward/backward query",
+        ),
+        row(
+            "Results: Esc".to_owned(),
+            "Return to previous mode preserving current view",
+        ),
+        row(
+            "COMMAND prompt: :".to_owned(),
+            "Commands: new-window, next/prev/last-window, move-window-left/right, split, close-pane, move-pane, swap, zoom, resize/shrink, focus, rename-window, move-window, session, search, search-backward, manager-search, reload, detach, help",
+        ),
+        row(
+            "Prompt/confirm".to_owned(),
+            "Enter submit · Esc cancel · y/n confirm · Ctrl-U clear",
         ),
         HelpEntry::Section("Lugterm Manager".to_owned()),
         row("Tab / Shift-Tab / ← →".to_owned(), "Switch section"),
@@ -330,7 +422,7 @@ mod tests {
                 .iter()
                 .filter(|entry| matches!(entry, HelpEntry::Section(_)))
                 .count(),
-            3
+            6
         );
     }
 
@@ -372,9 +464,22 @@ mod tests {
             );
         }
         assert!(all_keys.contains("Close active pane (confirm)"));
-        assert!(all_keys.contains("VISUAL: Enter / s / m / Esc"));
-        assert!(all_keys.contains("RESIZE: Shift+arrows / H J K L"));
+        assert!(all_keys.contains("SCROLL keys"));
+        assert!(all_keys.contains("VISUAL keys"));
+        assert!(all_keys.contains("SEARCH keys"));
+        assert!(all_keys.contains("Shrink active pane"));
         assert!(all_keys.contains("move-window-left/right"));
+        for action in [
+            PrefixAction::Scroll,
+            PrefixAction::ShrinkLeft,
+            PrefixAction::ShrinkDown,
+            PrefixAction::ShrinkUp,
+            PrefixAction::ShrinkRight,
+            PrefixAction::Search,
+        ] {
+            let key = keymap.key_for(action);
+            assert!(all_keys.contains(&key.to_string()), "missing {action:?}");
+        }
     }
 
     #[test]

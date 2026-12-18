@@ -650,11 +650,10 @@ fn manager_search_selection_and_resize_are_reliable() {
 
     pty.write_delayed(b"/pro", Duration::from_millis(25));
     assert!(
-        pty.wait_screen("SEARCH", Duration::from_secs(10)),
-        "search mode missing: {}",
+        pty.wait_screen("Search: pro", Duration::from_secs(10)),
+        "search input missing: {}",
         pty.current_screen()
     );
-    assert!(pty.wait_screen("Search: pro", Duration::from_secs(10)));
     // Enter applies the filter; second Enter switches to the filtered session.
     pty.write(b"\r");
     assert!(pty.wait_screen("MANAGER", Duration::from_secs(10)));
@@ -701,7 +700,7 @@ fn manager_search_selection_and_resize_are_reliable() {
     );
     pty.tap(b"\x1b", Duration::from_millis(60));
     assert!(
-        pty.wait_screen_absent("SEARCH", Duration::from_secs(10)),
+        pty.wait_screen_absent("Search: zzzzzz", Duration::from_secs(10)),
         "first escape did not leave search mode: {}",
         pty.current_screen()
     );
@@ -745,7 +744,7 @@ fn manager_search_selection_and_resize_are_reliable() {
     thread::sleep(Duration::from_millis(150));
     pty.tap(b"\x1b", Duration::from_millis(60));
     assert!(
-        pty.wait_screen_absent("SEARCH", Duration::from_secs(10)),
+        pty.wait_screen_absent("Search: pro", Duration::from_secs(10)),
         "first escape did not leave search after resize: {}",
         pty.current_screen()
     );
@@ -777,7 +776,7 @@ fn manager_actions_sync_external_changes_and_handle_failures() {
 
     // Create a session through the manager prompt.
     pty.write(b"n");
-    assert!(pty.wait_screen("PROMPT", Duration::from_secs(10)));
+    assert!(pty.wait_screen("New session name", Duration::from_secs(10)));
     pty.write(b"managed\r");
     assert!(
         env.wait_until(10000, || env.session_exists("managed")),
@@ -828,7 +827,7 @@ fn manager_actions_sync_external_changes_and_handle_failures() {
     // Rename failure shows feedback and keeps manager stable.
     pty.tap(b"r", Duration::from_millis(80));
     assert!(
-        pty.wait_screen("PROMPT", Duration::from_secs(10)),
+        pty.wait_screen("Rename session", Duration::from_secs(10)),
         "rename prompt missing: {}",
         pty.current_screen()
     );
@@ -844,10 +843,10 @@ fn manager_actions_sync_external_changes_and_handle_failures() {
 
     // Stale confirm target: external delete while confirmation is open.
     pty.write(b"x");
-    assert!(pty.wait_screen("CONFIRM", Duration::from_secs(10)));
+    assert!(pty.wait_screen("Close session 'managed'", Duration::from_secs(10)));
     let close = env.run(&["session", "close", "managed", "--yes"]);
     assert_success(&close, "external close while confirm open");
-    assert!(pty.wait_screen("CONFIRM", Duration::from_secs(10)));
+    assert!(pty.wait_screen("LUGTERM MANAGER", Duration::from_secs(10)));
     pty.write(b"y");
     assert!(
         pty.wait_screen("not found", Duration::from_secs(10)),
@@ -862,7 +861,7 @@ fn manager_actions_sync_external_changes_and_handle_failures() {
     assert!(pty.wait_screen("[Windows]", Duration::from_secs(10)));
     pty.tap(b"n", Duration::from_millis(60));
     assert!(
-        pty.wait_screen("PROMPT", Duration::from_secs(10)),
+        pty.wait_screen("New window name", Duration::from_secs(10)),
         "window prompt missing: {}",
         pty.current_screen()
     );
@@ -895,7 +894,7 @@ fn manager_actions_sync_external_changes_and_handle_failures() {
     // Rename selected window using prompt clear.
     pty.tap(b"r", Duration::from_millis(80));
     assert!(
-        pty.wait_screen("PROMPT", Duration::from_secs(10)),
+        pty.wait_screen("Rename window", Duration::from_secs(10)),
         "rename prompt missing: {}",
         pty.current_screen()
     );
@@ -969,12 +968,12 @@ fn manager_actions_sync_external_changes_and_handle_failures() {
         "manager zoom failed"
     );
     pty.write(b"x");
-    assert!(pty.wait_screen("CONFIRM", Duration::from_secs(10)));
+    assert!(pty.wait_screen("Close pane", Duration::from_secs(10)));
     pty.write(b"n");
     assert!(pty.wait_screen("MANAGER", Duration::from_secs(10)));
     assert_eq!(session_panes(&env, &target).len(), 2);
     pty.write(b"x");
-    assert!(pty.wait_screen("CONFIRM", Duration::from_secs(10)));
+    assert!(pty.wait_screen("Close pane", Duration::from_secs(10)));
     pty.write(b"y");
     assert!(
         env.wait_until(10000, || session_panes(&env, &target).len() <= 1),
@@ -1059,7 +1058,7 @@ fn manager_handles_server_shutdown_and_repeated_open_close_without_leaks() {
     assert!(pty.wait_screen("LUGTERM MANAGER", Duration::from_secs(10)));
     pty.write(b"/");
     pty.write_delayed(b"dev", Duration::from_millis(20));
-    assert!(pty.wait_screen("SEARCH", Duration::from_secs(10)));
+    assert!(pty.wait_screen("Search: dev", Duration::from_secs(10)));
     let stop = env.run(&["server", "stop", "--yes"]);
     assert_success(&stop, "server stop while manager open");
     assert!(
@@ -1269,7 +1268,6 @@ fn long_and_unicode_names_fit_small_terminals() {
     assert!(pty.wait_screen("développement-界-123", Duration::from_secs(10)));
     pty.write(b"/");
     pty.write_delayed("界".as_bytes(), Duration::from_millis(30));
-    assert!(pty.wait_screen("SEARCH", Duration::from_secs(10)));
     assert!(pty.wait_screen("Search: 界", Duration::from_secs(10)));
     let before_compact = pty.output_bytes().len();
     pty.resize(30, 8);
@@ -1300,7 +1298,7 @@ fn long_and_unicode_names_fit_small_terminals() {
     );
     pty.tap(b"\x1b", Duration::from_millis(60));
     assert!(
-        pty.wait_screen_absent("SEARCH", Duration::from_secs(10)),
+        pty.wait_screen_absent("Search: 界", Duration::from_secs(10)),
         "first escape did not leave unicode search: {}",
         pty.current_screen()
     );
@@ -1333,12 +1331,12 @@ fn help_overlay_lists_shortcuts_and_owns_focus() {
     );
     let screen = pty.current_screen();
     assert!(screen.contains("Prefix: Alt+Space"), "{screen}");
-    assert!(screen.contains("Workspace shortcuts"), "{screen}");
+    assert!(screen.contains("Five modes"), "{screen}");
     assert!(screen.contains("Show this help"), "{screen}");
     assert!(screen.contains("Open the Lugterm Manager"), "{screen}");
     assert!(
-        screen.lines().last().unwrap_or_default().contains("HELP"),
-        "status mode did not show HELP: {screen}"
+        screen.lines().last().unwrap_or_default().contains("NORMAL"),
+        "overlay should keep NORMAL status mode: {screen}"
     );
 
     // Help owns the keyboard: text typed while open is not forwarded to the shell.
@@ -1826,7 +1824,7 @@ fn default_theme_preserves_terminal_background_and_explicit_theme_paints() {
 }
 
 #[test]
-fn keyboard_modes_visual_resize_command_copy_and_search() {
+fn five_mode_keyboard_workflows_and_leader_resize() {
     let env = TestEnv::new("tui-modes");
     create_shell_session(&env, "dev");
     assert_success(
@@ -1837,69 +1835,14 @@ fn keyboard_modes_visual_resize_command_copy_and_search() {
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
     assert_eq!(active_pane_id(&env, "dev"), "p2");
 
-    // VISUAL mode: highlight, navigate, focus selected pane.
-    pty.write(b"\x1b v");
-    assert!(
-        pty.wait_screen("VISUAL", Duration::from_secs(10)),
-        "visual mode not shown: {}",
-        pty.current_screen()
-    );
-    let screen = pty.current_screen();
-    assert!(
-        screen.lines().last().unwrap_or_default().contains("VISUAL"),
-        "{screen}"
-    );
-    assert!(screen.contains("VISUAL:"), "{screen}");
-    pty.write(b"\t");
-    pty.write(b"\r");
-    assert!(
-        env.wait_until(10000, || active_pane_id(&env, "dev") == "p1"),
-        "visual selection did not focus p1: {}",
-        active_pane_id(&env, "dev")
-    );
-    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
-    assert!(
-        pty.wait_screen("● 1 ·", Duration::from_secs(10)),
-        "focused pane indicator did not update: {}",
-        pty.current_screen()
-    );
-
-    // VISUAL swap swaps p1 and p2.
-    pty.write(b"\x1b v");
-    assert!(pty.wait_screen("VISUAL", Duration::from_secs(10)));
-    pty.write(b"\t");
-    thread::sleep(Duration::from_millis(80));
-    pty.write(b"s");
-    assert!(
-        env.wait_until(10000, || {
-            let panes = session_panes(&env, "dev");
-            panes.len() == 2 && panes[0]["id"] == "p2"
-        }),
-        "visual swap did not reorder panes: {:?} screen:\n{}",
-        session_panes(&env, "dev"),
-        pty.current_screen()
-    );
-    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
-    pty.write(b"\x1b v");
-    assert!(pty.wait_screen("VISUAL", Duration::from_secs(10)));
-    pty.write(b"\x1b");
-    assert!(pty.wait_screen_absent("VISUAL", Duration::from_secs(10)));
-    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
-
-    // RESIZE mode grows and shrinks the active pane.
+    // Repeatable Leader grow/shrink actions replace the old RESIZE mode.
     let active = active_pane_id(&env, "dev");
     let width_before = session_panes(&env, "dev")
         .iter()
         .find(|pane| pane["id"] == active.as_str())
         .and_then(|pane| pane["width"].as_u64())
         .unwrap_or(0);
-    pty.write(b"\x1b r");
-    assert!(
-        pty.wait_screen("RESIZE", Duration::from_secs(10)),
-        "resize mode not shown: {}",
-        pty.current_screen()
-    );
-    pty.write(b"h");
+    pty.write(b"\x1b H");
     assert!(
         env.wait_until(10000, || {
             session_panes(&env, "dev")
@@ -1908,7 +1851,7 @@ fn keyboard_modes_visual_resize_command_copy_and_search() {
                 .and_then(|pane| pane["width"].as_u64())
                 .is_some_and(|width| width > width_before)
         }),
-        "resize grow failed: before={width_before} after={:?}",
+        "leader grow failed: before={width_before} after={:?}",
         session_panes(&env, "dev")
     );
     let width_grown = session_panes(&env, "dev")
@@ -1916,7 +1859,7 @@ fn keyboard_modes_visual_resize_command_copy_and_search() {
         .find(|pane| pane["id"] == active.as_str())
         .and_then(|pane| pane["width"].as_u64())
         .unwrap_or(0);
-    pty.write(b"H");
+    pty.write(b"\x1b {");
     assert!(
         env.wait_until(10000, || {
             session_panes(&env, "dev")
@@ -1925,66 +1868,144 @@ fn keyboard_modes_visual_resize_command_copy_and_search() {
                 .and_then(|pane| pane["width"].as_u64())
                 .is_some_and(|width| width < width_grown)
         }),
-        "resize shrink failed: grown={width_grown} after={:?}",
+        "leader shrink failed: grown={width_grown} after={:?}",
         session_panes(&env, "dev")
     );
-    pty.write(b"\x1b");
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
 
-    // COMMAND mode executes and reports parse errors without leaving mode.
+    // Command input is transient: the public status mode stays NORMAL.
     pty.write(b"\x1b :");
-    assert!(
-        pty.wait_screen("COMMAND", Duration::from_secs(10)),
-        "command mode not shown: {}",
-        pty.current_screen()
-    );
+    assert!(pty.wait_screen(":", Duration::from_secs(10)));
     pty.write(b"split down\r");
     assert!(
         env.wait_until(10000, || session_panes(&env, "dev").len() == 3),
         "command split failed: {:?}",
         session_panes(&env, "dev")
     );
-    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
     pty.write(b"\x1b :");
-    assert!(pty.wait_screen("COMMAND", Duration::from_secs(10)));
     pty.write(b"bogus\r");
     assert!(
         pty.wait_screen("unknown command", Duration::from_secs(10)),
         "command error missing: {}",
         pty.current_screen()
     );
-    assert!(pty.wait_screen("COMMAND", Duration::from_secs(10)));
+    assert!(
+        pty.current_screen()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .contains("NORMAL")
+    );
     pty.write(b"\x1b");
-    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(pty.wait_screen_absent("unknown command", Duration::from_secs(10)));
 
-    // COPY mode captures scrollback, selects lines, and writes a buffer.
+    // Generate scrollback and exercise SCROLL -> SEARCH -> SCROLL -> NORMAL.
     let active_id = active_pane_id(&env, "dev");
     let active = format!("%{}", active_id.trim_start_matches('p'));
-    let sent = env.run(&["pane", "send", "-t", &active, "seq 1 25", "--enter"]);
+    let sent = env.run(&["pane", "send", "-t", &active, "seq 1 45", "--enter"]);
     assert_success(&sent, "generate scrollback lines");
-    env.wait_capture(&active, "25");
+    env.wait_capture(&active, "45");
     pty.write(b"\x1b [");
     assert!(
-        pty.wait_screen("COPY", Duration::from_secs(10)),
-        "copy mode not shown: {}",
+        pty.wait_screen("SCROLL", Duration::from_secs(10)),
+        "scroll mode not shown: {}",
         pty.current_screen()
     );
+    assert!(pty.wait_screen("j/k line", Duration::from_secs(10)));
+    pty.write(b"g");
+    thread::sleep(Duration::from_millis(80));
+    // New PTY output while browsing must not jump back to the bottom.
+    let sent = env.run(&[
+        "pane",
+        "send",
+        "-t",
+        &active,
+        "printf 'NEW-BOTTOM-LINE\\n'",
+        "--enter",
+    ]);
+    assert_success(&sent, "new output while scrolled");
+    env.wait_capture(&active, "NEW-BOTTOM-LINE");
+    let screen = pty.current_screen();
     assert!(
-        pty.wait_screen("Line ", Duration::from_secs(10)),
-        "copy content did not load: {}",
+        !screen.contains("NEW-BOTTOM-LINE"),
+        "new output forced viewport to live bottom: {screen}"
+    );
+    pty.write(b"/");
+    assert!(
+        pty.wait_screen("SEARCH", Duration::from_secs(10)),
+        "search mode not shown: {}",
         pty.current_screen()
     );
-    assert!(pty.wait_screen("25", Duration::from_secs(10)));
-    pty.write(b" ");
-    pty.write(b"\x1b[5~");
+    pty.write(b"NEW-BOTTOM-LINE");
+    assert!(pty.wait_screen("/NEW-BOTTOM-LINE", Duration::from_secs(10)));
+    pty.write(b"\r");
+    assert!(
+        pty.wait_screen("SEARCH: /NEW-BOTTOM-LINE", Duration::from_secs(10)),
+        "search results missing: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("NEW-BOTTOM-LINE", Duration::from_secs(10)));
+    pty.write(b"n");
+    pty.write(b"\x1b");
+    assert!(
+        pty.wait_screen("SCROLL", Duration::from_secs(10)),
+        "search did not return to scroll: {}",
+        pty.current_screen()
+    );
+    pty.write(b"\x1b");
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    assert!(
+        pty.wait_screen("Scroll position preserved", Duration::from_secs(10)),
+        "scroll position preservation feedback missing: {}",
+        pty.current_screen()
+    );
+
+    // Return the pane to live bottom, then enter VISUAL and copy real content.
+    pty.write(b"\x1b [");
+    assert!(pty.wait_screen("SCROLL", Duration::from_secs(10)));
+    assert!(pty.wait_screen("j/k line", Duration::from_secs(10)));
+    pty.write(b"G");
+    assert!(
+        pty.wait_screen("0 up", Duration::from_secs(10)),
+        "G did not reach live bottom: {}",
+        pty.current_screen()
+    );
+    pty.tap(b"\x1b", Duration::from_millis(60));
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    let sent = env.run(&[
+        "pane",
+        "send",
+        "-t",
+        &active,
+        "printf 'xCOPYx\\n'",
+        "--enter",
+    ]);
+    assert_success(&sent, "visual content");
+    env.wait_capture(&active, "xCOPYx");
+    assert!(
+        pty.wait_screen("xCOPYx", Duration::from_secs(10)),
+        "xCOPYx not visible after live-bottom reset: {}",
+        pty.current_screen()
+    );
+    pty.write(b"\x1b v");
+    assert!(
+        pty.wait_screen("VISUAL", Duration::from_secs(10)),
+        "visual mode not shown: {}",
+        pty.current_screen()
+    );
+    assert!(pty.wait_screen("no selection", Duration::from_secs(10)));
+    pty.write(b"k");
+    pty.write(b"0");
+    pty.write(b"V");
     pty.write(b"y");
     assert!(
         env.wait_until(10000, || {
             let buffer = env.run(&["buffer", "show", "copy"]);
-            buffer.status.success() && stdout(&buffer).contains("25")
+            buffer.status.success() && stdout(&buffer).contains("xCOPYx")
         }),
-        "copy buffer missing scrollback: {}",
-        stderr(&env.run(&["buffer", "show", "copy"]))
+        "visual copy buffer missing: {} screen:\n{}",
+        stderr(&env.run(&["buffer", "show", "copy"])),
+        pty.current_screen()
     );
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
     assert!(
@@ -1993,28 +2014,21 @@ fn keyboard_modes_visual_resize_command_copy_and_search() {
         pty.current_screen()
     );
 
-    // Search shortcut opens the manager directly in SEARCH mode.
+    // LEADER / opens terminal SEARCH (not the manager).
     pty.write(b"\x1b /");
     assert!(
         pty.wait_screen("SEARCH", Duration::from_secs(10)),
         "search mode not shown: {}",
         pty.current_screen()
     );
-    assert!(pty.wait_screen("Search:", Duration::from_secs(10)));
-    pty.write(b"dev");
-    assert!(pty.wait_screen("Search: dev", Duration::from_secs(10)));
-    pty.tap(b"\x1b", Duration::from_millis(60));
-    assert!(
-        pty.wait_screen_absent("SEARCH", Duration::from_secs(10)),
-        "first escape did not leave manager search: {}",
-        pty.current_screen()
-    );
-    pty.tap(b"\x1b", Duration::from_millis(60));
-    assert!(
-        pty.wait_screen("NORMAL", Duration::from_secs(10)),
-        "manager did not close after search: {}",
-        pty.current_screen()
-    );
+    assert!(pty.wait_screen_absent("LUGTERM MANAGER", Duration::from_secs(10)));
+    pty.write(b"xCOPYx");
+    assert!(pty.wait_screen("/xCOPYx", Duration::from_secs(10)));
+    pty.write(b"\r");
+    assert!(pty.wait_screen("SEARCH: /xCOPYx", Duration::from_secs(10)));
+    assert!(pty.wait_screen("1/", Duration::from_secs(10)));
+    pty.write(b"\x1b");
+    assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
     assert!(!pty.output_string().contains("panicked"));
 
     pty.write(b"\x1b d");
@@ -2040,7 +2054,7 @@ fn window_and_session_selectors_support_keyboard_management() {
         pty.current_screen()
     );
     pty.write(b"n");
-    assert!(pty.wait_screen("PROMPT", Duration::from_secs(10)));
+    assert!(pty.wait_screen("New window name", Duration::from_secs(10)));
     pty.write(b"extra\r");
     assert!(
         env.wait_until(10000, || {
@@ -2139,7 +2153,7 @@ fn window_and_session_selectors_support_keyboard_management() {
     pty.write(b"\x1b s");
     assert!(pty.wait_screen("SESSION SELECT", Duration::from_secs(10)));
     pty.write(b"n");
-    assert!(pty.wait_screen("PROMPT", Duration::from_secs(10)));
+    assert!(pty.wait_screen("New session name", Duration::from_secs(10)));
     pty.write(b"fresh\r");
     assert!(env.wait_until(10000, || env.session_exists("fresh")));
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
@@ -2166,7 +2180,7 @@ fn window_and_session_selectors_support_keyboard_management() {
     pty.write(b"\x1b[B");
     pty.write(b"x");
     assert!(
-        pty.wait_screen("CONFIRM", Duration::from_secs(10)),
+        pty.wait_screen("(y/n)", Duration::from_secs(10)),
         "confirmation not shown: {}",
         pty.current_screen()
     );
@@ -2313,17 +2327,13 @@ fn seeded_mode_and_window_switching_stress() {
     // Random keys that legitimately reached NORMAL mode may have left shell
     // line-editor state behind. Cancel/clear it through the CLI, then verify the
     // pane still accepts input and its terminal model is responsive.
-    let clear_input = env.run_input(&["pane", "send", "-t", "dev", "--stdin"], "\x03\x15");
-    assert_success(&clear_input, "clear shell line state");
-    let marker = env.run(&[
-        "pane",
-        "send",
-        "-t",
-        "dev",
-        "clear; echo stress-finished",
-        "--enter",
-    ]);
-    assert_success(&marker, "run stress marker");
+    // Send the line reset and marker command in one ordered PTY write so a
+    // loaded shell cannot race the two requests.
+    let marker = env.run_input(
+        &["pane", "send", "-t", "dev", "--stdin"],
+        "\x03\x15clear; echo stress-finished\n",
+    );
+    assert_success(&marker, "clear shell state and run stress marker");
     env.wait_capture("dev", "stress-finished");
     pty.write(b"\x1b d");
     assert!(

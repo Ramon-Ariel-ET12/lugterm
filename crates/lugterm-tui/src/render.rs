@@ -11,14 +11,13 @@ use lugterm_protocol::{ActivityState, PaneView, Snapshot, WindowSummary};
 use crate::ansi::parse_ansi_line;
 use crate::canvas::{Canvas, center_offset, fit_text, text_width};
 pub use crate::geometry::status_visible;
-use crate::geometry::{
-    CellPos, ScreenLayout, pane_card_rect, pane_content_rect, visual_cursor_screen,
-};
+use crate::geometry::{ScreenLayout, pane_card_rect, pane_content_rect};
 use crate::help::{HelpEntry, HelpOverlay, format_leader, help_entries};
 use crate::keymap::Keymap;
 use crate::manager::{InteractionMode, Manager, ManagerSection, NoticeKind};
+use crate::text::{PaneDocument, RowSpan, SelectionType};
 use crate::theme::{ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, ColorMode, Style, Theme, UiColor};
-use crate::workspace::{CopyState, FlashMessage, SelectorKind, WorkspaceMode, WorkspaceUi};
+use crate::workspace::{FlashMessage, SearchPhase, SelectorKind, WorkspaceMode, WorkspaceUi};
 
 /// A fully composed frame ready to render.
 #[derive(Debug, Clone)]
@@ -57,29 +56,19 @@ pub fn manager_panel(cols: u16, rows: u16, ui: &UiConfig) -> (Rect, bool) {
     (Rect::new(x, y, width, height), false)
 }
 
-/// Maps overlay/workspace state to the effective status-bar mode.
+/// Maps workspace state to the five public status-bar interaction modes.
+/// Overlays (Manager/Help/prompts/selectors) do not introduce public modes.
 pub fn effective_mode(
-    help: &HelpOverlay,
-    manager: &Manager,
+    _help: &HelpOverlay,
+    _manager: &Manager,
     workspace: &WorkspaceUi,
 ) -> InteractionMode {
-    if help.is_open() {
-        return InteractionMode::Help;
-    }
-    if manager.is_open() {
-        return manager.mode();
-    }
     match workspace.mode() {
         WorkspaceMode::Normal => InteractionMode::Normal,
         WorkspaceMode::Leader => InteractionMode::Leader,
-        WorkspaceMode::Command => InteractionMode::Command,
+        WorkspaceMode::Scroll => InteractionMode::Scroll,
         WorkspaceMode::Visual => InteractionMode::Visual,
-        WorkspaceMode::Copy => InteractionMode::Copy,
-        WorkspaceMode::Resize => InteractionMode::Resize,
-        WorkspaceMode::SessionSelect => InteractionMode::SessionSelect,
-        WorkspaceMode::WindowSelect => InteractionMode::WindowSelect,
-        WorkspaceMode::Prompt => InteractionMode::Prompt,
-        WorkspaceMode::Confirm => InteractionMode::Confirm,
+        WorkspaceMode::Search => InteractionMode::Search,
     }
 }
 
@@ -140,9 +129,9 @@ pub fn build_frame_with_state(
     let show_status = layout.status_visible;
     let content_offset_y = layout.content_offset_y;
     let content_rows = layout.content_rows;
-    let visual_selected = workspace.visual().map(|visual| visual.selected.as_str());
+    let _ = (help, manager);
 
-    draw_workspace(&mut canvas, snapshot, ui, &theme, layout, visual_selected);
+    draw_workspace(&mut canvas, snapshot, workspace, ui, &theme, layout);
 
     let mut cursor = None;
     let mut input_bar_visible = false;
@@ -160,19 +149,8 @@ pub fn build_frame_with_state(
             content_offset_y,
             &mut cursor,
         );
-    } else if mode != InteractionMode::Manager {
-        if let Some(copy) = workspace.copy() {
-            draw_copy_overlay(
-                &mut canvas,
-                copy,
-                ui,
-                &theme,
-                cols,
-                rows,
-                content_rows,
-                content_offset_y,
-            );
-        } else if let Some(selector) = workspace.selector() {
+    } else {
+        if let Some(selector) = workspace.selector() {
             draw_selector_overlay(
                 &mut canvas,
                 snapshot,
@@ -186,9 +164,13 @@ pub fn build_frame_with_state(
                 content_offset_y,
             );
         }
+        let search_query = workspace
+            .search()
+            .is_some_and(|search| search.phase == SearchPhase::Query);
         if workspace.prompt().is_some()
             || workspace.confirm().is_some()
             || workspace.command().is_some()
+            || search_query
         {
             input_bar_visible = draw_input_bar(
                 &mut canvas,
@@ -201,11 +183,11 @@ pub fn build_frame_with_state(
                 &mut cursor,
             );
         }
-        if visual_selected.is_none()
-            && !workspace.has_modal()
+        if !workspace.has_modal()
             && mode == InteractionMode::Normal
             && let Some(active) = snapshot.panes.iter().find(|pane| pane.active)
             && active.cursor_visible
+            && workspace.scrolled_top(&active.id).is_none()
         {
             cursor = pane_cursor(active, content_offset_y, cols, content_rows);
         }
@@ -239,17 +221,14 @@ pub fn build_frame_with_state(
         }
         if !help.is_open()
             && !manager.is_open()
-            && mode == InteractionMode::Visual
-            && let Some(visual) = workspace.visual()
+            && let Some(position) = active_text_cursor(workspace, snapshot, layout)
         {
-            if let Some(pane) = snapshot
-                .panes
-                .iter()
-                .find(|pane| pane.id == visual.selected)
+            cursor = Some(position);
+            if let Some((pane_id, text_pos)) = active_text_position(workspace)
+                && let Some(doc) = workspace.document(pane_id)
             {
-                cursor = draw_visual_cursor(&mut canvas, pane, layout, visual.cursor, &theme);
-            } else {
-                cursor = None;
+                let ch = doc.cell_at(text_pos).map_or(' ', |cell| cell.ch);
+                canvas.set_cell(position.0, position.1, ch, text_cursor_style(&theme));
             }
         }
     }
@@ -282,36 +261,84 @@ fn pane_display(snapshot: &Snapshot, id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
-fn persistent_mode_hint(snapshot: &Snapshot, workspace: &WorkspaceUi) -> Option<String> {
-    if let Some(visual) = workspace.visual() {
-        let original = pane_display(snapshot, &visual.original);
-        let selected = pane_display(snapshot, &visual.selected);
-        return Some(if visual.original == visual.selected {
-            format!(
-                "VISUAL: {selected} · hjkl/arrows cell · Tab pane · s swap · Enter focus · m move · Esc cancel"
-            )
-        } else {
-            format!(
-                "VISUAL: {original} ↔ {selected} · hjkl/arrows · Tab pane · s swap · Enter · m move · Esc cancel"
-            )
-        });
+fn selection_label(kind: SelectionType) -> &'static str {
+    match kind {
+        SelectionType::Character => "char",
+        SelectionType::Word => "word",
+        SelectionType::Line => "line",
     }
-    if workspace.resizing() {
-        let active = snapshot
-            .active_pane
-            .as_deref()
-            .or_else(|| {
-                snapshot
-                    .panes
-                    .iter()
-                    .find(|pane| pane.active)
-                    .map(|pane| pane.id.as_str())
-            })
-            .map(|id| pane_display(snapshot, id))
-            .unwrap_or_else(|| "active pane".to_owned());
+}
+
+fn persistent_mode_hint(snapshot: &Snapshot, workspace: &WorkspaceUi) -> Option<String> {
+    if let Some(search) = workspace.search() {
+        if search.phase == SearchPhase::Query {
+            return None;
+        }
+        let query = search.input.value();
+        let count = search.matches.len();
+        let active = search
+            .active_match
+            .map_or_else(|| "0".to_owned(), |idx| (idx + 1).to_string());
+        let mut flags = String::new();
+        if search.options.case_sensitive {
+            flags.push('c');
+        }
+        if search.options.whole_word {
+            flags.push('w');
+        }
+        if search.options.wrap {
+            flags.push('r');
+        }
+        let flags = if flags.is_empty() {
+            "-".to_owned()
+        } else {
+            flags
+        };
         return Some(format!(
-            "RESIZE: {active} · h/j/k/l or arrows grow toward direction · H/J/K/L shrink · Esc/Enter done"
+            "SEARCH: /{query} [{flags}] · {active}/{count} · n/N match · c case · w word · r wrap · j/k scroll · / new · Esc"
         ));
+    }
+    if let Some(visual) = workspace.visual() {
+        let title = pane_display(snapshot, &visual.target);
+        if visual.loading {
+            return Some(format!(
+                "VISUAL: {title} · loading scrollback… · Esc cancel"
+            ));
+        }
+        let selection = visual.selection.map_or_else(
+            || "no selection".to_owned(),
+            |selection| format!("{} selection", selection_label(selection.kind)),
+        );
+        return Some(format!(
+            "VISUAL: {title} · L{} C{} · {selection} · v/Space select · V line · W word · y copy · / search · Esc",
+            visual.cursor.line, visual.cursor.column
+        ));
+    }
+    if let Some(scroll) = workspace.scroll() {
+        let title = pane_display(snapshot, &scroll.target);
+        if scroll.loading {
+            return Some(format!(
+                "SCROLL: {title} · loading scrollback… · Esc cancel"
+            ));
+        }
+        return Some(format!(
+            "SCROLL: {title} · {} up · j/k line · Ctrl+d/u half · Ctrl+f/b page · g/G ends · / search · v visual · Esc",
+            scroll.offset_from_bottom
+        ));
+    }
+    if let Some(active) = snapshot.panes.iter().find(|pane| pane.active)
+        && let Some(top) = workspace.scrolled_top(&active.id)
+        && let Some(doc) = workspace.document(&active.id)
+    {
+        let height = active.content_height.max(1);
+        let max = doc.max_top_line(height);
+        if top < max {
+            return Some(format!(
+                "SCROLLED: {} · {} lines up · Leader [ re-enter · Esc in Scroll preserves position",
+                pane_display(snapshot, &active.id),
+                max.saturating_sub(top)
+            ));
+        }
     }
     None
 }
@@ -591,184 +618,6 @@ fn draw_help(
             }
         } else {
             canvas.draw_fitted(x, footer_row, metrics.inner_w, hint, hint_style);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_copy_overlay(
-    canvas: &mut Canvas,
-    copy: &CopyState,
-    ui: &UiConfig,
-    theme: &Theme,
-    cols: u16,
-    rows: u16,
-    _content_rows: u16,
-    _content_offset_y: u16,
-) {
-    let metrics = overlay_metrics(cols, rows, ui);
-    let panel = metrics.panel;
-    if panel.width == 0 || panel.height == 0 {
-        return;
-    }
-    if ui.manager.backdrop {
-        canvas.dim_outside(panel.x, panel.y, panel.width, panel.height);
-    }
-    let panel_style = Style::new(theme.panel_fg, theme.panel_bg);
-    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, panel_style);
-    let _ = draw_manager_border(canvas, panel, ui.manager.border, theme);
-    if metrics.inner_w == 0 || metrics.inner_h == 0 {
-        return;
-    }
-    let x = metrics.inner_x;
-    let width = metrics.inner_w;
-    let title = if copy.title.is_empty() {
-        ui.modes.copy.clone()
-    } else {
-        format!("{} · {}", ui.modes.copy, copy.title)
-    };
-    let title_style = Style::new(theme.panel_fg, theme.panel_bg).bold();
-    let used = canvas.draw_fitted(x, metrics.inner_y, width, &title, title_style);
-    let esc = "ESC";
-    let esc_w = text_width(esc) as u16;
-    if width > used + esc_w + 1 {
-        canvas.draw_fitted(
-            x.saturating_add(width.saturating_sub(esc_w)),
-            metrics.inner_y,
-            esc_w,
-            esc,
-            Style::new(theme.muted, theme.panel_bg),
-        );
-    }
-    let mut row = metrics.inner_y.saturating_add(1);
-    let total = copy.lines.len().max(1);
-    let cursor = copy.cursor.min(total - 1);
-    if metrics.show_subtitle {
-        let subtitle = if copy.loading {
-            "Loading scrollback…".to_owned()
-        } else {
-            let range = copy.anchor.map(|anchor| {
-                let anchor = anchor.min(total - 1);
-                let (start, end) = if anchor <= cursor {
-                    (anchor, cursor)
-                } else {
-                    (cursor, anchor)
-                };
-                format!("  ·  selection {}-{}", start + 1, end + 1)
-            });
-            format!("Line {}/{}{}", cursor + 1, total, range.unwrap_or_default())
-        };
-        canvas.draw_fitted(
-            x,
-            row,
-            width,
-            &subtitle,
-            Style::new(theme.muted, theme.panel_bg),
-        );
-        row = row.saturating_add(1);
-    }
-    let visible = usize::from(metrics.content_rows);
-    if visible > 0 {
-        if copy.loading {
-            canvas.draw_fitted(
-                x,
-                row,
-                width,
-                "Loading scrollback…",
-                Style::new(theme.muted, theme.panel_bg),
-            );
-        } else {
-            let top = if cursor < visible {
-                0
-            } else {
-                (cursor + 1 - visible).min(total.saturating_sub(visible))
-            };
-            let selection = copy.anchor.map(|anchor| {
-                let anchor = anchor.min(total - 1);
-                if anchor <= cursor {
-                    (anchor, cursor)
-                } else {
-                    (cursor, anchor)
-                }
-            });
-            let selected_style = Style::new(theme.selection_fg, theme.selection_bg);
-            let normal_style = Style::new(theme.panel_fg, theme.panel_bg);
-            let cursor_style = Style::new(theme.primary, theme.panel_bg).bold();
-            let marker = ui.symbols.selected.as_str();
-            for offset in 0..visible {
-                let line_index = top + offset;
-                let Some(line) = copy.lines.get(line_index) else {
-                    break;
-                };
-                let line_row = row.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
-                if line_row >= metrics.inner_y.saturating_add(metrics.inner_h) {
-                    break;
-                }
-                let is_selected =
-                    selection.is_some_and(|(start, end)| line_index >= start && line_index <= end);
-                let base = if is_selected {
-                    selected_style
-                } else {
-                    normal_style
-                };
-                canvas.fill_rect(x, line_row, width, 1, base);
-                let marker_style = if is_selected {
-                    selected_style
-                } else if line_index == cursor {
-                    cursor_style
-                } else {
-                    Style::new(theme.muted, theme.panel_bg)
-                };
-                let marker_text = if line_index == cursor {
-                    format!("{marker} ")
-                } else {
-                    "  ".to_owned()
-                };
-                let marker_width = canvas.draw_text(x, line_row, width, &marker_text, marker_style);
-                let text_x = x.saturating_add(marker_width);
-                let text_width = width.saturating_sub(marker_width);
-                let text_style = if is_selected {
-                    selected_style
-                } else if line_index == cursor {
-                    Style::new(theme.panel_fg, theme.panel_bg).bold()
-                } else {
-                    normal_style
-                };
-                canvas.draw_fitted(text_x, line_row, text_width, line, text_style);
-            }
-        }
-    }
-    if metrics.show_footer {
-        let footer_row = metrics
-            .inner_y
-            .saturating_add(metrics.inner_h.saturating_sub(1));
-        let hint = if metrics.inner_w < 46 {
-            "↑↓ Move  Space Select  y Copy  Esc"
-        } else {
-            "↑↓ Move  PgUp/PgDn  Space Select  y/Enter Copy  Esc Exit"
-        };
-        let hint_style = Style::new(theme.muted, theme.panel_bg);
-        let visible = usize::from(metrics.content_rows).max(1);
-        let top = if cursor < visible {
-            0
-        } else {
-            (cursor + 1 - visible).min(total.saturating_sub(visible))
-        };
-        let end = (top + visible).min(total);
-        let counter = format!("{}-{}/{}", top + 1, end, total);
-        let counter_width = text_width(&counter) as u16;
-        if metrics.inner_w > counter_width + 2 {
-            canvas.draw_fitted(
-                x.saturating_add(metrics.inner_w.saturating_sub(counter_width)),
-                footer_row,
-                counter_width,
-                &counter,
-                hint_style,
-            );
-            let hint_width = metrics.inner_w.saturating_sub(counter_width + 2);
-            canvas.draw_fitted(x, footer_row, hint_width, hint, hint_style);
-        } else {
-            canvas.draw_fitted(x, footer_row, metrics.inner_w, &counter, hint_style);
         }
     }
 }
@@ -1066,6 +915,54 @@ fn draw_input_bar(
         *cursor = Some((x, row));
         return true;
     }
+    if let Some(search) = workspace.search()
+        && search.phase == SearchPhase::Query
+    {
+        let label = match search.direction {
+            crate::workspace::SearchDirection::Forward => "/",
+            crate::workspace::SearchDirection::Backward => "?",
+        };
+        let label_style = Style::new(theme.mode_search, theme.panel_bg).bold();
+        let used = canvas.draw_fitted(0, row, cols, label, label_style);
+        let input_x = used.min(cols.saturating_sub(1));
+        let available = cols.saturating_sub(input_x);
+        let value = search.input.value();
+        let fitted = fit_text(&value, usize::from(available));
+        canvas.draw_text(input_x, row, available, &fitted, bar_style);
+        let cursor_col = search.input.cursor_column();
+        let x = input_x
+            .saturating_add(u16::try_from(cursor_col).unwrap_or(u16::MAX))
+            .min(cols.saturating_sub(1));
+        *cursor = Some((x, row));
+        let mut suffix = String::new();
+        if search.options.case_sensitive {
+            suffix.push_str(" [case]");
+        }
+        if search.options.whole_word {
+            suffix.push_str(" [word]");
+        }
+        if search.options.wrap {
+            suffix.push_str(" [wrap]");
+        }
+        if let Some(message) = &search.message {
+            suffix.push_str(" · ");
+            suffix.push_str(message);
+        }
+        if !suffix.is_empty() {
+            let used_width = u16::try_from(text_width(&fitted)).unwrap_or(0);
+            let suffix_x = input_x.saturating_add(used_width).saturating_add(3);
+            if suffix_x < cols {
+                canvas.draw_fitted(
+                    suffix_x,
+                    row,
+                    cols.saturating_sub(suffix_x),
+                    &suffix,
+                    Style::new(theme.muted, theme.panel_bg),
+                );
+            }
+        }
+        return true;
+    }
     if let Some(confirm) = workspace.confirm() {
         let text = format!("{}  (y/n)", confirm.message);
         let style = Style::new(theme.mode_confirm, theme.panel_bg).bold();
@@ -1115,30 +1012,23 @@ fn draw_flash(
 fn draw_workspace(
     canvas: &mut Canvas,
     snapshot: &Snapshot,
+    workspace: &WorkspaceUi,
     ui: &UiConfig,
     theme: &Theme,
     layout: ScreenLayout,
-    visual_selected: Option<&str>,
 ) {
     for pane in &snapshot.panes {
-        draw_pane(
-            canvas,
-            pane,
-            ui,
-            theme,
-            layout,
-            visual_selected == Some(pane.id.as_str()),
-        );
+        draw_pane(canvas, pane, workspace, ui, theme, layout);
     }
 }
 
 fn draw_pane(
     canvas: &mut Canvas,
     pane: &PaneView,
+    workspace: &WorkspaceUi,
     ui: &UiConfig,
     theme: &Theme,
     layout: ScreenLayout,
-    visual_selected: bool,
 ) {
     let Some(card) = pane_card_rect(pane, layout) else {
         return;
@@ -1169,24 +1059,68 @@ fn draw_pane(
             card.width,
             card.height,
             border_style,
-            visual_selected,
         );
     }
 
     if let Some(content) = pane_content_rect(pane, layout) {
-        draw_pane_content(
-            canvas,
-            pane,
-            theme,
-            content.x,
-            content.y,
-            content.width,
-            content.height,
-        );
+        if let Some(doc) = workspace.document(&pane.id)
+            && let Some(top) = workspace.scrolled_top(&pane.id)
+        {
+            draw_document_content(canvas, doc, top, pane, workspace, theme, content);
+        } else {
+            draw_pane_content(
+                canvas,
+                pane,
+                theme,
+                content.x,
+                content.y,
+                content.width,
+                content.height,
+            );
+        }
     }
 }
 
-fn visual_cursor_style(theme: &Theme) -> Style {
+fn apply_selection_style(base: Style, theme: &Theme) -> Style {
+    if theme.color_mode == ColorMode::Mono {
+        Style {
+            fg: base.fg,
+            bg: base.bg,
+            attrs: base.attrs | ATTR_REVERSE,
+        }
+    } else {
+        Style {
+            fg: theme.selection_fg,
+            bg: theme.selection_bg,
+            attrs: base.attrs,
+        }
+    }
+}
+
+fn search_match_style(base: Style, theme: &Theme, active: bool) -> Style {
+    if theme.color_mode == ColorMode::Mono {
+        return Style {
+            fg: base.fg,
+            bg: base.bg,
+            attrs: base.attrs | ATTR_UNDERLINE | if active { ATTR_BOLD | ATTR_REVERSE } else { 0 },
+        };
+    }
+    if active {
+        Style {
+            fg: base.fg,
+            bg: theme.primary,
+            attrs: base.attrs | ATTR_BOLD | ATTR_UNDERLINE,
+        }
+    } else {
+        Style {
+            fg: base.fg,
+            bg: theme.warning,
+            attrs: base.attrs | ATTR_UNDERLINE,
+        }
+    }
+}
+
+fn text_cursor_style(theme: &Theme) -> Style {
     if theme.color_mode == ColorMode::Mono {
         return Style {
             fg: UiColor::Default,
@@ -1194,29 +1128,173 @@ fn visual_cursor_style(theme: &Theme) -> Style {
             attrs: ATTR_BOLD | ATTR_UNDERLINE | ATTR_REVERSE,
         };
     }
-    let mut style = Style::new(theme.selection_fg, theme.selection_bg)
-        .bold()
-        .underline();
-    if style.fg == UiColor::Default && style.bg == UiColor::Default {
-        style = style.reverse(true);
+    Style {
+        fg: theme.background,
+        bg: theme.primary,
+        attrs: ATTR_BOLD | ATTR_UNDERLINE,
     }
-    style
 }
 
-fn draw_visual_cursor(
+fn span_contains(span: &RowSpan, line: u64, column: u16, width: u16) -> bool {
+    span.line == line && column < span.end && column.saturating_add(width) > span.start
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_document_content(
     canvas: &mut Canvas,
+    doc: &PaneDocument,
+    top_line: u64,
     pane: &PaneView,
-    layout: ScreenLayout,
-    cell: CellPos,
+    workspace: &WorkspaceUi,
     theme: &Theme,
+    content: Rect,
+) {
+    canvas.fill_rect(
+        content.x,
+        content.y,
+        content.width,
+        content.height,
+        Style::new(theme.foreground, theme.background),
+    );
+    let top_line = doc.clamp_top(top_line, content.height);
+    let visual = workspace
+        .visual()
+        .filter(|state| state.target == pane.id && !state.loading);
+    let selection_spans: Vec<RowSpan> = visual
+        .and_then(|state| state.selection.as_ref())
+        .map(|selection| doc.selection_spans(selection))
+        .unwrap_or_default();
+    let visual_cursor = visual.map(|state| state.cursor.pos());
+    let search = workspace
+        .search()
+        .filter(|state| state.target == pane.id && !state.loading);
+    let mut search_spans: Vec<(RowSpan, bool)> = Vec::new();
+    if let Some(search) = search {
+        for (index, item) in search.matches.iter().enumerate() {
+            let active = search.active_match == Some(index);
+            for span in doc.match_spans(item) {
+                search_spans.push((span, active));
+            }
+        }
+    }
+    let search_cursor = if search.is_some_and(|state| state.phase == SearchPhase::Results) {
+        search
+            .and_then(|state| state.active_match.and_then(|idx| state.matches.get(idx)))
+            .map(|item| item.start)
+    } else {
+        None
+    };
+    let x_end = content.x.saturating_add(content.width).min(canvas.width());
+    let y_end = content
+        .y
+        .saturating_add(content.height)
+        .min(canvas.height());
+    for row_offset in 0..content.height {
+        let absolute = top_line.saturating_add(u64::from(row_offset));
+        let Some(line) = doc.line(absolute) else {
+            break;
+        };
+        let screen_y = content.y.saturating_add(row_offset);
+        if screen_y >= y_end {
+            break;
+        }
+        let mut column = 0u16;
+        for parsed in parse_ansi_line(&line.ansi) {
+            if content.x.saturating_add(column) >= x_end {
+                break;
+            }
+            let ch = if parsed.ch.is_control() {
+                ' '
+            } else {
+                parsed.ch
+            };
+            let cell_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cell_width == 0 {
+                continue;
+            }
+            let width = u16::try_from(cell_width).unwrap_or(1);
+            if column.saturating_add(width) > content.width {
+                break;
+            }
+            let mut style = parsed.style.resolve(theme);
+            if selection_spans
+                .iter()
+                .any(|span| span_contains(span, absolute, column, width))
+            {
+                style = apply_selection_style(style, theme);
+            }
+            if let Some(active) = search_spans
+                .iter()
+                .find(|(span, _)| span_contains(span, absolute, column, width))
+                .map(|(_, active)| *active)
+            {
+                style = search_match_style(style, theme, active);
+            }
+            let is_visual_cursor =
+                visual_cursor.is_some_and(|pos| pos.line == absolute && pos.column == column);
+            let is_search_cursor =
+                search_cursor.is_some_and(|pos| pos.line == absolute && pos.column == column);
+            if is_visual_cursor || is_search_cursor {
+                style = text_cursor_style(theme);
+            }
+            let screen_x = content.x.saturating_add(column);
+            canvas.set_cell(screen_x, screen_y, ch, style);
+            column = column.saturating_add(width);
+        }
+        let blank_cursor = [visual_cursor, search_cursor]
+            .into_iter()
+            .flatten()
+            .find(|pos| pos.line == absolute && pos.column >= column);
+        if let Some(pos) = blank_cursor
+            && pos.column < content.width
+        {
+            canvas.set_cell(
+                content.x.saturating_add(pos.column),
+                screen_y,
+                ' ',
+                text_cursor_style(theme),
+            );
+        }
+    }
+}
+
+fn active_text_position(workspace: &WorkspaceUi) -> Option<(&str, crate::text::TextPos)> {
+    if let Some(search) = workspace.search() {
+        if search.phase != SearchPhase::Results || search.loading {
+            return None;
+        }
+        let item = search.matches.get(search.active_match?)?;
+        Some((&search.target, item.start))
+    } else if let Some(visual) = workspace.visual() {
+        if visual.loading {
+            return None;
+        }
+        Some((&visual.target, visual.cursor.pos()))
+    } else {
+        None
+    }
+}
+
+fn active_text_cursor(
+    workspace: &WorkspaceUi,
+    snapshot: &Snapshot,
+    layout: ScreenLayout,
 ) -> Option<(u16, u16)> {
-    let placement = visual_cursor_screen(pane, layout, cell)?;
-    let (x, y) = placement.screen;
-    let original = canvas.cell(x, y).map(|cell| cell.ch).unwrap_or(' ');
-    let ch = if original == '\0' { ' ' } else { original };
-    let style = visual_cursor_style(theme);
-    canvas.set_cell(x, y, ch, style);
-    Some(placement.screen)
+    let (pane_id, pos) = active_text_position(workspace)?;
+    let pane = snapshot.panes.iter().find(|pane| pane.id == pane_id)?;
+    let content = pane_content_rect(pane, layout)?;
+    let doc = workspace.document(pane_id)?;
+    let top = workspace.scrolled_top(pane_id)?;
+    let top = doc.clamp_top(top, content.height);
+    let row = pos.line.checked_sub(top)?;
+    let row_u16 = u16::try_from(row).ok()?;
+    if row_u16 >= content.height || pos.column >= content.width {
+        return None;
+    }
+    Some((
+        content.x.saturating_add(pos.column),
+        content.y.saturating_add(row_u16),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1230,12 +1308,9 @@ fn draw_pane_chrome(
     width: u16,
     height: u16,
     border_style: BorderStyle,
-    visual_selected: bool,
 ) {
     let focused = pane.active;
-    let border_color = if visual_selected {
-        theme.secondary
-    } else if focused {
+    let border_color = if focused {
         theme.border_focused
     } else {
         theme.border_unfocused
@@ -1245,7 +1320,7 @@ fn draw_pane_chrome(
         bg: theme.background,
         attrs: 0,
     };
-    if focused || visual_selected {
+    if focused {
         border_style_ui = border_style_ui.bold();
     }
     let header_text = if ui.pane.header && border_style != BorderStyle::Hidden {
@@ -1254,19 +1329,9 @@ fn draw_pane_chrome(
         String::new()
     };
     let header_style = Style {
-        fg: if visual_selected {
-            theme.secondary
-        } else if focused {
-            theme.primary
-        } else {
-            theme.muted
-        },
+        fg: if focused { theme.primary } else { theme.muted },
         bg: theme.background,
-        attrs: if focused || visual_selected {
-            ATTR_BOLD
-        } else {
-            0
-        },
+        attrs: if focused { ATTR_BOLD } else { 0 },
     };
 
     match border_style {
@@ -2156,18 +2221,10 @@ fn style_span(text: impl Into<String>, style: Style) -> Span {
 fn mode_label(ui: &UiConfig, theme: &Theme, mode: InteractionMode) -> (String, UiColor) {
     match mode {
         InteractionMode::Normal => (ui.modes.normal.clone(), theme.mode_normal),
-        InteractionMode::Manager => (ui.modes.manager.clone(), theme.mode_manager),
-        InteractionMode::Search => (ui.modes.search.clone(), theme.mode_search),
-        InteractionMode::Prompt => (ui.modes.prompt.clone(), theme.mode_prompt),
-        InteractionMode::Confirm => (ui.modes.confirm.clone(), theme.mode_confirm),
-        InteractionMode::Help => (ui.modes.help.clone(), theme.primary),
         InteractionMode::Leader => (ui.modes.leader.clone(), theme.warning),
-        InteractionMode::Command => (ui.modes.command.clone(), theme.mode_prompt),
+        InteractionMode::Scroll => (ui.modes.scroll.clone(), theme.primary),
         InteractionMode::Visual => (ui.modes.visual.clone(), theme.secondary),
-        InteractionMode::Copy => (ui.modes.copy.clone(), theme.primary),
-        InteractionMode::Resize => (ui.modes.resize.clone(), theme.mode_search),
-        InteractionMode::SessionSelect => (ui.modes.session_select.clone(), theme.mode_manager),
-        InteractionMode::WindowSelect => (ui.modes.window_select.clone(), theme.mode_manager),
+        InteractionMode::Search => (ui.modes.search.clone(), theme.mode_search),
     }
 }
 
@@ -2869,48 +2926,38 @@ fn empty_message(manager: &Manager, section: ManagerSection) -> String {
 }
 
 fn footer_hint(manager: &Manager, compact: bool) -> String {
-    match manager.mode() {
-        InteractionMode::Prompt => "Enter Submit  Esc Cancel  Ctrl-U Clear".to_owned(),
-        InteractionMode::Confirm => "y/Enter Confirm  n/Esc Cancel".to_owned(),
-        InteractionMode::Search => {
-            if compact {
-                "Type filter  ↑↓  Enter  Esc  Tab".to_owned()
-            } else {
-                "Type filter  ↑↓ Move  Enter Apply  Esc Clear  Tab Tabs".to_owned()
-            }
+    if manager.prompt().is_some() {
+        return "Enter Submit  Esc Cancel  Ctrl-U Clear".to_owned();
+    }
+    if manager.confirm().is_some() {
+        return "y/Enter Confirm  n/Esc Cancel".to_owned();
+    }
+    if manager.search_active() {
+        return if compact {
+            "Type filter  ↑↓  Enter  Esc  Tab".to_owned()
+        } else {
+            "Type filter  ↑↓ Move  Enter Apply  Esc Clear  Tab Tabs".to_owned()
+        };
+    }
+    if compact {
+        match manager.section() {
+            ManagerSection::Sessions => "↑↓ Enter n r x / Tab Esc".to_owned(),
+            ManagerSection::Windows => "↑↓ Enter n r x [ ] / Esc".to_owned(),
+            ManagerSection::Panes => "↑↓ Enter s d x z +- / Esc".to_owned(),
+            ManagerSection::Actions => "↑↓ Enter / Tab Esc".to_owned(),
         }
-        InteractionMode::Help
-        | InteractionMode::Leader
-        | InteractionMode::Command
-        | InteractionMode::Visual
-        | InteractionMode::Copy
-        | InteractionMode::Resize
-        | InteractionMode::SessionSelect
-        | InteractionMode::WindowSelect => String::new(),
-        InteractionMode::Normal | InteractionMode::Manager => {
-            if compact {
-                match manager.section() {
-                    ManagerSection::Sessions => "↑↓ Enter n r x / Tab Esc".to_owned(),
-                    ManagerSection::Windows => "↑↓ Enter n r x [ ] / Esc".to_owned(),
-                    ManagerSection::Panes => "↑↓ Enter s d x z +- / Esc".to_owned(),
-                    ManagerSection::Actions => "↑↓ Enter / Tab Esc".to_owned(),
-                }
-            } else {
-                match manager.section() {
-                    ManagerSection::Sessions => {
-                        "↑↓ Move  Enter Switch  n/r/x  / Search  Tab  Esc Close".to_owned()
-                    }
-                    ManagerSection::Windows => {
-                        "↑↓ Move  Enter Select  n/r/x  [ ]  / Search  Tab  Esc Close".to_owned()
-                    }
-                    ManagerSection::Panes => {
-                        "↑↓ Move  Enter Focus  s/d Split  z/x  +/- Size  / Search  Esc".to_owned()
-                    }
-                    ManagerSection::Actions => {
-                        "↑↓ Move  Enter Run  / Search  Tab  Esc Close".to_owned()
-                    }
-                }
+    } else {
+        match manager.section() {
+            ManagerSection::Sessions => {
+                "↑↓ Move  Enter Switch  n/r/x  / Search  Tab  Esc Close".to_owned()
             }
+            ManagerSection::Windows => {
+                "↑↓ Move  Enter Select  n/r/x  [ ]  / Search  Tab  Esc Close".to_owned()
+            }
+            ManagerSection::Panes => {
+                "↑↓ Move  Enter Focus  s/d Split  z/x  +/- Size  / Search  Esc".to_owned()
+            }
+            ManagerSection::Actions => "↑↓ Move  Enter Run  / Search  Tab  Esc Close".to_owned(),
         }
     }
 }
@@ -3109,6 +3156,9 @@ pub(crate) fn test_pane(
         content_width: content.width,
         content_height: content.height,
         viewport_top_line: 0,
+        revision: 0,
+        scrollback_len: 0,
+        total_lines: u64::from(content.height),
     }
 }
 
@@ -3116,6 +3166,7 @@ pub(crate) fn test_pane(
 mod tests {
     use super::*;
     use crate::manager::{ACTIONS, Manager};
+    use crate::text::TextPos;
     use crate::workspace::WorkspaceOutcome;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use lugterm_config::{ColorSpec, HeaderField, ThemeConfig, ThemePreset};
@@ -3367,7 +3418,6 @@ mod tests {
         manager.handle_key(&key(KeyCode::Char('d')));
         let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
         let plain = frame.canvas.to_plain_trimmed();
-        assert!(plain.contains("SEARCH"));
         assert!(plain.contains("Search: d"));
         assert!(frame.cursor.is_some());
 
@@ -3376,7 +3426,6 @@ mod tests {
         manager.handle_key(&key(KeyCode::Enter));
         let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
         let plain = frame.canvas.to_plain_trimmed();
-        assert!(plain.contains("PROMPT"));
         assert!(plain.contains("New session name"));
         assert!(frame.cursor.is_some());
 
@@ -3384,7 +3433,6 @@ mod tests {
         manager.handle_key(&key(KeyCode::Char('x')));
         let frame = build_frame(&snapshot, &manager, 80, 24, true, ColorMode::Mono);
         let plain = frame.canvas.to_plain_trimmed();
-        assert!(plain.contains("CONFIRM"));
         assert!(plain.contains("Close session"));
 
         manager.handle_key(&key(KeyCode::Char('n')));
@@ -3436,7 +3484,7 @@ mod tests {
         let plain = frame.canvas.to_plain_trimmed();
         assert!(plain.contains("LUGTERM HELP"), "{plain}");
         assert!(plain.contains("Prefix: Alt+Space"), "{plain}");
-        assert!(plain.contains("Workspace shortcuts"), "{plain}");
+        assert!(plain.contains("Five modes"), "{plain}");
         assert!(plain.contains("Show this help"), "{plain}");
         assert!(plain.contains("Open the Lugterm Manager"), "{plain}");
         assert!(plain.contains("HELP"), "{plain}");
@@ -3638,22 +3686,16 @@ mod tests {
     }
 
     #[test]
-    fn visual_selection_highlights_selected_pane_in_secondary_color() {
+    fn visual_selection_renders_document_cursor_and_selection_styles() {
         let snapshot = sample_snapshot();
         let manager = Manager::new();
         let help = HelpOverlay::new();
         let now = std::time::Instant::now();
-        let mut workspace = WorkspaceUi::new();
-        workspace.begin_leader(now);
-        let keymap = Keymap::default();
-        let outcome =
-            workspace.handle_leader_key(&key(KeyCode::Char('v')), Some(&snapshot), &keymap, now);
-        assert_eq!(outcome, WorkspaceOutcome::None);
-        workspace.handle_modal_key(&key(KeyCode::Tab), Some(&snapshot), now, 10);
-        assert_eq!(
-            workspace.visual().map(|visual| visual.selected.as_str()),
-            Some("p2")
-        );
+        let mut workspace = visual_workspace(&snapshot);
+        workspace.handle_modal_key(&key(KeyCode::Char(' ')), Some(&snapshot), now, 10);
+        for _ in 0..4 {
+            workspace.handle_modal_key(&key(KeyCode::Char('l')), Some(&snapshot), now, 10);
+        }
         let mode = effective_mode(&help, &manager, &workspace);
         assert_eq!(mode, InteractionMode::Visual);
         let frame = build_frame_with_state(
@@ -3668,54 +3710,47 @@ mod tests {
             ColorMode::TrueColor,
         );
         let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
-        let selected_border = frame.canvas.cell(40, 0).expect("p2 border");
-        assert_eq!(selected_border.style.fg, theme.secondary);
-        assert!(selected_border.style.attrs & ATTR_BOLD != 0);
-        // The visual cursor is visible in the rendered frame and ANSI output,
-        // and sits inside the selected pane's content viewport (not chrome).
-        assert_eq!(frame.cursor, Some((42, 1)));
-        let marker = frame.canvas.cell(42, 1).expect("visual marker");
-        assert_eq!(marker.style.bg, theme.selection_bg);
+        assert_eq!(frame.cursor, Some((6, 1)));
+        let marker = frame.canvas.cell(6, 1).expect("visual marker");
+        assert_eq!(marker.style.bg, theme.primary);
         assert!(marker.style.attrs & ATTR_UNDERLINE != 0);
+        let selected = frame.canvas.cell(3, 1).expect("selected cell");
+        assert_eq!(selected.style.bg, theme.selection_bg);
         let ansi = frame.to_ansi(ColorMode::TrueColor);
-        assert!(ansi.ends_with("\x1b[2;43H\x1b[?25h"), "{ansi:?}");
+        assert!(ansi.ends_with("\x1b[2;7H\x1b[?25h"), "{ansi:?}");
         let status = frame.canvas.to_plain_trimmed();
         assert!(status.contains("VISUAL"), "{status}");
-        assert!(status.contains("hjkl/arrows"), "{status}");
-        assert!(status.contains("Tab pane"), "{status}");
+        assert!(status.contains("char selection"), "{status}");
+        assert!(status.contains("V line"), "{status}");
     }
 
     #[test]
-    fn workspace_overlays_render_selectors_inputs_copy_and_flash() {
+    fn workspace_overlays_render_transient_contexts_and_five_modes() {
         let snapshot = sample_snapshot();
         let manager = Manager::new();
         let help = HelpOverlay::new();
         let now = std::time::Instant::now();
         let keymap = Keymap::default();
 
-        // Session selector.
+        // Session selector is a transient overlay: status mode stays NORMAL.
         let mut workspace = WorkspaceUi::new();
         workspace.open_session_selector(Some(&snapshot));
         let mode = effective_mode(&help, &manager, &workspace);
-        assert_eq!(mode, InteractionMode::SessionSelect);
+        assert_eq!(mode, InteractionMode::Normal);
         let plain =
             render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true);
         assert!(plain.contains("SESSION SELECT"), "{plain}");
         assert!(plain.contains("Select a session"), "{plain}");
         assert!(plain.contains("development"), "{plain}");
         assert!(plain.contains("production"), "{plain}");
-        assert!(
-            plain.contains("SESSION SELECT") || plain.contains("SELECT"),
-            "{plain}"
-        );
 
-        // Prompt bar with cursor.
+        // Prompt bar with cursor; NORMAL remains the public mode.
         workspace.handle_modal_key(&key(KeyCode::Char('n')), Some(&snapshot), now, 10);
         for ch in "fresh".chars() {
             workspace.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
         }
         let mode = effective_mode(&help, &manager, &workspace);
-        assert_eq!(mode, InteractionMode::Prompt);
+        assert_eq!(mode, InteractionMode::Normal);
         let frame = build_frame_with_state(
             &snapshot,
             &manager,
@@ -3728,7 +3763,7 @@ mod tests {
             ColorMode::Mono,
         );
         let plain = frame.canvas.to_plain_trimmed();
-        assert!(plain.contains("PROMPT"), "{plain}");
+        assert!(plain.contains("NORMAL"), "{plain}");
         assert!(plain.contains("New session name: fresh"), "{plain}");
         assert!(frame.cursor.is_some());
 
@@ -3737,10 +3772,9 @@ mod tests {
         workspace.open_session_selector(Some(&snapshot));
         workspace.handle_modal_key(&key(KeyCode::Char('x')), Some(&snapshot), now, 10);
         let mode = effective_mode(&help, &manager, &workspace);
-        assert_eq!(mode, InteractionMode::Confirm);
+        assert_eq!(mode, InteractionMode::Normal);
         let plain =
             render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true);
-        assert!(plain.contains("CONFIRM"), "{plain}");
         assert!(plain.contains("Close session 'development'"), "{plain}");
         assert!(plain.contains("(y/n)"), "{plain}");
 
@@ -3753,7 +3787,7 @@ mod tests {
         }
         workspace.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
         let mode = effective_mode(&help, &manager, &workspace);
-        assert_eq!(mode, InteractionMode::Command);
+        assert_eq!(mode, InteractionMode::Normal);
         let frame = build_frame_with_state(
             &snapshot,
             &manager,
@@ -3766,28 +3800,92 @@ mod tests {
             ColorMode::Mono,
         );
         let plain = frame.canvas.to_plain_trimmed();
-        assert!(plain.contains("COMMAND"), "{plain}");
         assert!(plain.contains(":bogus"), "{plain}");
         assert!(plain.contains("unknown command"), "{plain}");
         assert!(frame.cursor.is_some());
 
-        // Copy/scrollback overlay.
+        // SCROLL renders the scrolled document viewport with SCROLL hint.
         let mut workspace = WorkspaceUi::new();
         workspace.begin_leader(now);
         let outcome =
             workspace.handle_leader_key(&key(KeyCode::Char('[')), Some(&snapshot), &keymap, now);
-        assert!(matches!(outcome, WorkspaceOutcome::CapturePane { .. }));
-        workspace.set_copy_content("p1", "alpha\nbeta\ngamma");
-        workspace.handle_modal_key(&key(KeyCode::Char(' ')), Some(&snapshot), now, 10);
-        workspace.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 10);
+        assert!(matches!(outcome, WorkspaceOutcome::LoadHistory { .. }));
+        let history = lugterm_protocol::PaneHistory {
+            pane_id: "p1".to_owned(),
+            cols: 8,
+            rows: 3,
+            scrollback_len: 3,
+            viewport_top_line: 3,
+            base_line: 0,
+            revision: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            lines: ["one", "two", "three", "alpha", "beta", "gamma"]
+                .into_iter()
+                .map(|text| lugterm_protocol::HistoryLine {
+                    text: text.to_owned(),
+                    ansi: text.to_owned(),
+                    wrapped: false,
+                })
+                .collect(),
+        };
+        assert!(workspace.apply_history(history));
+        for _ in 0..2 {
+            workspace.handle_modal_key(&key(KeyCode::Char('k')), Some(&snapshot), now, 3);
+        }
         let mode = effective_mode(&help, &manager, &workspace);
-        assert_eq!(mode, InteractionMode::Copy);
+        assert_eq!(mode, InteractionMode::Scroll);
         let plain =
             render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true);
-        assert!(plain.contains("COPY"), "{plain}");
+        assert!(plain.contains("SCROLL"), "{plain}");
         assert!(plain.contains("alpha"), "{plain}");
-        assert!(plain.contains("gamma"), "{plain}");
-        assert!(plain.contains("selection"), "{plain}");
+        assert!(plain.contains("two"), "{plain}");
+        assert!(plain.contains("3 up"), "{plain}");
+
+        // SEARCH query bar and results highlight.
+        let mut workspace = WorkspaceUi::new();
+        workspace.begin_leader(now);
+        let _ =
+            workspace.handle_leader_key(&key(KeyCode::Char('/')), Some(&snapshot), &keymap, now);
+        apply_test_history(&mut workspace, &snapshot, &["alpha beta", "gamma"]);
+        for ch in "alpha".chars() {
+            workspace.handle_modal_key(&key(KeyCode::Char(ch)), Some(&snapshot), now, 10);
+        }
+        let mode = effective_mode(&help, &manager, &workspace);
+        assert_eq!(mode, InteractionMode::Search);
+        let frame = build_frame_with_state(
+            &snapshot,
+            &manager,
+            &help,
+            &workspace,
+            mode,
+            90,
+            28,
+            true,
+            ColorMode::TrueColor,
+        );
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("SEARCH"), "{plain}");
+        assert!(plain.contains("/alpha"), "{plain}");
+        assert!(frame.cursor.is_some());
+        workspace.handle_modal_key(&key(KeyCode::Enter), Some(&snapshot), now, 10);
+        let mode = effective_mode(&help, &manager, &workspace);
+        let frame = build_frame_with_state(
+            &snapshot,
+            &manager,
+            &help,
+            &workspace,
+            mode,
+            90,
+            28,
+            true,
+            ColorMode::TrueColor,
+        );
+        let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
+        let highlight = frame.canvas.cell(2, 1).expect("search highlight");
+        assert_eq!(highlight.style.bg, theme.primary);
+        let plain = frame.canvas.to_plain_trimmed();
+        assert!(plain.contains("1/1"), "{plain}");
 
         // Flash toast and leader mode.
         let mut workspace = WorkspaceUi::new();
@@ -3812,17 +3910,9 @@ mod tests {
         for (mode, expected) in [
             (InteractionMode::Normal, "NORMAL"),
             (InteractionMode::Leader, "LEADER"),
-            (InteractionMode::Command, "COMMAND"),
+            (InteractionMode::Scroll, "SCROLL"),
             (InteractionMode::Visual, "VISUAL"),
             (InteractionMode::Search, "SEARCH"),
-            (InteractionMode::Copy, "COPY"),
-            (InteractionMode::Resize, "RESIZE"),
-            (InteractionMode::SessionSelect, "SESSION SELECT"),
-            (InteractionMode::WindowSelect, "WINDOW SELECT"),
-            (InteractionMode::Confirm, "CONFIRM"),
-            (InteractionMode::Prompt, "PROMPT"),
-            (InteractionMode::Manager, "MANAGER"),
-            (InteractionMode::Help, "HELP"),
         ] {
             assert_eq!(mode_label(&ui, &theme, mode).0, expected);
         }
@@ -3941,12 +4031,47 @@ mod tests {
         }
     }
 
+    fn apply_test_history(workspace: &mut WorkspaceUi, snapshot: &Snapshot, lines: &[&str]) {
+        let pane = &snapshot.panes[0];
+        let cols = pane.content_width.max(1);
+        let rows = pane.content_height.max(1);
+        let mut all: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+        while all.len() < usize::from(rows) {
+            all.push(String::new());
+        }
+        let scrollback_len = all.len().saturating_sub(usize::from(rows));
+        let viewport_top_line = scrollback_len as u64;
+        let history = lugterm_protocol::PaneHistory {
+            pane_id: pane.id.clone(),
+            cols,
+            rows,
+            scrollback_len,
+            viewport_top_line,
+            base_line: 0,
+            revision: pane.revision,
+            cursor_x: pane.cursor_x.min(cols.saturating_sub(1)),
+            cursor_y: pane.cursor_y.min(rows.saturating_sub(1)),
+            lines: all
+                .into_iter()
+                .map(|text| lugterm_protocol::HistoryLine {
+                    ansi: text.clone(),
+                    text,
+                    wrapped: false,
+                })
+                .collect(),
+        };
+        assert!(workspace.apply_history(history));
+    }
+
     fn visual_workspace(snapshot: &Snapshot) -> WorkspaceUi {
         let mut workspace = WorkspaceUi::new();
         let keymap = Keymap::default();
         let now = std::time::Instant::now();
         workspace.begin_leader(now);
         let _ = workspace.handle_leader_key(&key(KeyCode::Char('v')), Some(snapshot), &keymap, now);
+        let lines: Vec<String> = snapshot.panes[0].lines.clone();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        apply_test_history(&mut workspace, snapshot, &refs);
         workspace
     }
 
@@ -4002,14 +4127,10 @@ mod tests {
                             true,
                             ColorMode::TrueColor,
                         );
-                        let placement = visual_cursor_screen(
-                            &snapshot.panes[0],
-                            layout,
-                            workspace.visual().expect("visual").cursor,
-                        )
-                        .expect("visual placement inside tiny canvas");
-                        assert_eq!(frame.cursor, Some(placement.screen));
-                        let (x, y) = placement.screen;
+                        let placement = pane_content_rect(&snapshot.panes[0], layout)
+                            .expect("visual placement inside tiny canvas");
+                        assert_eq!(frame.cursor, Some((placement.x, placement.y)));
+                        let (x, y) = (placement.x, placement.y);
                         assert!(x < cols && y < rows);
                         assert_ne!(layout.status_row, Some(y));
                         assert!(
@@ -4021,7 +4142,10 @@ mod tests {
                         );
                         let cell = frame.canvas.cell(x, y).expect("marker cell");
                         let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
-                        assert_eq!(cell.style.bg, theme.selection_bg);
+                        assert_eq!(
+                            cell.style.bg, theme.primary,
+                            "status={status:?} border={border:?} header={header} size={cols}x{rows} at=({x},{y})"
+                        );
                         assert!(cell.style.attrs & ATTR_UNDERLINE != 0);
                         assert!(frame.to_ansi(ColorMode::TrueColor).ends_with("\x1b[?25h"));
                         if border != BorderStyle::Hidden && content != outer {
@@ -4049,8 +4173,8 @@ mod tests {
         let help = HelpOverlay::new();
         let mut workspace = visual_workspace(&snapshot);
         assert_eq!(
-            workspace.visual().map(|visual| visual.cursor),
-            Some(CellPos::new(1, 0))
+            workspace.visual().map(|visual| visual.cursor.pos()),
+            Some(TextPos::new(0, 1))
         );
         let mode = effective_mode(&help, &manager, &workspace);
         let frame = build_frame_with_state(
@@ -4068,23 +4192,23 @@ mod tests {
         let theme = Theme::with_color_mode(&snapshot.ui, ColorMode::TrueColor);
         let wide = frame.canvas.cell(3, 1).expect("wide marker");
         assert_eq!(wide.ch, '界');
-        assert_eq!(wide.style.bg, theme.selection_bg);
+        assert_eq!(wide.style.bg, theme.primary);
         let trailing = frame.canvas.cell(4, 1).expect("wide trailing cell");
         assert_eq!(trailing.ch, '\0');
-        assert_eq!(trailing.style.bg, theme.selection_bg);
+        assert_eq!(trailing.style.bg, theme.primary);
 
         // Right moves to column 3 (skipping trailing column 2); left returns
         // to the wide start and never lands on the trailing half-cell.
         let now = std::time::Instant::now();
         workspace.handle_modal_key(&key(KeyCode::Right), Some(&snapshot), now, 10);
         assert_eq!(
-            workspace.visual().map(|visual| visual.cursor),
-            Some(CellPos::new(3, 0))
+            workspace.visual().map(|visual| visual.cursor.pos()),
+            Some(TextPos::new(0, 3))
         );
         workspace.handle_modal_key(&key(KeyCode::Left), Some(&snapshot), now, 10);
         assert_eq!(
-            workspace.visual().map(|visual| visual.cursor),
-            Some(CellPos::new(1, 0))
+            workspace.visual().map(|visual| visual.cursor.pos()),
+            Some(TextPos::new(0, 1))
         );
 
         // Escape restores the normal PTY cursor position and removes the
@@ -4106,7 +4230,7 @@ mod tests {
         assert_eq!(normal.cursor, Some((3, 1)));
         let normal_cell = normal.canvas.cell(3, 1).expect("normal cursor cell");
         assert_eq!(normal_cell.ch, '界');
-        assert_ne!(normal_cell.style.bg, theme.selection_bg);
+        assert_ne!(normal_cell.style.bg, theme.primary);
 
         // PTY cursor visibility and visual cursor are independent: an
         // application that hides its cursor still gets a visible visual

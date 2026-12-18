@@ -13,8 +13,8 @@ lugterm buffer paste <NAME> [-t PANE] [--enter]
 lugterm buffer delete <NAME>...
 ```
 
-Buffers are named, server-lifetime text buffers. They are created by copy mode
-(`copy`), `pane capture --to-buffer`, `buffer set`, or the `BufferSet` RPC. They
+Buffers are named, server-lifetime text buffers. They are created by VISUAL selection copy (`copy`), `pane capture --to-buffer`,
+`buffer set`, or the `BufferSet` RPC. They
 do not survive a server restart.
 
 Aliases: `buffer` = `b`, `list` = `ls`, `show` = `cat`, `delete` = `rm`.

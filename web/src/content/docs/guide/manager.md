@@ -70,9 +70,10 @@ The Manager is backed by authoritative server data:
 
 ## Prompts and confirmations
 
-Create, rename, and move actions open a `PROMPT` bar with validation and inline
-errors. Destructive actions open a `CONFIRM` bar; confirmation requires an
-explicit `y` (or `Enter` where offered) and `n` / `Esc` cancels. Prompt text
+Create, rename, and move actions open a transient prompt bar with validation and
+inline errors. Destructive actions open a transient confirmation bar;
+confirmation requires an explicit `y` (or `Enter` where offered) and `n` / `Esc`
+cancels. Neither changes the public five-mode status. Prompt text
 handles Unicode and long values safely; `Ctrl-U` clears the input.
 
 ## Manager configuration

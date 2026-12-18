@@ -63,9 +63,11 @@ stable IDs (`SessionId`, `WindowId`, `PaneId`), capability declarations,
 
 Pure VT screen model built on `vte` and `unicode-width`. Handles cursor/erase/
 scroll regions, SGR colors, alternate screen, scrollback, titles, bracketed
-paste, application cursor keys, status responses, and visible viewport top-line
-tracking across full-screen scrolls/alternate screens. No runtime, UI, or
-config dependencies.
+paste, application cursor keys, status responses, visible viewport top-line
+tracking across full-screen scrolls/alternate screens, row wrap flags,
+monotonic content revisions, structured history rows (`HistoryRow`), and
+main-screen scrollback reflow on width changes (preserving wrapped logical lines
+and wide-character pairing). No runtime, UI, or config dependencies.
 
 ### `crates/lugterm-layout`
 
@@ -87,11 +89,14 @@ resolution (`paths`), and typed `ConfigError`. Parsing reports
 
 Serializable data types shared by clients and server: `ClientMessage`,
 `ServerMessage`, `Request`, `ResponseData`, `RpcResult`, `RpcError`, snapshots
-and summaries, plus `ActivityState`/`ProcessActivity`. Snapshots expose outer
-and content pane geometry, PTY cursor state, and `viewport_top_line` for
-scroll-anchored visual cursor placement; `PaneInfo` carries matching geometry.
-Depends on `lugterm-config` (UI config embedded in snapshots) and
-`lugterm-layout` (wire directions/sizes). Performs no I/O.
+and summaries, plus `ActivityState`/`ProcessActivity`. `Request::PaneHistory`
+returns authoritative `PaneHistory` (`HistoryLine` rows with plain text, ANSI
+styling, and wrap flags, scrollback length, base/live viewport lines, raw PTY
+cursor, and content revision). Snapshots expose outer and content pane geometry,
+PTY cursor state, `viewport_top_line`, `revision`, `scrollback_len`, and
+`total_lines`; `PaneInfo` carries matching geometry. Depends on
+`lugterm-config` (UI config embedded in snapshots) and `lugterm-layout` (wire
+directions/sizes). Performs no I/O.
 
 ### `crates/lugterm-engine`
 
@@ -130,19 +135,26 @@ Pure presentation layer with no I/O, runtime, or tokio dependency:
   normalization, cursor cell movement/placement, and content hit testing.
 - `theme.rs`: preset/override palette resolution and color-capability fallback
   (truecolor/256/16/mono); preserves terminal-default transparency.
-- `keymap.rs`: configurable 34-action leader-prefix `Keymap`/`PrefixAction` with no keybinding timeout.
-- `manager.rs`: pure Lugterm Manager state machine, fuzzy search, prompts,
-  confirmations, selection recovery.
-- `workspace.rs`: non-Manager modes — persistent leader pending/cancel, flash
-  feedback, session/window selectors, prompts, confirmations (including pane and
-  window close confirmation), command parser, visual mode with a visible
-  content-local cell cursor, boundary transitions, scroll anchoring, swap/move
-  feedback, copy/scrollback state, directional resize mode.
+- `text.rs`: shared `PaneDocument` (authoritative history cache), `TextPos`,
+  `TextCursor`, `TextSelection`/`SelectionType`, `RowSpan`, `SearchMatch`,
+  `SearchOptions`, tmux-style word/line/cursor motions, wrapped logical-line
+  handling, selection extraction, literal search, and incremental prefix
+  filtering.
+- `keymap.rs`: configurable 39-action leader-prefix `Keymap`/`PrefixAction`
+  (34 prior actions plus four direct shrink actions) with no keybinding timeout.
+- `manager.rs`: pure Lugterm Manager state machine, fuzzy workspace search,
+  prompts, confirmations, selection recovery.
+- `workspace.rs`: the five public modes (`Normal`, `Leader`, `Scroll`,
+  `Visual`, `Search`) plus transient overlays (`Prompt`, `Confirm`, selectors,
+  command input). Owns shared per-pane documents/view memory, scroll-position
+  persistence, visual selection, terminal search query/results phases, leader
+  action dispatch (including direct resize and transient resize prompt), and
+  snapshot reconciliation.
 - `help.rs`: scrollable shortcut overlay generated from the active keymap.
-- `render.rs`: composes pane cards, visual selection marker/cursor/highlights,
-  persistent mode hints, adaptive status bar/window list (flexible tab budget,
-  active priority, ellipsis/Unicode, `+N` overflow), overlays/input bars, flash
-  toasts, Manager and help.
+- `render.rs`: composes pane cards, scrolled history viewports, selection and
+  search highlights, independent cursor markers, persistent mode hints, adaptive
+  status bar/window list (flexible tab budget, active priority, ellipsis/Unicode,
+  `+N` overflow), overlays/input bars, flash toasts, Manager and help.
 
 ## Dependency graph
 

@@ -5,24 +5,24 @@
 │       prin╭────────────────────────────────────────────────────────────────╮           │
 │   }       │LUGTERM HELP                                                 ESC│           │
 │           │Prefix: Alt+Space  ·  Esc to close                              │           │
-│           │Workspace shortcuts                                             │           │
+│           │Five modes                                                      │           │
+│           │NORMAL                        Forward input to the active PTY; …│           │
+│           │LEADER                        Wait for a workspace shortcut; Es…│           │
+│           │SCROLL                        Browse pane scrollback without to…│           │
+│           │VISUAL                        tmux-style text cursor and select…│           │
+│           │SEARCH                        Terminal scrollback search in que…│           │
+│           │Leader shortcuts                                                │           │
 │           │Alt+Space  ?                  Show this help                    │           │
 │           │Alt+Space  m                  Open the Lugterm Manager          │           │
-│           │Alt+Space  :                  Enter command mode                │           │
-│           │Alt+Space  /                  Search sessions in the manager    │           │
+│           │Alt+Space  :                  Open transient command prompt     │           │
+│           │Alt+Space  /                  Search active pane scrollback (te…│           │
 │           │Alt+Space  s                  Select / manage sessions          │           │
 │           │Alt+Space  w                  Select / manage windows           │           │
 │           │Alt+Space  d                  Detach from the session           │           │
-│           │Alt+Space  c                  Create a new window               │           │
-│           │Alt+Space  n                  Select next window                │           │
-│           │Alt+Space  p                  Select previous window            │           │
-│           │Alt+Space  b                  Return to previously active window│           │
-│           │Alt+Space  1-9                Select window by index            │           │
-│           │Alt+Space  &                  Close active window (confirm)     │           │
-│           │↑↓ Scroll  PgUp/PgDn  Home/End  Esc Close                1-14/51│           │
+│           │↑↓ Scroll  PgUp/PgDn  Home/End  Esc Close                1-14/77│           │
 │           ╰────────────────────────────────────────────────────────────────╯           │
 │                                           ││                                           │
 │                                           ││                                           │
 │                                           ││                                           │
 ╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
-HELP │ development │ [1:editor*] 2:logs                  1 running │ 2 panes │ ● connected
+NORMAL │ development │ [1:editor*] 2:logs                1 running │ 2 panes │ ● connected

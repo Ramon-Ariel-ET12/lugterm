@@ -104,6 +104,9 @@ fn pane(
         content_width: content.width,
         content_height: content.height,
         viewport_top_line: 0,
+        revision: 0,
+        scrollback_len: 0,
+        total_lines: u64::from(content.height),
     }
 }
 
@@ -588,6 +591,37 @@ fn workspace_with_leader(snapshot: &Snapshot, key: KeyCode) -> (WorkspaceUi, std
     (workspace, now)
 }
 
+fn apply_snapshot_history(workspace: &mut WorkspaceUi, snapshot: &Snapshot, lines: &[&str]) {
+    let pane = snapshot.panes.first().expect("pane");
+    let cols = pane.content_width.max(1);
+    let rows = pane.content_height.max(1);
+    let mut all: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    while all.len() < usize::from(rows) {
+        all.push(String::new());
+    }
+    let scrollback_len = all.len().saturating_sub(usize::from(rows));
+    let history = lugterm::protocol::PaneHistory {
+        pane_id: pane.id.clone(),
+        cols,
+        rows,
+        scrollback_len,
+        viewport_top_line: scrollback_len as u64,
+        base_line: 0,
+        revision: pane.revision,
+        cursor_x: pane.cursor_x,
+        cursor_y: pane.cursor_y,
+        lines: all
+            .into_iter()
+            .map(|text| lugterm::protocol::HistoryLine {
+                ansi: text.clone(),
+                text,
+                wrapped: false,
+            })
+            .collect(),
+    };
+    assert!(workspace.apply_history(history));
+}
+
 #[test]
 fn window_status_overflow_snapshot() {
     let mut snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
@@ -613,7 +647,21 @@ fn window_status_overflow_snapshot() {
 fn visual_mode_snapshot() {
     let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
     let (mut workspace, now) = workspace_with_leader(&snapshot, KeyCode::Char('v'));
-    workspace.handle_modal_key(&leader_key(KeyCode::Tab), Some(&snapshot), now, 20);
+    apply_snapshot_history(
+        &mut workspace,
+        &snapshot,
+        &[
+            "$ hx src/main.rs",
+            "",
+            "  fn main() {",
+            "      println!(\"lugterm\");",
+            "  }",
+        ],
+    );
+    workspace.handle_modal_key(&leader_key(KeyCode::Char(' ')), Some(&snapshot), now, 12);
+    for _ in 0..4 {
+        workspace.handle_modal_key(&leader_key(KeyCode::Char('l')), Some(&snapshot), now, 12);
+    }
     let manager = Manager::new();
     let help = HelpOverlay::new();
     let mode = effective_mode(&help, &manager, &workspace);
@@ -682,18 +730,24 @@ fn command_mode_snapshot() {
 }
 
 #[test]
-fn copy_mode_snapshot() {
+fn scroll_mode_snapshot() {
     let snapshot = workspace_snapshot_sized(UiConfig::default(), 90, 27);
     let (mut workspace, now) = workspace_with_leader(&snapshot, KeyCode::Char('['));
-    assert!(workspace.set_copy_content("p1", "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta"));
-    workspace.handle_modal_key(&leader_key(KeyCode::Char(' ')), Some(&snapshot), now, 12);
+    let mut lines: Vec<String> = (1..=30)
+        .map(|index| format!("history line {index:02}"))
+        .collect();
+    lines[24] = "alpha".to_owned();
+    lines[25] = "beta".to_owned();
+    lines[26] = "gamma".to_owned();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    apply_snapshot_history(&mut workspace, &snapshot, &refs);
     workspace.handle_modal_key(&leader_key(KeyCode::Char('k')), Some(&snapshot), now, 12);
     workspace.handle_modal_key(&leader_key(KeyCode::Char('k')), Some(&snapshot), now, 12);
     let manager = Manager::new();
     let help = HelpOverlay::new();
     let mode = effective_mode(&help, &manager, &workspace);
     assert_snapshot(
-        "copy_mode",
+        "scroll_mode",
         &render_plain_with_state(&snapshot, &manager, &help, &workspace, mode, 90, 28, true),
     );
 }

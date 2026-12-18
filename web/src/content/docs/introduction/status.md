@@ -19,7 +19,7 @@ This page summarizes the practical support picture.
 |---|---|---|
 | Core multiplexer runtime | Stable for source builds | Sessions, windows, panes, PTYs, IPC server/client, cleanup |
 | CLI | Stable for source builds | Nested help, aliases, JSON output, completions, `doctor` |
-| TUI and workspace modes | Stable for source builds | Cards, adaptive status bar, window list, leader feedback without timeouts, selectors, copy, visual mode with visible bounded cell cursor and swap/move, bidirectional cell-exact resize, command, Manager, help |
+| TUI and workspace modes | Stable for source builds | Cards, adaptive status bar, window list, leader feedback without timeouts, exactly five public modes (`NORMAL`, `LEADER`, `SCROLL`, `VISUAL`, `SEARCH`), transient selectors/prompts/confirmations/command/Manager/Help, tmux-style text selection with copy to buffer `copy`, terminal scrollback search with highlighting/options, direct repeatable grow/shrink resize |
 | Configuration | Stable for source builds | Strict KDL v2, validation with locations, live reload of UI/keymap policy |
 | Hooks and buffers | Stable for source builds | Config/runtime hooks, named text buffers, groups |
 | Session export/import | Stable for source builds | JSON topology export/import; spawns fresh processes on import |
@@ -27,7 +27,7 @@ This page summarizes the practical support picture.
 | Floating panes | Planned | Not available in this release |
 | Plugins | Planned | `lugterm-sdk` foundation exists; no host runtime yet |
 | Automatic session resurrection | Planned | Use export/import or keep the server running |
-| Configurable non-prefix modal keys | Planned | 34 leader-prefix actions are configurable; no keybinding timeout |
+| Configurable non-prefix modal keys | Planned | 39 leader-prefix actions are configurable; no keybinding timeout |
 
 ## Platform support
 
@@ -52,15 +52,17 @@ Notes:
 ## Known limitations
 
 - No mouse support, which-key, command palette, or plugin interaction UI.
-- Visual mode is keyboard-only and viewport-local: it provides a visible cell
-  cursor for pane targeting (not text selection); scrollback text selection
-  remains in copy mode.
+- No mouse support is available; SCROLL, VISUAL text selection, and SEARCH are
+  keyboard-only. VISUAL selects terminal text (character/word/logical-line);
+  pane targeting, swap, and move are Leader actions/prompts.
 - Floating panes and declarative KDL layout files are not implemented.
-- Only the 34 leader-prefix action keys are configurable; keys inside
-  selectors, copy/visual/resize/command modes, Manager, and help are fixed.
-  Legacy `timeout-ms` is accepted but ignored; leader state never times out.
-- Copy mode has no regex search or system clipboard integration; copied lines go
-  to the server buffer named `copy`.
+- Only the 39 leader-prefix action keys are configurable; keys inside SCROLL,
+  VISUAL, SEARCH query input, transient prompts/selectors, Manager, and help are
+  fixed. Legacy `timeout-ms` is accepted but ignored; leader state never times
+  out.
+- Terminal search is literal (no regex) and copied text goes to the server buffer
+  named `copy`; no system clipboard integration is claimed. Rectangular visual
+  selection is not implemented.
 - Status information format templates and refresh intervals are not
   configurable; position, components, ordering, labels, window limit, compact
   mode, separator, and colors are.

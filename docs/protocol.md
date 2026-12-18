@@ -65,7 +65,7 @@ After handshake:
 | Server | `Status`, `Ping`, `ServerStop`, `ReloadConfig` |
 | Sessions | `SessionNew`, `SessionList`, `SessionAttach`, `SessionDetach`, `SessionSwitch`, `SessionRename`, `SessionClose`, `SessionExport`, `SessionImport`, group add/remove/list/delete |
 | Windows | `WindowNew`, `WindowList`, `WindowSelect`, `WindowRename`, `WindowClose`, `WindowReorder`, `WindowShift`, `WindowMove` |
-| Panes | `PaneSplit`, `PaneClose`, `PaneFocus`, `PaneSelect`, `PaneSwap`, `PaneMove`, `PaneZoom`, `PaneResize`, `PaneList`, `PaneHide`, `PaneShow`, `PaneMark`, `PaneCapture`, `PaneSend` |
+| Panes | `PaneSplit`, `PaneClose`, `PaneFocus`, `PaneSelect`, `PaneSwap`, `PaneMove`, `PaneZoom`, `PaneResize`, `PaneList`, `PaneHide`, `PaneShow`, `PaneMark`, `PaneCapture`, `PaneSend`, `PaneHistory` |
 | Buffers | list/show/set/paste/delete |
 | Hooks | list/add/remove/test |
 | Attach | `ClientInput`, `ClientResize`, `ClientDetach`, `SessionAttach`, `ManagerState`, `PaneSelect` |
@@ -81,15 +81,23 @@ index, leader key, marked pane, UI configuration, pane content geometry, and
 activity. Each `PaneView` carries outer workspace geometry (`x`/`y`/`width`/
 `height`), content viewport geometry (`content_x`/`content_y`/`content_width`/
 `content_height` excluding border/header chrome), the PTY cursor position and
-visibility, and `viewport_top_line` (the absolute terminal line shown at visible
-row zero for scroll anchoring; `serde(default)` for compatibility). `PaneInfo`
-from `pane list` also exposes outer `x`/`y` and content geometry so clients and
-black-box tests can verify rendered coordinates without duplicating engine
-insets. The server marks sessions dirty on mutations, PTY output/exit, resizes,
-reloads, and attachment changes. A 33 ms tick flushes coalesced updates only for
-dirty sessions, so attached UIs stay live without per-command refresh.
-`ManagerState` requests provide authoritative section data while the Manager is
-open; the Manager does not poll when closed.
+visibility, `viewport_top_line` (absolute live viewport top), `revision`
+(terminal content revision), `scrollback_len`, and `total_lines`
+(`serde(default)` for compatibility). `PaneInfo` from `pane list` also exposes
+outer `x`/`y` and content geometry.
+
+`Request::PaneHistory { target }` returns `ResponseData::PaneHistory { history }`
+where `PaneHistory` contains `pane_id`, terminal `cols`/`rows`, `scrollback_len`,
+`viewport_top_line`, `base_line`, `revision`, raw PTY `cursor_x`/`cursor_y`, and
+`lines: Vec<HistoryLine>` (oldest first: scrollback rows followed by visible grid
+rows). Each `HistoryLine` has plain `text` (trimmed except trailing spaces on a
+row followed by a wrapped continuation), SGR `ansi`, and `wrapped` (true when
+this row continues the previous logical line). Clients fetch or refresh history
+when entering/continuing SCROLL/VISUAL/SEARCH or when a persisted scrolled pane's
+snapshot revision changes. The server marks sessions dirty on mutations, PTY
+output/exit, resizes, reloads, and attachment changes; a 33 ms tick flushes
+coalesced updates for dirty sessions. `ManagerState` provides authoritative
+workspace entity data for Manager overlays and is unrelated to terminal search.
 
 ## Error payloads
 

@@ -16,8 +16,9 @@ use lugterm_layout::{
     Direction, FocusDirection, LayoutNode, PaneSize, Rect, RemoveResult, SplitDirection, find_focus,
 };
 use lugterm_protocol::{
-    BufferInfo, GroupInfo, HookInfo, HookTestResult, ManagerPane, ManagerSession, ManagerWindow,
-    PaneInfo, PaneView, ResponseData, SessionInfo, Snapshot, WindowInfo, WindowSummary,
+    BufferInfo, GroupInfo, HistoryLine, HookInfo, HookTestResult, ManagerPane, ManagerSession,
+    ManagerWindow, PaneHistory, PaneInfo, PaneView, ResponseData, SessionInfo, Snapshot,
+    WindowInfo, WindowSummary,
 };
 use lugterm_terminal::Terminal;
 
@@ -2679,6 +2680,40 @@ impl Engine {
         Ok((ResponseData::Capture { content }, Vec::new()))
     }
 
+    /// Fetches structured terminal history for interactive text modes.
+    pub fn pane_history(&self, target: Option<&str>) -> EngineResult {
+        let (pane_id, _window, _session) = self.resolve_pane(target)?;
+        let terminal = self
+            .terminals
+            .get(&pane_id)
+            .ok_or_else(|| EngineError::NotFound("pane terminal was not found".to_owned()))?;
+        let rows = terminal.history_rows();
+        let scrollback_len = terminal.scrollback_len();
+        let viewport_top_line = terminal.viewport_top_line();
+        let base_line = viewport_top_line.saturating_sub(scrollback_len as u64);
+        let lines = rows
+            .into_iter()
+            .map(|row| HistoryLine {
+                text: row.text,
+                ansi: row.ansi,
+                wrapped: row.wrapped,
+            })
+            .collect();
+        let history = PaneHistory {
+            pane_id: pane_id.to_string(),
+            cols: terminal.cols().min(u16::MAX as usize) as u16,
+            rows: terminal.rows().min(u16::MAX as usize) as u16,
+            scrollback_len,
+            viewport_top_line,
+            base_line,
+            revision: terminal.revision(),
+            cursor_x: terminal.cursor_x().min(u16::MAX as usize) as u16,
+            cursor_y: terminal.cursor_y().min(u16::MAX as usize) as u16,
+            lines,
+        };
+        Ok((ResponseData::PaneHistory { history }, Vec::new()))
+    }
+
     /// Sends bytes to a pane.
     pub fn pane_send(&mut self, target: Option<&str>, data: Vec<u8>) -> EngineResult {
         let (pane_id, _window, _session) = self.resolve_pane(target)?;
@@ -3118,6 +3153,12 @@ impl Engine {
                     content_width: content.width,
                     content_height: content.height,
                     viewport_top_line: terminal.viewport_top_line(),
+                    revision: terminal.revision(),
+                    scrollback_len: terminal.scrollback_len().min(u64::MAX as usize) as u64,
+                    total_lines: terminal
+                        .scrollback_len()
+                        .saturating_add(terminal.rows())
+                        .min(u64::MAX as usize) as u64,
                 });
             }
         }
@@ -4144,5 +4185,39 @@ mod tests {
             remaining.first().copied()
         );
         assert_rects_tile(&engine, window);
+    }
+
+    #[test]
+    fn pane_history_and_snapshot_expose_scrollback_revision_and_wrapped_rows() {
+        let mut engine = engine();
+        engine
+            .session_new(Some("dev".to_owned()), None, None)
+            .unwrap();
+        let session_id = *engine.sessions.keys().next().expect("session");
+        let pane_id = PaneId::from_raw(1);
+        let mut bytes = Vec::new();
+        let long = "abcdefghij".repeat(12);
+        for index in 1..=30 {
+            bytes.extend_from_slice(format!("line-{index:02} {long}\r\n").as_bytes());
+        }
+        engine.feed_pane_output(pane_id, &bytes);
+        let (response, effects) = engine.pane_history(Some("%1")).unwrap();
+        assert!(effects.is_empty());
+        let ResponseData::PaneHistory { history } = response else {
+            panic!("unexpected response");
+        };
+        assert_eq!(history.pane_id, "p1");
+        assert!(history.revision > 0);
+        assert!(history.scrollback_len > 0);
+        assert_eq!(history.base_line, 0);
+        assert!(history.lines.len() >= history.scrollback_len);
+        assert!(history.lines.iter().any(|line| line.wrapped));
+        assert!(!history.lines.iter().collect::<Vec<_>>().is_empty());
+        let snapshot = engine.snapshot(session_id).expect("snapshot");
+        let pane = snapshot.panes.iter().find(|pane| pane.id == "p1").unwrap();
+        assert_eq!(pane.revision, history.revision);
+        assert_eq!(pane.scrollback_len as usize, history.scrollback_len);
+        assert_eq!(pane.total_lines as usize, history.lines.len());
+        assert_eq!(pane.viewport_top_line, history.viewport_top_line);
     }
 }

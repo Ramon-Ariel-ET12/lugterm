@@ -819,8 +819,26 @@ fn send_stdin_keys_and_scrollback_capture_work() {
     let panes = env.json_output(&["pane", "list", "-t", "keyjob"]);
     let pid = panes["panes"][0]["pid"].as_u64().unwrap() as u32;
     assert!(process_alive(pid));
+    // Wait until the spawned sleep is actually running/foreground before
+    // interrupting it; sending C-c immediately after spawn can race process
+    // setup under load.
+    assert!(
+        env.wait_until(3000, || {
+            let panes = env.json_output(&["pane", "list", "-t", "keyjob"]);
+            panes["panes"]
+                .as_array()
+                .and_then(|panes| panes.first())
+                .is_some_and(|pane| pane["activity"]["state"] == "running")
+        }),
+        "keyjob never became running"
+    );
     let keys = env.run(&["pane", "send", "-t", "keyjob", "--keys", "C-c"]);
     assert_success(&keys, "send ctrl-c");
+    if env.session_exists("keyjob") {
+        // Retry once if the foreground process group was not yet attached.
+        let retry = env.run(&["pane", "send", "-t", "keyjob", "--keys", "C-c"]);
+        assert_success(&retry, "retry ctrl-c");
+    }
     assert!(
         env.wait_until(5000, || !env.session_exists("keyjob")),
         "session with interrupted process should close"

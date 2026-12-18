@@ -28,11 +28,17 @@ Highlights available now:
 - Card-based TUI with responsive headers, OS-backed activity/agent inspection,
   transparent terminal-default appearance, theme presets/overrides, and a
   live status bar with a navigable window list.
-- Visible leader mode (`Alt+Space` default) with no keybinding timeout and 34
-  configurable leader-prefix actions, direct window/pane navigation and reorder,
-  directional resize, confirmed close, visual selection/swap/move, Session/Window
-  selectors, copy mode, command mode, Manager search, help overlay, and the
-  floating Lugterm Manager.
+- Exactly five public interaction modes — `NORMAL`, `LEADER`, `SCROLL`,
+  `VISUAL`, and `SEARCH` — with prompts, confirmations, selectors, command input,
+  Manager, and Help as transient overlays. Visible leader mode (`Alt+Space`
+  default) has no keybinding timeout and 39 configurable leader-prefix actions
+  including repeatable directional grow/shrink; workspace management never
+  requires separate pane/window/session/resize modes.
+- Zellij-inspired `SCROLL` history browsing with preserved per-pane positions
+  and new-output anchoring; tmux-style `VISUAL` text cursor, character/word/line
+  selection, wrapped lines, Unicode, vi motions, and copy to the `copy` buffer;
+  literal terminal `SEARCH` with query/results phases, highlighting, n/N,
+  case/whole-word/wrap options, and state-preserving transitions.
 - CLI with `connect`/`c` attach-or-create, canonical commands, aliases, nested
   help, JSON output, stable exit codes, shell completions, and `doctor`.
 - Public documentation website in [`web/`](web/) (Astro + Starlight + Bun).
@@ -83,13 +89,20 @@ is the default leader. Press it to see `LEADER` in the status bar, then:
 `?` help, `m` Lugterm Manager, `d` detach, `c` new window, `n`/`p`/`b`
 next/previous/last window, `1`–`9` select window, `<`/`>` move window,
 `t` rename window, `&` close window, `%`/`"` split right/down, `h/j/k/l` focus,
-`H/J/K/L` grow pane, `o/O/;` cycle panes, `M` move pane, `x` close pane
-(confirm), `z` zoom, `r` resize mode, `v` visual selection, `[` copy mode,
-`:` command mode, `/` Manager search, `s` Session Select, `w` Window Select.
-Pending leader state has no timeout: press `Esc` to cancel. The status bar lists
-windows (`[active]` with brackets, `*` running, `+N` overflow) and keeps active
-names visible in tight widths. By default Lugterm leaves the terminal background
-transparent.
+`H/J/K/L` grow pane, `{`/`(`/`)`/`}` shrink pane from left/down/up/right,
+`o/O/;` cycle panes, `M` move pane, `x` close pane (confirm), `z` zoom,
+`r` transient resize prompt, `v` visual text selection, `[` scroll history,
+`:` transient command prompt, `/` terminal scrollback search, `s` Session
+Select, `w` Window Select. Manager search remains separate inside the Manager.
+Pending leader state has no timeout: press `Esc` to cancel. In `SCROLL`: `j/k`,
+`Ctrl+d/u`, `Ctrl+f/b`, `g/G`, `/` search, `v` visual, `Esc` exit preserving
+position. In `VISUAL`: vi motions (`0/$ w/b/e g/G H/M/L f/F ;/, 1-9` counts,
+`Ctrl+d/u/f/b`), `Space`/`v`/`V`/`W` character/line/word selection, `y` copy,
+`c` clear, `/` search, `Esc` clear/exit. In `SEARCH`: type query, `Enter`
+results, `n/N` matches, `c/w/r` case/whole-word/wrap, `/` new query, `Esc`
+restore previous mode. The status bar lists windows (`[active]` with brackets,
+`*` running, `+N` overflow) and keeps active names visible in tight widths. By
+default Lugterm leaves the terminal background transparent.
 
 ## Repository layout
 

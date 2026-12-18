@@ -65,16 +65,26 @@ pub enum PrefixAction {
     WindowSelect,
     /// Open session selector.
     SessionSelect,
-    /// Enter pane resize mode.
+    /// Open the resize parameter prompt (legacy resize action).
     ResizePane,
-    /// Enter pane visual selection mode.
+    /// Enter text selection mode.
     Visual,
-    /// Enter scrollback copy mode.
-    Copy,
-    /// Enter command mode.
+    /// Enter scrollback mode.
+    Scroll,
+    /// Open the transient command prompt.
     Command,
-    /// Open manager search mode.
+    /// Enter terminal scrollback search.
     Search,
+    /// Shrink the active pane from its left edge.
+    ShrinkLeft,
+    /// Shrink the active pane from its bottom edge.
+    ShrinkDown,
+    /// Shrink the active pane from its top edge.
+    ShrinkUp,
+    /// Shrink the active pane from its right edge.
+    ShrinkRight,
+    /// Swap the active pane with another pane target.
+    SwapPane,
 }
 
 /// Resolved runtime keymap.
@@ -124,9 +134,14 @@ impl Keymap {
                 (PrefixAction::SessionSelect, config.session_select),
                 (PrefixAction::ResizePane, config.resize_pane),
                 (PrefixAction::Visual, config.visual),
-                (PrefixAction::Copy, config.copy),
+                (PrefixAction::Scroll, config.scroll),
                 (PrefixAction::Command, config.command),
                 (PrefixAction::Search, config.search),
+                (PrefixAction::ShrinkLeft, config.shrink_left),
+                (PrefixAction::ShrinkDown, config.shrink_down),
+                (PrefixAction::ShrinkUp, config.shrink_up),
+                (PrefixAction::ShrinkRight, config.shrink_right),
+                (PrefixAction::SwapPane, config.swap_pane),
             ],
         }
     }
@@ -202,17 +217,19 @@ mod tests {
         let before = keys.len();
         keys.dedup();
         assert_eq!(before, keys.len());
-        assert_eq!(before, 34);
+        assert_eq!(before, 39);
         let keymap = Keymap::from_config(&config);
         assert_eq!(keymap.key_for(PrefixAction::Manager), 'm');
         assert_eq!(keymap.key_for(PrefixAction::Help), '?');
         assert_eq!(keymap.key_for(PrefixAction::Command), ':');
-        assert_eq!(keymap.key_for(PrefixAction::Copy), '[');
+        assert_eq!(keymap.key_for(PrefixAction::Scroll), '[');
         assert_eq!(keymap.key_for(PrefixAction::Visual), 'v');
         assert_eq!(keymap.key_for(PrefixAction::LastWindow), 'b');
         assert_eq!(keymap.key_for(PrefixAction::MoveWindowLeft), '<');
         assert_eq!(keymap.key_for(PrefixAction::GrowRight), 'L');
-        assert_eq!(keymap.bindings().len(), 34);
+        assert_eq!(keymap.key_for(PrefixAction::ShrinkRight), '}');
+        assert_eq!(keymap.key_for(PrefixAction::SwapPane), 'S');
+        assert_eq!(keymap.bindings().len(), 39);
     }
 
     #[test]
@@ -241,7 +258,7 @@ mod tests {
     fn every_default_binding_resolves_to_its_action() {
         let keymap = Keymap::default();
         let bindings = keymap.bindings().to_vec();
-        assert_eq!(bindings.len(), 34);
+        assert_eq!(bindings.len(), 39);
         for (action, ch) in bindings {
             let modifiers = if ch.is_uppercase() {
                 KeyModifiers::SHIFT

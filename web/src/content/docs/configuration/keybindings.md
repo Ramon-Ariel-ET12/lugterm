@@ -1,6 +1,6 @@
 ---
 title: Keybinding configuration
-description: Configure the leader key and the 34 leader-prefix actions, with no keybinding timeout.
+description: Configure the leader key and the 39 leader-prefix actions, with no keybinding timeout.
 ---
 
 ## Leader key
@@ -52,9 +52,14 @@ ui {
         session-select "s"
         resize-pane "r"
         visual "v"
-        copy "["
+        scroll "["
         command ":"
         search "/"
+        shrink-left "{"
+        shrink-down "("
+        shrink-up ")"
+        shrink-right "}"
+        swap-pane "S"
     }
 }
 ```
@@ -63,12 +68,15 @@ Rules:
 
 - Each binding must be a single printable non-space character. Uppercase and
   shifted symbols are allowed; Ctrl/Alt-modified keys are never prefix actions.
-- Every effective binding across all 34 actions must be unique. An override
+- Every effective binding across all 39 actions must be unique. An override
   cannot collide with another action's default key; duplicate nodes are also
   rejected.
 - Window index shortcuts `1`–`9` are fixed and not configurable.
-- Keys inside selectors, prompts, command/copy/visual/resize modes, Manager, and
-  help are fixed in this release.
+- Legacy action name `copy` is accepted as an alias for `scroll`; `config show`
+  emits `scroll`. `resize-pane` opens the transient resize prompt; repeatable
+  direct resize uses the `grow-*` and `shrink-*` actions.
+- Keys inside SCROLL, VISUAL, SEARCH query input, transient prompts/selectors,
+  the Manager, and help are fixed in this release.
 - **There is no keybinding timeout.** Pending leader state waits until a valid
   action, `Esc`, invalid-key feedback, or another leader press.
 - `timeout-ms` is still accepted as an ignored compatibility node for older
