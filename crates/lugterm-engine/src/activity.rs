@@ -76,12 +76,36 @@ fn inspect_live_pid(
         name_is_shell(&root_name) || root_command.is_some_and(command_starts_with_shell);
     let mut foreground_pid: Option<u32> = None;
     let mut foreground_name: Option<String> = None;
+    let mut extra_candidates: Vec<String> = Vec::new();
     if root.tpgid > 0
         && root.tpgid != root.pgrp
         && let Some(foreground) = find_process_in_group(root.tpgid)
     {
         foreground_pid = Some(foreground.0);
         foreground_name = Some(foreground.1);
+    }
+
+    if foreground_pid.is_none() && root_is_shell {
+        // Non-interactive shells (for example `dash -lc "cmd"`) do not create
+        // a separate job-control process group, so the foreground command can
+        // share the shell's group. Inspect descendants in the group and pick a
+        // non-shell process before deciding the pane is idle at a prompt.
+        let descendants = find_descendants_in_group(pid, root.pgrp);
+        extra_candidates = descendants.iter().map(|(_, name)| name.clone()).collect();
+        if let Some((descendant_pid, descendant_name)) =
+            descendants.iter().find(|(_, name)| !name_is_shell(name))
+        {
+            foreground_pid = Some(*descendant_pid);
+            foreground_name = Some(descendant_name.clone());
+        } else {
+            return ProcessActivity {
+                state: ActivityState::Idle,
+                process,
+                foreground: None,
+                agent: None,
+                exit_code: None,
+            };
+        }
     }
 
     if foreground_pid.is_none() {
@@ -111,6 +135,7 @@ fn inspect_live_pid(
         };
     }
     let mut candidates = vec![name.clone(), root.comm.clone()];
+    candidates.extend(extra_candidates);
     if let Some(fg_pid) = foreground_pid
         && let Some(argv0) = argv0_name(fg_pid)
     {
@@ -280,6 +305,74 @@ fn find_process_in_group(pgid: i32) -> Option<(u32, String)> {
     fallback
 }
 
+/// Reads direct child process ids from `/proc/<pid>/task/<pid>/children`.
+#[cfg(target_os = "linux")]
+fn read_child_pids(pid: u32) -> Option<Vec<u32>> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+    Some(
+        text.split_whitespace()
+            .filter_map(|raw| raw.parse::<u32>().ok())
+            .collect(),
+    )
+}
+
+/// Finds live descendants of `root_pid` in `pgid` (the shell's process group).
+///
+/// Uses the kernel's children list when available (cheap, no full `/proc`
+/// scan) and falls back to scanning `/proc` on kernels without it.
+#[cfg(target_os = "linux")]
+fn find_descendants_in_group(root_pid: u32, pgid: i32) -> Vec<(u32, String)> {
+    let mut descendants = Vec::new();
+    if read_child_pids(root_pid).is_some() {
+        let mut queue = std::collections::VecDeque::from([root_pid]);
+        let mut seen = std::collections::HashSet::from([root_pid]);
+        while let Some(parent) = queue.pop_front() {
+            let Some(children) = read_child_pids(parent) else {
+                continue;
+            };
+            for child in children {
+                if !seen.insert(child) {
+                    continue;
+                }
+                queue.push_back(child);
+                let Some(stat) = read_proc_stat(child) else {
+                    continue;
+                };
+                if pgid <= 0 || stat.pgrp != pgid || matches!(stat.state, 'Z' | 'X' | 'x') {
+                    continue;
+                }
+                let process_name = proc_name(child).unwrap_or_else(|| stat.comm.clone());
+                descendants.push((child, process_name));
+            }
+        }
+    } else {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return descendants;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if pid == root_pid {
+                continue;
+            }
+            let Some(stat) = read_proc_stat(pid) else {
+                continue;
+            };
+            if pgid <= 0 || stat.pgrp != pgid || matches!(stat.state, 'Z' | 'X' | 'x') {
+                continue;
+            }
+            let process_name = proc_name(pid).unwrap_or_else(|| stat.comm.clone());
+            descendants.push((pid, process_name));
+        }
+    }
+    descendants.sort_by_key(|(pid, _)| *pid);
+    descendants
+}
+
 /// Matches candidate process names against configured agent rules.
 pub fn match_agent(candidates: &[String], config: &ActivityConfig) -> Option<String> {
     for candidate in candidates {
@@ -375,5 +468,36 @@ mod tests {
     fn current_test_process_is_live() {
         let activity = inspect_pane(Some(std::process::id()), None, false, None, &config());
         assert_ne!(activity.state, ActivityState::Unknown);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_descendant_sharing_process_group_reports_running() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-lc", "sleep 0.4"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command
+            .spawn()
+            .expect("spawn shell in its own process group");
+        let mut activity = ProcessActivity::default();
+        for _ in 0..50 {
+            activity = inspect_pane(Some(child.id()), Some("sleep 0.4"), false, None, &config());
+            if activity.state == ActivityState::Running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(activity.state, ActivityState::Running, "{activity:?}");
+        assert_eq!(activity.foreground.as_deref(), Some("sleep"));
+        assert_eq!(activity.agent, None);
     }
 }

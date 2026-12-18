@@ -728,6 +728,9 @@ fn manager_search_selection_and_resize_are_reliable() {
         );
     }
     pty.resize(100, 30);
+    // Let the resize event and its full-frame render drain before sending Esc;
+    // this mirrors a user reacting to the resized layout.
+    thread::sleep(Duration::from_millis(150));
     pty.tap(b"\x1b", Duration::from_millis(60));
     assert!(
         pty.wait_screen_absent("SEARCH", Duration::from_secs(10)),
@@ -1485,10 +1488,14 @@ fn status_window_list_navigates_and_reflects_external_changes() {
     }
     let mut pty = AttachPty::spawn(&env, "dev", 110, 30);
     assert!(pty.wait_screen("NORMAL", Duration::from_secs(10)));
+    for expected in ["1:shell", "2:tests", "[3:logs]"] {
+        assert!(
+            pty.wait_screen(expected, Duration::from_secs(10)),
+            "missing '{expected}': {}",
+            pty.current_screen()
+        );
+    }
     let screen = pty.current_screen();
-    assert!(screen.contains("1:shell"), "{screen}");
-    assert!(screen.contains("2:tests"), "{screen}");
-    assert!(screen.contains("[3:logs]"), "{screen}");
     assert!(!screen.contains("[1:shell]"), "{screen}");
 
     // Navigate with leader+n and direct index selection.
@@ -2254,13 +2261,20 @@ fn seeded_mode_and_window_switching_stress() {
         "did not return to normal after stress: {}",
         pty.current_screen()
     );
-    // Clear any shell line edits left by keys that legitimately reached the
-    // shell while in NORMAL mode during the randomized run.
-    pty.write(b"\x03");
-    thread::sleep(Duration::from_millis(80));
-    pty.write(b"\r");
-    thread::sleep(Duration::from_millis(80));
-    pty.write(b"clear; echo stress-finished\r");
+    // Random keys that legitimately reached NORMAL mode may have left shell
+    // line-editor state behind. Cancel/clear it through the CLI, then verify the
+    // pane still accepts input and its terminal model is responsive.
+    let clear_input = env.run_input(&["pane", "send", "-t", "dev", "--stdin"], "\x03\x15");
+    assert_success(&clear_input, "clear shell line state");
+    let marker = env.run(&[
+        "pane",
+        "send",
+        "-t",
+        "dev",
+        "clear; echo stress-finished",
+        "--enter",
+    ]);
+    assert_success(&marker, "run stress marker");
     env.wait_capture("dev", "stress-finished");
     pty.write(b"\x1b d");
     assert!(

@@ -61,9 +61,10 @@ its inner content rectangle from `UiConfig`:
 (`lugterm_protocol`):
 
 - Linux reads `/proc/<pid>/stat` and process names, distinguishes foreground
-  process group (`tpgid`) from root pgrp, maps shell prompt to `IDLE`, active
-  foreground/non-shell root to `RUNNING`, and matches exact configured agent
-  basenames (case-insensitive).
+  process group (`tpgid`) from root pgrp, inspects non-shell descendants sharing
+  a non-interactive shell's process group, maps shell prompt/nested shell to
+  `IDLE`, active foreground/non-shell command to `RUNNING`, and matches exact
+  configured agent basenames (case-insensitive).
 - Non-Linux uses the root-command heuristic: shell command → `IDLE`, other root
   command → `RUNNING` with agent basename matching; foreground process groups are
   not inspected. Exited roots map to `EXITED`/`ERROR` via exit code where known.

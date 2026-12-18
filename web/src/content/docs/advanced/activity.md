@@ -31,9 +31,12 @@ On Linux, the engine reads `/proc/<pid>/stat` and process information:
 - The pane root process's state is checked; zombie/exited roots report exited.
 - The foreground process group (`tpgid`) is compared with the pane process
   group; the foreground command's name is inspected.
-- If the root process is a shell and no distinct foreground process group is
-  active, the pane is `IDLE`; otherwise it is `RUNNING` with the foreground
-  process name.
+- Non-interactive shells often keep their child command in the same process
+  group (`sh -lc "command"`). In that case Lugterm inspects descendants in the
+  shell's group and reports a non-shell child as `RUNNING`.
+- If the root process is a shell with no distinct foreground command group or
+  non-shell descendant (including a nested shell at its prompt), the pane is
+  `IDLE`; otherwise it is `RUNNING` with the foreground process name.
 - Shell detection recognizes common shells (`sh`, `bash`, `zsh`, `fish`, `dash`,
   `ksh`, `mksh`, `tcsh`, `csh`, `nu`, `nushell`, `ash`, `busybox`, and variants).
 

@@ -47,7 +47,7 @@ platform-specific), **Planned** (designed/announced, not available),
 | Floating Lugterm Manager (sections, ranked fuzzy search, prompts/confirm, actions, sync, focus ownership) | Implemented | manager tests, TUI PTY tests, snapshots |
 | Shortcut help overlay generated from active keymap | Implemented | help/render tests, PTY test, snapshots |
 | Transparent terminal-default theme, presets, overrides, color capability fallback | Implemented | config/theme/canvas tests, PTY transparency test |
-| Activity detection + configurable exact agent rules + window running marker | Partial | Linux full; other Unix root-command fallback; WAITING/BUSY never inferred |
+| Activity detection + configurable exact agent rules + window running marker | Partial | Linux `/proc` foreground groups plus same-group shell descendants; other Unix root-command fallback; WAITING/BUSY never inferred |
 | CLI canonical tree, aliases/shortcuts, nested help, global options | Implemented | CLI tests |
 | `connect`/`c` attach-or-create, default session, clear errors, detached server survival | Implemented | CLI/TUI PTY tests |
 | JSON output + stderr JSON errors + stable exit codes | Implemented | CLI tests, error tests |
