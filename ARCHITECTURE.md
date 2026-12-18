@@ -39,7 +39,10 @@ lugterm/
 │   │   ├── mod.rs
 │   │   └── doctor.rs       environment checks, human/JSON reports
 │   └── cli/
-│       └── mod.rs          clap parser, doctor and completion commands
+│       ├── mod.rs          dispatch, doctor/commands/help/man/completion
+│       ├── args.rs         canonical clap command tree, aliases, validation
+│       ├── help.rs         help rendering, discovery, scanning, suggestions
+│       └── output.rs       output formats, color policy, safe stdout writes
 ├── lugterm-sdk/
 │   ├── Cargo.toml
 │   └── src/
@@ -64,9 +67,21 @@ main -> cli -> diagnostics -> config
 error <- main, cli, logging, config
 ```
 
-The CLI is intentionally a thin presentation layer. `doctor` and `completion`
-are implemented because they are real, useful Phase 0 capabilities; no
-unimplemented command groups are exposed.
+The CLI is intentionally a thin presentation layer. `src/cli/args.rs` is the
+single source of truth for the command grammar, aliases, global options, and
+subcommands. `help.rs` derives help, `help --all`, `commands`, suggestions, and
+path resolution from that same Clap definition; completions and man pages are
+generated from it as well.
+
+Operational commands in this build: `doctor` (environment checks),
+`completion` (shell scripts), `commands` (catalog in human/JSON/JSONL), `help`
+(root/command help and full reference), and `man` (roff output). The session,
+window, pane, buffer, config, server, hook, and status command groups plus the
+quick shortcuts are registered as the stable planned CLI contract; they parse
+and validate arguments, help marks them `Status: planned`, and invoking them
+returns a structured `not_implemented` error (exit code 9) until the
+corresponding runtime phases land. No planned command reports success or
+mutates state.
 
 ## Target module layout (planned)
 
@@ -183,7 +198,8 @@ Implemented in Phase 0:
 | Crate | Purpose | Rationale |
 |---|---|---|
 | `clap` (derive, env) | CLI parsing, help, subcommands | The CLI is a core product feature; clap provides consistent parsing, validation, and help with minimal code. |
-| `clap_complete`, `clap_complete_nushell` | Completions for four required shells | Directly satisfies completion requirements for Bash, Zsh, Fish, and Nushell. |
+| `clap_complete`, `clap_complete_nushell` | Completions for four required shells | Directly satisfies completion requirements for Bash, Zsh, Fish, and Nushell; aliases are included for all four (Nushell alias externs are generated from the same command catalog). |
+| `clap_mangen` | Man page generation | Generates roff man pages directly from the canonical Clap definition, avoiding a second command reference. |
 | `serde`, `serde_json` | Structured JSON output | Standard, well-maintained serialization for diagnostics and future IPC/SDK DTOs. |
 | `thiserror` | Structured error types | Ergonomic error definitions without hand-written boilerplate. |
 | `tracing`, `tracing-subscriber` | Structured logging | Required diagnostics foundation; explicit env filter and stderr writer. |
@@ -217,10 +233,28 @@ be confined to a platform adapter and documented.
   Resolution takes an injected lookup function for deterministic tests and no
   global mutable state.
 - **Exit codes (current).** `0` success, `1` command/diagnostic failure, `2`
-  usage error. Additional codes (`3` unavailable, etc.) are reserved in
-  `error.rs` and the full contract is specified in `docs/cli.md`.
-- **JSON errors.** In `--json` mode, structured errors are written to stderr so
-  stdout remains reserved for successful command output.
+  usage error, `9` registered command whose runtime is not implemented.
+  Additional codes (`3` unavailable, etc.) are reserved in `error.rs` and the
+  full contract is specified in `docs/cli.md`.
+- **JSON errors.** In JSON mode (`--json` or `-o json|jsonl`), structured
+  errors are written to stderr so stdout remains reserved for successful
+  command output. Human-only commands (`help`, `man`, `completion`) reject
+  machine output with a usage error.
+- **CLI metadata single source.** Clap's command tree defines commands,
+  aliases, options, defaults, possible values, and summaries. Root help and
+  `help --all` are rendered from it; implemented status is an explicit small
+  set (`IMPLEMENTED_PATHS`) so planned commands cannot be advertised as
+  operational. Quick commands are separate top-level Clap commands sharing the
+  same argument structs and canonical operation path.
+- **Global flags.** Global options are Clap `global = true` arguments and work
+  before or after subcommands. Short flags are assigned uniquely: `-t` target,
+  `-o` output, `-q` quiet, `-v` verbose, `-y` yes, `-f` force, `-h` help, `-V`
+  version; domain shorts are limited to `-d` detach, `-D` direction, and `-s`
+  size. Split direction is never overloaded onto `-h`/`-v`; directional values
+  use explicit words (`right`, `down`, `left`, `up`). `--` ends option parsing.
+- **Suggestions.** Deterministic Levenshtein/prefix matching over canonical
+  command paths, quick aliases, and option names; ambiguous prefixes are never
+  auto-executed and suggestions never execute anything.
 - **Persistence vs live state.** The server owns live PTYs and state; snapshots
   are durability records restored explicitly. Resurrection restores topology,
   layout, working directory, environment allowlist, and scrollback, and spawns

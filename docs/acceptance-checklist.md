@@ -12,8 +12,15 @@ and reviewed. Status markers reflect the repository state; anything not marked
 - [x] Structured error type with stable error codes and exit-code mapping.
 - [x] Structured logging to stderr with `LUGTERM_LOG` / `--verbose`.
 - [x] XDG path resolution with overrides and deterministic unit tests.
-- [x] `lugterm doctor` human and JSON output; read-only; correct exit codes.
-- [x] `lugterm completion` for Bash, Zsh, Fish, and Nushell.
+- [x] `lugterm doctor` human, JSON, and JSONL output; `--config`/`--socket`
+      overrides; read-only; correct exit codes.
+- [x] `lugterm completion` for Bash, Zsh, Fish, and Nushell, including aliases
+      and options.
+- [x] Modernized CLI discovery: root/no-argument help, nested help for every
+      command, `help --all`, `commands [--all]` human/JSON/JSONL, generated man
+      pages, alias-aware suggestions, and global options before/after commands.
+- [x] Planned command groups registered with full parsing/validation and
+      explicit exit-9 `not_implemented` errors; never advertised as operational.
 - [x] SDK boundary established with API version, capabilities, metadata,
       identifiers, and errors, covered by unit tests.
 - [x] End-to-end CLI tests use the compiled binary with isolated environments.
@@ -86,24 +93,38 @@ and reviewed. Status markers reflect the repository state; anything not marked
       layouts, runtime replacement, CLI loading, and serialization.
 - [ ] Layout/config golden tests cover precedence and reload semantics.
 
-## Phase 5 — CLI and automation — Planned
+## Phase 5 — CLI and automation — Partial
 
-- [ ] Canonical command tree with documented, tested, completion-covered short
-      aliases and conflict-free prefix rules.
-- [ ] Consistent targeting, validation, interactive prompts on TTY, and
-      non-interactive automation without prompts.
-- [ ] Human, JSON, and JSONL output with stable schema, machine-readable
-      errors, and the documented exit-code contract.
+CLI grammar, discoverability, and shell integration (implemented):
+
+- [x] Canonical command tree with documented, tested, completion-covered
+      aliases and quick commands; no silent prefix inference.
+- [x] Root help, no-argument success, nested help for every group and leaf,
+      `help --all` generated reference, and `commands [--all]` catalog.
+- [x] Global options accepted before/after subcommands with validation;
+      consistent short flags; structured usage errors with suggestions/hints.
+- [x] Human, JSON, and JSONL framework for operational commands (`doctor`,
+      `commands`), structured JSON errors on stderr, and exit-code contract
+      including `not_implemented` (9) for planned commands.
+- [x] Bash, Zsh, Fish, and Nushell completions including aliases and options;
+      generated roff man pages; TTY/`NO_COLOR`/`--color` and broken-pipe handling.
+- [x] Planned commands explicitly marked in help/catalog and never report
+      success while their runtime is missing.
+
+Automation and operational commands (planned; blocked on runtime phases):
+
+- [ ] Consistent target resolution at runtime, interactive prompts on TTY, and
+      non-interactive automation without prompts for destructive operations.
 - [ ] Batch execution, stdin commands, command chaining, command queue, and
       conditional execution.
-- [ ] Format engine with variable expansion and conditionals; panes capture and
+- [ ] Format engine with variable expansion and conditionals; pane capture and
       redirect output; buffers and environment management.
 - [ ] Hooks for session, window, pane, layout, attach/detach, focus, and
       environment events, with before/after phases, conditions, environment
       allowlist, bounded timeouts, and no deadlock under nested commands.
 - [ ] Activity, silence, and content monitoring with bounded cost.
-- [ ] Bash, Zsh, Fish, and Nushell completions (dynamic targets included) and
-      man pages generated and tested.
+- [ ] Dynamic completion of live targets (sessions, windows, panes, buffers,
+      config keys) against the running server.
 
 ## Phase 6 — Advanced functionality — Planned
 

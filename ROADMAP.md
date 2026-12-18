@@ -9,7 +9,11 @@ phase. A feature listed in a later phase is not an implemented feature.
 
 - Cargo workspace with `lugterm` and `lugterm-sdk`.
 - Stable identifiers, structured errors, logging, XDG path resolution.
-- CLI skeleton with real `doctor` and `completion` commands.
+- CLI framework with canonical command tree, aliases, quick commands, global
+  options, root/nested help, `help --all`, `commands` catalog, man pages,
+  deterministic suggestions, and completions for Bash/Zsh/Fish/Nushell.
+- Operational `doctor`, `completion`, `commands`, `help`, and `man` commands;
+  planned runtime commands registered with explicit `not_implemented` errors.
 - SDK foundation: API version, identifiers, capabilities, metadata, errors.
 - Tests, CI (fmt, Clippy, check, test, docs), and documentation.
 - Git repository and GitHub delivery.
@@ -64,15 +68,27 @@ server's authoritative state.
 
 Deliverable: a configurable terminal multiplexer with declarative layouts.
 
-## Phase 5 — CLI and automation — Planned
+## Phase 5 — CLI and automation — Partial
 
-- Full hierarchical command framework and canonical aliases (see
-  `docs/cli.md`).
-- Target expressions, JSON/JSONL output, stable exit codes, batch execution,
-  stdin commands, command chaining.
-- Format engine, hooks, pane capture, buffers, pane output redirection.
-- Shell completions (Bash, Zsh, Fish, Nushell), man pages, dynamic completion.
-- Hooks and event subscriptions; automation and wait primitives.
+Implemented (CLI contract and discoverability):
+
+- Full hierarchical command framework, canonical names and aliases, quick
+  commands, global options, and argument validation for every planned group.
+- Root/nested help, `help --all` generated reference, `commands [--all]`
+  human/JSON/JSONL catalog, deterministic suggestions, contextual help hints.
+- Bash, Zsh, Fish, and Nushell completions including aliases and options;
+  generated roff man pages (`lugterm man`).
+- JSON/JSONL output framework (used by `doctor` and `commands`), structured
+  errors on stderr, stable exit codes, color/TTY/NO_COLOR handling, broken-pipe
+  handling.
+
+Still planned:
+
+- Executing session/window/pane/buffer/config/server/hook/status operations.
+- Target resolution runtime, batch execution, stdin commands, command chaining.
+- Format engine, hooks, pane capture/buffers operations, output redirection.
+- Dynamic completion of live targets and event subscriptions; automation and
+  wait primitives.
 
 Deliverable: comprehensive CLI control and automation.
 

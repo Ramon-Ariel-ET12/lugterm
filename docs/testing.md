@@ -4,16 +4,26 @@ Testing is part of implementation, not a final phase. Every behavior change
 needs a test at the lowest layer that can fail; a few real end-to-end paths
 verify the whole stack.
 
-## Current tests (Phase 0)
+## Current tests (Phase 0 + CLI modernization)
 
 - Unit tests beside modules: identifiers and parsing (`lugterm-sdk`), API
   version compatibility, capability names and serde, plugin metadata
-  validation, SDK errors, path resolution and overrides, doctor check
-  aggregation and rendering, CLI parsing.
-- End-to-end CLI tests in `tests/cli.rs`: run the compiled binary with a
-  cleared environment to verify `--version`, `--help`, usage errors, JSON and
-  human `doctor`, non-destructive doctor behavior, missing-home failure, and
-  completion generation for Bash, Zsh, Fish, and Nushell.
+  validation, SDK errors, path resolution/overrides, doctor check aggregation
+  and colored/JSONL rendering, CLI parsing, global options, alias resolution,
+  catalog/alias uniqueness, command help rendering, suggestions, output format
+  and color policy, broken-pipe handling, and logging filters.
+- End-to-end CLI tests in `tests/cli.rs` (55 tests): root/no-arg/`--help`/`help`
+  behavior, `help --all`, help for every registered command dynamically derived
+  from `commands --all --json`, alias-equivalent help, help scoping for
+  `--help`/`-h` before later tokens, nested group and leaf help, suggestions for
+  unknown commands/options, JSON and JSONL schemas, stdout/stderr separation,
+  JSON mode detection with `--` and short clusters, `--config`/`--socket`
+  doctor overrides (including missing HOME), global option placement and
+  validation, `--` handling, color/TTY/`NO_COLOR`/`TERM=dumb` behavior,
+  verbose/quiet logging behavior, completions and aliases for all four shells
+  (including every alias extern for Nushell), man pages for every registered
+  command and retained examples, broken-pipe success, planned-command
+  `not_implemented` errors, and human-only output rejection.
 
 Run:
 

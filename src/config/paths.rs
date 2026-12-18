@@ -132,6 +132,11 @@ impl LugtermPaths {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+
+    /// Overrides the resolved control socket path.
+    pub fn override_socket(&mut self, path: impl Into<PathBuf>) {
+        self.socket_path = path.into();
+    }
 }
 
 fn override_or_xdg<F>(
@@ -241,6 +246,15 @@ mod tests {
     #[test]
     fn missing_home_is_an_error() {
         assert_eq!(paths_from(&[]), Err(PathError::MissingHome));
+    }
+
+    #[test]
+    fn socket_override_replaces_resolved_path() {
+        let mut paths = paths_from(&[("HOME", "/home/ada")]).unwrap();
+        let before = paths.socket_path().to_path_buf();
+        paths.override_socket("/custom/server.sock");
+        assert_ne!(paths.socket_path(), before);
+        assert_eq!(paths.socket_path(), Path::new("/custom/server.sock"));
     }
 
     #[test]

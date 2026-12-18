@@ -6,11 +6,14 @@ persistent sessions, windows, panes, scripting, and external control — with a
 polished keyboard-driven interface, declarative KDL layouts, and a Rust-native
 plugin SDK.
 
-> **Status: Phase 0 (foundation).** The workspace, CLI skeleton, diagnostics,
-> path resolution, SDK boundary, tests, and CI are implemented. Session, PTY,
-> IPC, TUI, layout, and plugin runtime features are planned and tracked in
-> [ROADMAP.md](ROADMAP.md). See [Implemented vs planned](#implemented-vs-planned)
-> before relying on any capability.
+> **Status: Phase 0 (foundation) with a modernized CLI.** The workspace,
+> command-line framework, help/discovery system, completions, man pages,
+> diagnostics, path resolution, SDK boundary, tests, and CI are implemented.
+> Session, PTY, IPC, TUI, layout, and plugin runtime features are planned and
+> tracked in [ROADMAP.md](ROADMAP.md). See
+> [Implemented vs planned](#implemented-vs-planned) before relying on any
+> capability; registered planned commands fail explicitly with exit code 9
+> instead of pretending to work.
 
 ## Why Lugterm
 
@@ -54,11 +57,15 @@ implementation reference.
 | Workspace (`lugterm` + `lugterm-sdk`), CI, docs | Implemented |
 | Stable identifiers (`SessionId`, `WindowId`, `PaneId`) | Implemented |
 | XDG path resolution with `LUGTERM_*` overrides | Implemented |
-| `lugterm doctor` (human and JSON) | Implemented |
-| `lugterm completion bash\|zsh\|fish\|nushell` | Implemented |
+| `lugterm doctor` (human, JSON, JSONL; `--config`/`--socket` overrides) | Implemented |
+| `lugterm completion bash\|zsh\|fish\|nushell` (canonical commands, aliases, options) | Implemented |
+| `lugterm commands [--all] [--json\|--output jsonl]` command discovery | Implemented |
+| `lugterm help [COMMAND...]` and `lugterm help --all` reference | Implemented |
+| `lugterm man [COMMAND...]` roff man pages | Implemented |
+| Root/nested help, alias system, global options, suggestions, color/TTY/broken-pipe handling | Implemented |
 | Structured errors, exit codes, tracing setup | Implemented |
 | Plugin API foundation (version, capabilities, metadata, errors) | Implemented (types only) |
-| CLI command groups for sessions/windows/panes/config/server | Planned (Phase 5, CLI grammar specified in [docs/cli.md](docs/cli.md)) |
+| Session/window/pane/buffer/config/server/hook/status commands | Registered and parsed; planned — invoke returns exit 9 `not_implemented` |
 | Server, IPC, PTY runtime, terminal emulation | Planned (Phase 1) |
 | Core session/window/pane domain and persistence | Planned (Phase 2) |
 | Ratatui TUI, keybinding system, which-key | Planned (Phase 3) |
@@ -84,52 +91,76 @@ Install into Cargo's binary directory:
 cargo install --path .
 ```
 
-## Quick start (Phase 0)
+## Quick start
 
 ```sh
+lugterm                   # root help, organized by implemented/planned commands
+lugterm help --all        # complete generated command reference
 lugterm --version
 lugterm doctor            # human-readable environment check
-lugterm doctor --json     # machine-readable report
-lugterm completion bash > /tmp/lugterm.bash
-lugterm completion zsh  > /tmp/_lugterm
-lugterm completion fish > /tmp/lugterm.fish
-lugterm completion nushell > /tmp/lugterm.nu
+lugterm doctor --json     # machine-readable report (or -o jsonl)
+lugterm commands --all --json   # command catalog for scripts
+lugterm man pane split > lugterm-pane-split.1
+lugterm completion bash > ~/.local/share/bash-completion/completions/lugterm
+lugterm completion zsh  > ~/.zfunc/_lugterm
+lugterm completion fish > ~/.config/fish/completions/lugterm.fish
+lugterm completion nushell > lugterm.nu
 ```
 
 `doctor` inspects the resolved configuration, data, cache, state, and socket
 paths, reports whether a server socket is present, and checks terminal
-environment variables. It never creates directories or modifies files. It exits
+environment variables. `--config` and `--socket` override the corresponding
+paths for its checks. It never creates directories or modifies files. It exits
 `0` for `ok` or `warn` and `1` for a failed check.
 
 ## CLI overview
 
-Implemented now:
+Operational commands:
 
 ```sh
-lugterm doctor
+lugterm doctor [--json|-o jsonl] [--config PATH] [--socket PATH]
 lugterm completion <bash|zsh|fish|nushell>
-lugterm --json <command>     # JSON output or JSON errors on stderr
-lugterm -v <command>         # verbose diagnostics on stderr (LUGTERM_LOG also honored)
+lugterm commands [--all] [--json|-o jsonl]
+lugterm help [COMMAND...]          # lugterm help --all for full reference
+lugterm man [COMMAND...]           # roff man page on stdout
 ```
 
-The planned command grammar follows the pattern
-`lugterm <domain> <verb> [arguments] [flags]`:
+Global options accepted before or after commands:
+
+```text
+-t, --target <TARGET>    -o, --output <FORMAT>    --json
+-q, --quiet              -v, --verbose (repeat)   -y, --yes
+-f, --force              --dry-run                --color <auto|always|never>
+--config <PATH>          --socket <PATH>          --timeout <TIME>
+```
+
+The command contract follows `lugterm <domain> <verb> [arguments] [options]`
+with consistent short aliases:
 
 ```sh
-lugterm session new dev
+lugterm session new dev     # canonical
+lugterm new dev             # quick command
+lugterm s n dev             # domain + verb aliases
 lugterm session list
-lugterm session attach dev
-lugterm attach dev          # short alias
-lugterm window new backend
+lugterm ls
 lugterm pane split --direction down --size 30%
-lugterm pane capture -t dev:api --scrollback --lines 500
-lugterm batch -t dev - < commands.txt
-lugterm -o json status
+lugterm split --direction down
+lugterm pane resize --grow right --by 10%
+lugterm config validate
+lugterm server status
 ```
 
-The full target command tree, aliases, targeting syntax, output schema, and
-exit-code contract are documented in [docs/cli.md](docs/cli.md). Commands other
-than `doctor` and `completion` are not yet implemented.
+Short forms dispatch the same canonical operation. Commands for sessions,
+windows, panes, buffers, config, server, hooks, and status are registered and
+validate their arguments, but the runtime that performs them is not implemented
+yet: invoking them exits with code `9` and a clear `not_implemented` error
+(JSON error on stderr with `--json`). Help, completion contracts, and man pages
+are fully generated for these commands and mark them as planned.
+
+Unknown commands and options produce deterministic suggestions, and `lugterm`
+without arguments prints help and exits `0`. See [docs/cli.md](docs/cli.md) for
+the full command tree, aliases, options, output schemas, exit codes, target
+syntax, completion installation, and automation behavior.
 
 ## Configuration and layout examples (planned)
 
@@ -222,7 +253,7 @@ tests, and documentation on Linux, macOS, and Windows.
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — module boundaries, concurrency, IPC, and plugin runtime decisions.
 - [ROADMAP.md](ROADMAP.md) — phased delivery plan and status.
-- [docs/cli.md](docs/cli.md) — CLI grammar, aliases, targeting, output, and exit codes.
+- [docs/cli.md](docs/cli.md) — CLI reference: status, grammar, aliases, global options, output, exit codes, target syntax, completions, and man pages.
 - [docs/configuration.md](docs/configuration.md) — planned KDL configuration and layouts.
 - [docs/testing.md](docs/testing.md) — test strategy, harness, and CI gates.
 - [docs/plugin-sdk.md](docs/plugin-sdk.md) — SDK status, versioning, capabilities, and runtime plan.
